@@ -42,11 +42,24 @@ case "$mode" in
     # -z salta la aprobacion de syspolicy; SIP ya tiene Kext Signing: disabled.
     kmutil load -z -p "$dest" || true
 
-    echo "== Reconstruyendo la coleccion auxiliar (kmutil rebuild) =="
-    # kmutil load -z NO regenera la aux .kc por si solo; sin esto la kext no entra
-    # en la coleccion de arranque y no corre tras reiniciar. rebuild la rearma
-    # desde /Library/Extensions (incluye zfs, highpoint y la nuestra).
-    kmutil rebuild || echo "   rebuild fallo; revisar salida de arriba"
+    echo "== Reconstruyendo la coleccion auxiliar (kmutil create -z) =="
+    # kmutil load -z NO regenera la aux .kc, y `kmutil rebuild` pide aprobacion
+    # biometrica (falla en un Mac Pro sin Touch ID: "Biometry is not available").
+    # `kmutil create -n aux -z` reconstruye la aux saltando esa aprobacion
+    # (-z = --no-authorization), desde /Library/Extensions (zfs, highpoint y la
+    # nuestra). Respaldo la aux antes por si algo sale mal.
+    aux="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+    kernel="/System/Library/Kernels/kernel"   # x86_64 real (OCLP)
+    cp "$aux" "$aux.bak.$(date +%s)" 2>/dev/null || true
+    if kmutil create -z -a x86_64 -n aux \
+         -k "$kernel" \
+         -A "$aux" \
+         -r /Library/Extensions \
+         --allow-missing-kdk; then
+      echo "   aux reconstruida"
+    else
+      echo "   create fallo; revisar salida de arriba (la aux .bak quedo de respaldo)"
+    fi
 
     echo "== Verifico que quede en la coleccion auxiliar de /Library =="
     # La aux .kc del sistema esta protegida por SIP; miramos la fecha para ver si
