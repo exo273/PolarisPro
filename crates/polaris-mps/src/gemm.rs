@@ -14,6 +14,10 @@ const TILE: u64 = 128;
 const NEW_SEL: &str =
     "newMatrixMultiplicationWithTransposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:";
 const ENCODE_SEL: &str = "encodeToCommandBuffer:encoder:options:batchSize:resultRows:resultColumns:interiorColumns:alpha:beta:A:aInfo:B:bInfo:C:cInfo:predicationBuffer:predicationOffset:";
+/// Variante que usa MPSGraph (y por lo tanto PyTorch MPS): crea el objeto con M=N=K=0
+/// y transposicion falsa, y pasa la transposicion real en cada llamada. MPSGraph solo
+/// consulta esta variante; MPSMatrixMultiplication usa la anterior.
+const ENCODE_T_SEL: &str = "encodeToCommandBuffer:encoder:options:batchSize:resultRows:resultColumns:interiorColumns:alpha:beta:A:aInfo:B:bInfo:C:cInfo:predicationBuffer:predicationOffset:transA:transB:";
 
 static mut GEMM_CLASS: Class = std::ptr::null_mut();
 
@@ -63,14 +67,40 @@ struct GemmState {
 /// - NT: MPS rinde muy poco (0,07-0,38 TFLOPS); PolarisPro gana desde 512.
 /// - TT: MPS llega a ~1 TFLOPS en 512; PolarisPro gana desde 1024.
 ///
+/// `graph` = la llamada viene de MPSGraph (PyTorch, Core ML): ahi el GEMM interno de
+/// Apple es otro y la politica tambien (medido con tools/torch/shapes.py y bshapes.py):
+/// - NN por lotes (atencion): Apple rinde 0,1-0,3 TFLOPS con N o M = 64 o matrices
+///   chicas; PolarisPro 0,5-1,7. Gana PolarisPro salvo con K <= 64 (q @ k^T con d = 64).
+/// - NN sin lote: casi parejo. PolarisPro gana 3-16 % con K <= 1024 y M*N >= 4096*2304
+///   (capas Linear anchas: 4096x3072x768, 8192x4096x1024) y con 4096^3; pierde 3-5 %
+///   con K grande y N chico (4096x768x3072) y en 2048^3.
+/// - Con transposicion: usar la politica de MPSMatrixMultiplication por ahora;
+///   los benchmarks aislados de PyTorch muestran casos peores, pero los pasos de
+///   entrenamiento MLP completos aceleran fuertemente; falta aislar esa diferencia.
+///
 /// `POLARIS_MPS_MIN_DIM` fuerza un umbral unico (0 = siempre PolarisPro).
-fn should_handle(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64) -> bool {
+fn should_handle(
+    graph: bool,
+    batch: u64,
+    trans_a: bool,
+    trans_b: bool,
+    m: u64,
+    n: u64,
+    k: u64,
+) -> bool {
     static FORCED: OnceLock<Option<u64>> = OnceLock::new();
     let size = m.min(n).min(k);
     if let Some(min) = *FORCED.get_or_init(|| env_u64("POLARIS_MPS_MIN_DIM")) {
         return size >= min;
     }
     let work = m * n * k;
+    if graph && !trans_a && !trans_b {
+        return if batch > 1 {
+            k > 64 && work * batch >= 1 << 24
+        } else {
+            (size >= 768 && k <= 1024 && m * n >= 4096 * 2304) || size >= 4096
+        };
+    }
     match (trans_a, trans_b) {
         (false, true) => size >= 384,
         (true, true) => size >= 768,
@@ -111,11 +141,110 @@ extern "C" fn new_matrix_multiplication(
     }
 }
 
-/// Devuelve 0 si codifico el trabajo; cualquier otro valor hace que MPS use su kernel interno.
+/// Variante con transposicion por llamada (MPSGraph).
+#[allow(clippy::too_many_arguments)]
+extern "C" fn encode_t(
+    _this: Id,
+    _cmd: Sel,
+    command_buffer: Id,
+    encoder: Id,
+    options: u64,
+    batch: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f64,
+    beta: f64,
+    a: Id,
+    a_info: *const MatrixInfo,
+    b: Id,
+    b_info: *const MatrixInfo,
+    c: Id,
+    c_info: *const MatrixInfo,
+    predication_buffer: Id,
+    predication_offset: u64,
+    trans_a: i8,
+    trans_b: i8,
+) -> isize {
+    let st = GemmState {
+        trans_a: trans_a != 0,
+        trans_b: trans_b != 0,
+    };
+    encode_with(
+        true,
+        &st,
+        command_buffer,
+        encoder,
+        options,
+        batch,
+        m,
+        n,
+        k,
+        alpha,
+        beta,
+        a,
+        a_info,
+        b,
+        b_info,
+        c,
+        c_info,
+        predication_buffer,
+        predication_offset,
+    )
+}
+
+/// Variante con la transposicion fijada al crear el objeto (MPSMatrixMultiplication).
 #[allow(clippy::too_many_arguments)]
 extern "C" fn encode(
     this: Id,
     _cmd: Sel,
+    command_buffer: Id,
+    encoder: Id,
+    options: u64,
+    batch: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f64,
+    beta: f64,
+    a: Id,
+    a_info: *const MatrixInfo,
+    b: Id,
+    b_info: *const MatrixInfo,
+    c: Id,
+    c_info: *const MatrixInfo,
+    predication_buffer: Id,
+    predication_offset: u64,
+) -> isize {
+    let st = unsafe { &*(objc::object_getIndexedIvars(this) as *const GemmState) };
+    encode_with(
+        false,
+        st,
+        command_buffer,
+        encoder,
+        options,
+        batch,
+        m,
+        n,
+        k,
+        alpha,
+        beta,
+        a,
+        a_info,
+        b,
+        b_info,
+        c,
+        c_info,
+        predication_buffer,
+        predication_offset,
+    )
+}
+
+/// Devuelve 0 si codifico el trabajo; cualquier otro valor hace que MPS use su kernel interno.
+#[allow(clippy::too_many_arguments)]
+fn encode_with(
+    graph: bool,
+    st: &GemmState,
     _command_buffer: Id,
     encoder: Id,
     _options: u64,
@@ -139,7 +268,6 @@ extern "C" fn encode(
             return 1;
         }
         let (ai, bi, ci) = (*a_info, *b_info, *c_info);
-        let st = &*(objc::object_getIndexedIvars(this) as *const GemmState);
 
         let unsupported = if !predication_buffer.is_null() {
             Some("predicacion")
@@ -148,7 +276,7 @@ extern "C" fn encode(
             .any(|&t| t != MPS_DATATYPE_FLOAT32)
         {
             Some("tipo de dato distinto de float32")
-        } else if !should_handle(st.trans_a, st.trans_b, m, n, k) {
+        } else if !should_handle(graph, batch, st.trans_a, st.trans_b, m, n, k) {
             Some("MPS es mas rapido en este tamano")
         } else if [
             ai.offset,
@@ -237,6 +365,12 @@ pub(crate) unsafe fn install(device_class: Class) -> bool {
         sel(ENCODE_SEL),
         encode as Imp,
         c"q@:@@QQQQQdd@^v@^v@^v@Q".as_ptr(),
+    );
+    objc::class_addMethod(
+        cls,
+        sel(ENCODE_T_SEL),
+        encode_t as Imp,
+        c"q@:@@QQQQQdd@^v@^v@^v@Qcc".as_ptr(),
     );
     objc::objc_registerClassPair(cls);
     GEMM_CLASS = cls;

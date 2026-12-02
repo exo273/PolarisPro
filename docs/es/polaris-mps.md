@@ -73,10 +73,10 @@ RX 580 8 GB, macOS Tahoe 26.7.3 con el Bronze de Monterey (OCLP). Matrices cuadr
 
 \* En esa celda el plugin le deja el trabajo a MPS, así que la diferencia es variación entre ejecuciones.
 
-- **NT** (B transpuesta, el caso típico de una capa lineal `x·Wᵀ`): de 4 a 35 veces más rápido.
-- **TN/TT grandes:** de 7 a 9 veces más rápido. Ahí MPS de Apple se cae.
-- **NN grande:** hasta 1,75 veces más rápido.
-- MPSGraph `matmul` en N=8192 también pasa por el plugin (`Plugin Matrix Multiply` en el log), pero su tiempo total cambia poco, porque MPSGraph reparte el trabajo de otra forma. Está pendiente analizarlo.
+- **NN sin lote:** parejo en general; PolarisPro gana en las formas anchas y 4096³. **NN por lotes de atención:** Apple cae a 0,1–0,3 TFLOPS en ciertas formas, y el plugin gana hasta 8×; con K=64 se deja a Apple.
+- **Con transposición en PyTorch:** la política anterior ayuda en modelos completos, aunque algunos GEMM aislados pierden; hay que refinarla por forma. `POLARIS_MPS_MIN_DIM=0` fuerza el plugin para diagnóstico, no como ajuste recomendado.
+
+Estas cifras corresponden a **MPSMatrixMultiplication**, no a PyTorch/MPSGraph. En PyTorch, `a @ b.t()` suele llegar al plugin como NN tras materializar/reorganizar B; el kernel interno y los umbrales son distintos. `nn.Linear` sí llega con B transpuesta y acelera los modelos medidos. Ver [pruebas en PyTorch](pytorch.md).
 
 ## Convoluciones (experimental, opt-in)
 
