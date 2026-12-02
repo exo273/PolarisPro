@@ -17,10 +17,10 @@
 // soporte hay que rechazarlo al crear el objeto (devolviendo nil).
 // edgeMode: el kernel de Apple trata clamp igual que zero (medido), y este tambien.
 //
-// Camino: solo se acepta 3x3, stride 1, dilatacion 1, C y K >= 128 y K*C <= 65536,
-// donde el Winograd de conv.rs empata o gana a Apple (docs/es/polaris-mps.md). Se copia
-// la textura a un buffer NCHW float32, se corre ese Winograd y se copia de vuelta con
-// bias y ReLU. El kernel directo (polaris_cnn_conv) solo queda de respaldo para lo que
+// Camino: solo se acepta 3x3, stride 1, dilatacion 1, C y K >= 128 y K*C <= 65536.
+// Se usa el Winograd fusionado de wino.metal leyendo y escribiendo las texturas
+// directamente (polaris_wino_fused_tex), con bias y ReLU al escribir; U sale de la cache
+// de conv.rs. El kernel directo (polaris_cnn_conv) solo queda de respaldo para lo que
 // el Winograd rechace al codificar, porque ahi ya no se puede devolver a MPS.
 // POLARIS_MPS_WINO_ALL=1 acepta tambien C o K < 128 y K*C > 65536 (para medir).
 
@@ -41,6 +41,17 @@ const MTL_TEXTURE_TYPE_2D_ARRAY: u64 = 3;
 const MTL_STORAGE_SHARED: u64 = 0;
 /// Debe coincidir con OUT_SLICES de cnn.metal.
 const OUT_SLICES: u32 = 1;
+/// FK y FT de polaris_wino_fused_tex (wino.metal).
+const WINO_TILE: u64 = 32;
+/// WTEX_N de wino.metal: imagenes por despacho.
+const WTEX_N: u64 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRange {
+    location: u64,
+    length: u64,
+}
 
 /// `MPSPluginCNNConvolutionData` = {I, i, I, ^v, ^f, ^f, ^^{BN}}.
 #[repr(C)]
@@ -498,11 +509,6 @@ extern "C" fn encode(
     }
 }
 
-unsafe fn texture_barrier(encoder: Id) {
-    // MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-    msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 3);
-}
-
 fn packed_info(dims: [u32; 4]) -> NDArrayInfo {
     let [w, h, c, _] = dims;
     NDArrayInfo {
@@ -513,8 +519,19 @@ fn packed_info(dims: [u32; 4]) -> NDArrayInfo {
     }
 }
 
-/// textura -> NCHW -> Winograd de conv.rs -> NCHW -> textura (con bias y ReLU).
-/// Devuelve Err sin haber codificado nada si no se puede.
+/// Debe coincidir con `struct WinoTexOut` de wino.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct WinoTexOut {
+    clip_x: u32,
+    clip_y: u32,
+    k_slices: u32,
+    relu: u32,
+}
+
+/// Winograd F(2x2,3x3) directo sobre las texturas (polaris_wino_fused_tex), con U de la
+/// cache de conv.rs. Un despacho por imagen. Devuelve Err sin codificar nada que escriba
+/// la salida si no se puede.
 unsafe fn encode_winograd(
     st: &mut CnnState,
     command_buffer: Id,
@@ -524,13 +541,22 @@ unsafe fn encode_winograd(
     si: &SourceInfo,
     di: &DestInfo,
 ) -> Result<(), &'static str> {
-    let (Some(to_nchw), Some(to_tex)) = (
-        pipeline(msg!(Id; encoder, sel("device")), Kernel::CnnToNchw),
-        pipeline(msg!(Id; encoder, sel("device")), Kernel::CnnToTex),
-    ) else {
-        return Err("kernels de copia no disponibles");
+    let device: Id = msg!(Id; encoder, sel("device"));
+    // Por defecto la entrada se copia a un buffer NCHW float32 (lectura rapida) y la
+    // salida va directa a la textura. POLARIS_MPS_CNN_TEXIN=1 lee la textura directo.
+    let tex_in = std::env::var_os("POLARIS_MPS_CNN_TEXIN").is_some();
+    let kernel = if tex_in {
+        Kernel::WinoFusedTex
+    } else {
+        Kernel::WinoFusedBuf2Tex
     };
-    // Las copias usan buffers temporales: el command buffer tiene que retenerlos.
+    let (Some(pso), Some(to_nchw)) = (
+        pipeline(device, kernel),
+        pipeline(device, Kernel::CnnToNchw),
+    ) else {
+        return Err("kernel de Winograd sobre texturas no disponible");
+    };
+    // U vive en la cache por cola: el command buffer tiene que retenerla.
     if command_buffer.is_null() || msg!(i8; command_buffer, sel("retainedReferences")) == 0 {
         return Err("command buffer sin retainedReferences");
     }
@@ -539,46 +565,62 @@ unsafe fn encode_winograd(
     if !(0..=2).contains(&pl) || !(0..=2).contains(&pt) {
         return Err("offset fuera de lo que soporta el Winograd");
     }
-    let device: Id = msg!(Id; encoder, sel("device"));
-    let images = di.size[2] as u32;
+    let images = di.size[2];
     let s0: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = 0);
     let (w_in, h_in) = (
         msg!(u64; s0, sel("width")) as u32,
         msg!(u64; s0, sel("height")) as u32,
     );
     let (q, p) = (di.size[0] as u32, di.size[1] as u32);
-    let xi = packed_info([w_in, h_in, st.c, images]);
-    let yi = packed_info([q, p, st.k, images]);
-    let wi = packed_info([3, 3, st.c, st.k]);
-    let x_bytes = xi.strides[3] as u64 * images as u64;
-    let y_bytes = yi.strides[3] as u64 * images as u64;
-    if xi.strides[3] as u64 != 4 * w_in as u64 * h_in as u64 * st.c as u64 {
-        return Err("tamano");
-    }
-    let (Some(x), Some(y)) = (
-        conv::new_private(device, x_bytes),
-        conv::new_private(device, y_bytes),
-    ) else {
-        return Err("sin memoria para los buffers temporales");
+    // Buffer de entrada NCHW (solo en el camino hibrido). Lo retiene el command buffer.
+    let plane_x = w_in as u64 * h_in as u64 * st.c as u64;
+    let x_buf = if tex_in {
+        std::ptr::null_mut()
+    } else {
+        let Some(x) = conv::new_private(device, 4 * plane_x * images) else {
+            return Err("sin memoria para el buffer de entrada");
+        };
+        msg!((); encoder, sel("setComputePipelineState:"), Id = to_nchw);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = x, u64 = 0, u64 = 0);
+        for i in 0..images {
+            let cp = CopyParams {
+                w: w_in,
+                h: h_in,
+                c: st.c,
+                image: i as u32,
+                ..Default::default()
+            };
+            let s: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = i);
+            msg!((); encoder, sel("setTexture:atIndex:"), Id = s, u64 = 0);
+            msg!((); encoder, sel("setBytes:length:atIndex:"),
+                *const c_void = &cp as *const CopyParams as *const c_void,
+                u64 = std::mem::size_of::<CopyParams>() as u64, u64 = 1);
+            msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+                MTLSize = MTLSize { w: w_in as u64, h: h_in as u64, d: st.c.div_ceil(4) as u64 },
+                MTLSize = MTLSize { w: 8, h: 8, d: 1 });
+        }
+        // MTLBarrierScopeBuffers | Textures
+        msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 3);
+        x
     };
-    let queue: Id = msg!(Id; command_buffer, sel("commandQueue"));
     let args = WinoArgs {
         state: &mut st.wino,
-        queue,
+        queue: msg!(Id; command_buffer, sel("commandQueue")),
         retained: true,
-        x,
+        // x e y no se usan: la entrada y la salida son texturas.
+        x: std::ptr::null_mut(),
         w: st.w_oihw,
-        y,
-        xi,
-        wi,
-        yi,
+        y: std::ptr::null_mut(),
+        xi: packed_info([w_in, h_in, st.c, 1]),
+        wi: packed_info([3, 3, st.c, st.k]),
+        yi: packed_info([q, p, st.k, 1]),
         pad: Padding {
             left: pl,
             right: 0,
             top: pt,
             bottom: 0,
         },
-        n: images,
+        n: 1,
         c: st.c,
         h: h_in,
         w_in,
@@ -586,66 +628,60 @@ unsafe fn encode_winograd(
         p,
         q,
     };
-
-    // 1. textura -> NCHW
-    let tg = MTLSize { w: 8, h: 8, d: 1 };
-    msg!((); encoder, sel("setComputePipelineState:"), Id = to_nchw);
-    msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = x, u64 = 0, u64 = 0);
-    for i in 0..images {
-        let cp = CopyParams {
-            w: w_in,
-            h: h_in,
-            c: st.c,
-            image: i,
-            ..Default::default()
-        };
-        let s: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = i as u64);
-        msg!((); encoder, sel("setTexture:atIndex:"), Id = s, u64 = 0);
+    let out = WinoTexOut {
+        clip_x: di.origin[0] as u32,
+        clip_y: di.origin[1] as u32,
+        k_slices: st.k.div_ceil(4),
+        relu: st.relu as u32,
+    };
+    let bias = st.bias;
+    let result = conv::encode_winograd_with(device, encoder, &args, true, &mut |u, wp| {
+        msg!((); encoder, sel("setComputePipelineState:"), Id = pso);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = u, u64 = 0, u64 = 0);
         msg!((); encoder, sel("setBytes:length:atIndex:"),
-            *const c_void = &cp as *const CopyParams as *const c_void,
-            u64 = std::mem::size_of::<CopyParams>() as u64, u64 = 1);
-        msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
-            MTLSize = MTLSize { w: w_in as u64, h: h_in as u64, d: st.c.div_ceil(4) as u64 },
-            MTLSize = tg);
-    }
-    texture_barrier(encoder);
-    // 2. Winograd (conv.rs)
-    let result = conv::encode_winograd(device, encoder, &args);
-    if let Err(why) = result {
-        // La copia de entrada ya se codifico pero no escribe en la salida: inofensiva.
-        objc::objc_release(x);
-        objc::objc_release(y);
-        return Err(why);
-    }
-    conv::barrier(encoder);
-    // 3. NCHW -> textura, con bias y ReLU
-    msg!((); encoder, sel("setComputePipelineState:"), Id = to_tex);
-    msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = y, u64 = 0, u64 = 0);
-    msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = st.bias, u64 = 0, u64 = 1);
-    for i in 0..images {
-        let cp = CopyParams {
-            w: q,
-            h: p,
-            c: st.k,
-            image: i,
-            clip_x: di.origin[0] as u32,
-            clip_y: di.origin[1] as u32,
-            relu: st.relu as u32,
-        };
-        let d: Id = msg!(Id; dests, sel("objectAtIndex:"), u64 = i as u64);
-        msg!((); encoder, sel("setTexture:atIndex:"), Id = d, u64 = 0);
+            *const c_void = wp as *const conv::WinoParams as *const c_void,
+            u64 = std::mem::size_of::<conv::WinoParams>() as u64, u64 = 1);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = bias, u64 = 0, u64 = 2);
         msg!((); encoder, sel("setBytes:length:atIndex:"),
-            *const c_void = &cp as *const CopyParams as *const c_void,
-            u64 = std::mem::size_of::<CopyParams>() as u64, u64 = 2);
-        msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
-            MTLSize = MTLSize { w: q as u64, h: p as u64, d: st.k.div_ceil(4) as u64 },
-            MTLSize = tg);
+            *const c_void = &out as *const WinoTexOut as *const c_void,
+            u64 = std::mem::size_of::<WinoTexOut>() as u64, u64 = 3);
+        if !x_buf.is_null() {
+            msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = x_buf, u64 = 0, u64 = 4);
+        }
+        // Hasta WTEX_N imagenes por despacho (arreglos de texturas en el kernel).
+        let mut i = 0;
+        while i < images {
+            let g = (images - i).min(WTEX_N);
+            let mut texs: [Id; 2 * WTEX_N as usize] = [std::ptr::null_mut(); 2 * WTEX_N as usize];
+            for j in 0..WTEX_N {
+                // los huecos repiten la ultima imagen: no se leen ni se escriben
+                let idx = i + j.min(g - 1);
+                texs[j as usize] = msg!(Id; sources, sel("objectAtIndex:"), u64 = idx);
+                texs[(WTEX_N + j) as usize] = msg!(Id; dests, sel("objectAtIndex:"), u64 = idx);
+            }
+            msg!((); encoder, sel("setTextures:withRange:"),
+                *const Id = texs.as_ptr(), NSRange = NSRange { location: 0, length: 2 * WTEX_N });
+            let mut wpg = *wp;
+            wpg.t = (g as u32) * wp.tiles_per_img;
+            wpg.off_x = i * plane_x;
+            wpg.stride_x = plane_x;
+            msg!((); encoder, sel("setBytes:length:atIndex:"),
+                *const c_void = &wpg as *const conv::WinoParams as *const c_void,
+                u64 = std::mem::size_of::<conv::WinoParams>() as u64, u64 = 1);
+            let groups = MTLSize {
+                w: (wpg.t as u64).div_ceil(WINO_TILE),
+                h: (wp.k as u64).div_ceil(WINO_TILE),
+                d: 1,
+            };
+            msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+                MTLSize = groups, MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+            i += g;
+        }
+    });
+    if !x_buf.is_null() {
+        objc::objc_release(x_buf);
     }
-    texture_barrier(encoder);
-    // El command buffer los retiene hasta terminar (retainedReferences).
-    objc::objc_release(x);
-    objc::objc_release(y);
-    Ok(())
+    result
 }
 
 extern "C" fn cnn_dealloc(this: Id, cmd: Sel) {

@@ -67,7 +67,6 @@ kernel void polaris_cnn_conv(texture2d_array<float, access::read> src [[texture(
         dst.write(r, uint2(p.clip_x + gid.x, p.clip_y + gid.y), k0 + j);
     }
 }
-
 // --- Camino Winograd: MPSImage <-> buffer NCHW float32 ---------------------------
 // El Winograd de conv.rs (wino.metal) lee y escribe buffers NCHW en float32. Para
 // usarlo con MPSCNNConvolution se copia la textura a un buffer y el resultado de
@@ -93,17 +92,3 @@ kernel void polaris_cnn_tex_to_nchw(texture2d_array<float, access::read> src [[t
     for (uint j = 0; j < n; j++) dst[base + j * plane] = v[j];
 }
 
-kernel void polaris_cnn_nchw_to_tex(device const float *src [[buffer(0)]],
-                                    device const float4 *bias [[buffer(1)]],
-                                    constant CopyParams &p [[buffer(2)]],
-                                    texture2d_array<float, access::write> dst [[texture(0)]],
-                                    uint3 gid [[thread_position_in_grid]]) {
-    if (gid.x >= p.w || gid.y >= p.h || gid.z * 4 >= p.c) return;
-    size_t plane = size_t(p.w) * p.h;
-    size_t base = (size_t(p.image) * p.c + gid.z * 4) * plane + size_t(gid.y) * p.w + gid.x;
-    uint n = min(4u, p.c - gid.z * 4);
-    float4 v = bias[gid.z];
-    for (uint j = 0; j < n; j++) v[j] += src[base + j * plane];
-    if (p.relu) v = max(v, 0.0f);
-    dst.write(v, uint2(p.clip_x + gid.x, p.clip_y + gid.y), gid.z);
-}
