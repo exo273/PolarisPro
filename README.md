@@ -26,7 +26,7 @@ Detalle y fuentes: [plan técnico](docs/es/plan.md).
 ## Ruta
 
 1. **Plugin MPS para Polaris** sobre el driver actual: GEMM (✅ [polaris-mps](docs/es/polaris-mps.md), [PyTorch MPS](docs/es/pytorch.md)) y convoluciones Winograd 3×3 (experimentales, opt-in).
-2. Kernel en Rust (PCI, memoria, anillos, PowerPlay, pantalla DCE 11.2), probado primero desde Linux con VFIO.
+2. **Base portable en Rust** (fase 0 en curso: [`polaris-pro-core`](docs/es/fase-0.md)), seguida de kernel (PCI, memoria, anillos, PowerPlay, pantalla DCE 11.2), probado primero desde Linux con VFIO.
 3. RADV + ACO en macOS (Vulkan nativo).
 4. Plugin Metal: Metal 3 (mesh y ray tracing emulados), luego Metal 4.
 
@@ -69,7 +69,7 @@ Open driver for AMD Polaris (RX 470/480/570/580/590, `gfx803`) on macOS, aiming 
 - MPS uses driver kernels when the `MTLDevice` responds to `newMatrixMultiplicationWithTransposeLeft:…` (or `newCNNConvolutionWithDescriptor:convolutionData:`) and its name contains "AMD" or "Intel". Apple's Navi driver does this with ROCm Tensile embedded; the Polaris driver has no plugin.
 - fp32 GEMM on the RX 580 today: MPS 2.0–3.0 TFLOPS; a simple LDS-tiled Metal GEMM reaches 3.5 TFLOPS at N=8192. Measured FMA ceiling 5.8 TFLOPS (6.5 theoretical).
 
-**Route:** (1) MPS plugin for Polaris on top of the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) Rust kernel driver (PCI, memory, rings, PowerPlay, DCE 11.2 display), first exercised from Linux via VFIO; (3) RADV + ACO on macOS; (4) Metal plugin — Metal 3 with emulated mesh/ray tracing, then Metal 4.
+**Route:** (1) MPS plugin for Polaris on top of the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) [portable Rust base `polaris-pro-core`](docs/es/fase-0.md) (phase 0 in progress), then a kernel driver (PCI, memory, rings, PowerPlay, DCE 11.2 display) first exercised from Linux via VFIO; (3) RADV + ACO on macOS; (4) Metal plugin — Metal 3 with emulated mesh/ray tracing, then Metal 4.
 
 The detailed plan is currently in Spanish: [docs/es/plan.md](docs/es/plan.md). Probes are in [`research/probes/`](research/probes/).
 

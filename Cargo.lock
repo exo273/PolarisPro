@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "polaris-mps"
 version = "0.1.0"
+
+[[package]]
+name = "polaris-pro-core"
+version = "0.1.0"

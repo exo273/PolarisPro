@@ -211,12 +211,13 @@ Recomendación: con la licencia PolyForm Strict, **B** (traductor propio) evita 
 
 Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo con las fases 2-6 (kernel), y las dos mitades se juntan en la fase 7.
 
-### Fase 0 — Herramientas (1-2 semanas)
-- Rust nightly + `rust-src` (`~/.cargo/bin/rustup toolchain install nightly --component rust-src`; hoy solo hay stable 1.100.1) para `-Z build-std=core,alloc`.
-- Target `x86_64-apple-darwin-kext`: `no_std`, `panic=abort`, sin red zone, sin SSE/AVX (los kexts no guardan el estado FP), `code-model=kernel`, `relocation-model=static`.
-- Kext "hola": clase C++ `IOService` que llama a `extern "C"` en una staticlib Rust; allocator sobre `IOMalloc`, logs sobre `IOLog`. Firma ad hoc y carga en el Auxiliary Kernel Collection con `kmutil`.
-- Workspace `polaris-rs`: `polaris-core` (no_std), `polaris-vfio`, `polaris-kext`, `polaris-mtl`, `regs-gen`.
-- **Criterio:** el kext carga y descarga en Tahoe sin panic.
+### Fase 0 — Herramientas (en curso)
+- **Hecho:** `crates/polaris-pro-core` (`no_std`, sin `alloc`): contratos para MMIO, DMA, reloj, interrupciones y logs; ventana de registros alineada y acotada, probada con adaptador en memoria. El workspace conserva `polaris-mps` como crate separado. `cargo test -p polaris-pro-core` pasa en el host; esto **no** prueba un kext ni acceso a la GPU.
+- **Hecho:** Rust nightly con `rust-src` instalado para ensayar `-Z build-std=core` cuando exista un target de kernel comprobado. El compilador x86_64 de Apple advierte que desactivar SSE2 con `-C target-feature=-sse2` rompe el ABI: no tratar ese flag como solución ni enlazar código de kernel hasta resolverlo con un target/ABI validado y desensamblado.
+- **Siguiente:** target de kernel con `no_std`, `panic=abort`, sin red zone, sin uso de FP/SIMD ni llamadas que dependan del ABI SSE, code model y relocaciones comprobados en el objeto final. Verificar las instrucciones con `otool` antes de usarlo.
+- **Siguiente:** kext de laboratorio que **no se enlaza con la GPU**: clase C++ `IOService` mínima llama a una función Rust estática sin asignaciones; después integrar allocator `IOMalloc` y logs `IOLog`. Usar el SDK/KDK exacto y probar primero el enlace y firmas, sin instalarlo hasta tener respaldo, rollback y autorización para reiniciar.
+- Más adelante: `polaris-vfio`, `polaris-kext`, `polaris-mtl`, `regs-gen`; no crear crates vacíos para dar una falsa impresión de avance.
+- **Criterio pendiente:** el kext carga y descarga en Tahoe sin panic, con pruebas y logs reales. La fase 0 no está completa.
 
 ### Fase 1 — Plugin Metal 3/4 con backend falso (2-4 semanas)
 - Plugin esqueleto en `/Library/GPUBundles` con `featureProfile` `0x2712` y el hook que añade 5002.
