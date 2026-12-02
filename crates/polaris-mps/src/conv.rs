@@ -340,27 +340,27 @@ fn conv_enabled() -> bool {
 /// Debe coincidir con `struct WinoParams` de wino.metal.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct WinoParams {
-    c: u32,
-    h: u32,
-    w: u32,
-    k: u32,
-    p: u32,
-    q: u32,
-    pt: i32,
-    pl: i32,
-    tiles_w: u32,
-    tiles_per_img: u32,
-    t: u32,
-    ldv: u32,
-    off_x: u64,
-    off_w: u64,
-    off_y: u64,
-    stride_x: u64,
-    stride_y: u64,
-    plane_u: u64,
-    plane_v: u64,
-    plane_m: u64,
+pub(crate) struct WinoParams {
+    pub(crate) c: u32,
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+    pub(crate) k: u32,
+    pub(crate) p: u32,
+    pub(crate) q: u32,
+    pub(crate) pt: i32,
+    pub(crate) pl: i32,
+    pub(crate) tiles_w: u32,
+    pub(crate) tiles_per_img: u32,
+    pub(crate) t: u32,
+    pub(crate) ldv: u32,
+    pub(crate) off_x: u64,
+    pub(crate) off_w: u64,
+    pub(crate) off_y: u64,
+    pub(crate) stride_x: u64,
+    pub(crate) stride_y: u64,
+    pub(crate) plane_u: u64,
+    pub(crate) plane_v: u64,
+    pub(crate) plane_m: u64,
 }
 
 pub(crate) struct WinoArgs {
@@ -472,9 +472,34 @@ pub(crate) unsafe fn encode_winograd(
     encoder: Id,
     a: &WinoArgs,
 ) -> Result<(), &'static str> {
-    let (Some(pf), Some(pw), Some(pfill), Some(pchk)) = (
+    let Some(pw) = pipeline(device, Kernel::WinoFused) else {
+        return Err("kernels de Winograd no disponibles");
+    };
+    encode_winograd_with(device, encoder, a, false, &mut |u, wp| {
+        // 4. kernel fusionado
+        msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
+        set_buf(encoder, u, 0);
+        set_buf(encoder, a.x, 1);
+        set_buf(encoder, a.y, 2);
+        set_params(encoder, wp, 3);
+        msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            MTLSize = MTLSize { w: (wp.t as u64).div_ceil(WINO_FT), h: (wp.k as u64).div_ceil(WINO_FK), d: 1 },
+            MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+    })
+}
+
+/// Prepara U (con la cache por cola) y llama a `last(U, params)` para el despacho final.
+/// `immutable`: los pesos no cambian nunca (cnn.rs los copia al crear): con la cache ya
+/// creada no se vuelve a comparar W contra Snap.
+pub(crate) unsafe fn encode_winograd_with(
+    device: Id,
+    encoder: Id,
+    a: &WinoArgs,
+    immutable: bool,
+    last: &mut dyn FnMut(Id, &WinoParams),
+) -> Result<(), &'static str> {
+    let (Some(pf), Some(pfill), Some(pchk)) = (
         pipeline(device, Kernel::WinoFilterT),
-        pipeline(device, Kernel::WinoFused),
         pipeline(device, Kernel::WinoFill),
         pipeline(device, Kernel::WinoSnapCheck),
     ) else {
@@ -506,9 +531,11 @@ pub(crate) unsafe fn encode_winograd(
         st.cache = Box::into_raw(Box::<WeightCache>::default()) as usize;
     }
     let cache = &mut *(st.cache as *mut WeightCache);
+    let mut fresh = false;
     let qc = match cache.per_queue.get(&(a.queue as usize)) {
         Some(qc) if qc.n_weights == n_weights => qc,
         _ => {
+            fresh = true;
             cache.per_queue.remove(&(a.queue as usize));
             let (Some(u), Some(snap), Some(args)) = (
                 new_private(device, 16 * plane_u * 4),
@@ -560,7 +587,12 @@ pub(crate) unsafe fn encode_winograd(
         plane_m: 0,
     };
     let filter_tg = MTLSize { w: 64, h: 4, d: 1 };
-    let use_cache = !matches!(std::env::var("POLARIS_MPS_WCACHE").as_deref(), Ok("0"));
+    if immutable && !fresh {
+        last(qc.u, &wp);
+        return Ok(());
+    }
+    let use_cache =
+        !immutable && !matches!(std::env::var("POLARIS_MPS_WCACHE").as_deref(), Ok("0"));
     if use_cache {
         // 1. Args = 0
         encode_fill(encoder, pfill, qc.args, 3, 0);
@@ -597,15 +629,7 @@ pub(crate) unsafe fn encode_winograd(
             MTLSize = MTLSize { w: k, h: c, d: 1 }, MTLSize = filter_tg);
     }
     barrier(encoder);
-    // 4. kernel fusionado
-    msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
-    set_buf(encoder, qc.u, 0);
-    set_buf(encoder, a.x, 1);
-    set_buf(encoder, a.y, 2);
-    set_params(encoder, &wp, 3);
-    msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-        MTLSize = MTLSize { w: t.div_ceil(WINO_FT), h: k.div_ceil(WINO_FK), d: 1 },
-        MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+    last(qc.u, &wp);
     Ok(())
 }
 
