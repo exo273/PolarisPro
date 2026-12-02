@@ -212,21 +212,50 @@ valores de hasta 1,7).
 DYLD_INSERT_LIBRARIES=target/release/libpolaris_mps.dylib target/cnn-check
 ```
 
-**Rendimiento (tiempo de GPU, RX 580):**
+**Qué capas toma:** solo 3×3, stride 1, C y K ≥ 128 y K·C ≤ 65 536. Todo lo demás se
+rechaza al crear y lo hace Apple. `POLARIS_MPS_WINO_ALL=1` toma también las demás 3×3
+(para medir).
 
-| Caso | Apple | PolarisPro |
+**Cómo:** Winograd F(2×2,3×3) fusionado de `wino.metal`, en versión híbrida
+(`polaris_wino_fused_buf2tex`):
+
+1. La entrada se copia de la textura a un buffer NCHW float32.
+2. El kernel fusionado lee ese buffer y escribe la textura de salida directamente, con
+   bias y ReLU. Toma hasta 8 imágenes por despacho, con arreglos de texturas.
+3. U se calcula una vez por cola: los pesos son nuestros y no cambian.
+
+El kernel directo (`polaris_cnn_conv`) solo queda de respaldo, para lo que el Winograd
+rechace al codificar.
+
+**Rendimiento (tiempo de GPU, RX 580; 3 corridas, ±10 % de ruido):**
+
+| Capa 3×3 | Apple | PolarisPro |
 |---|---|---|
-| C=8 K=8 16×16 3×3 | 0,029 ms | 0,030 ms |
-| C=64 K=128 28×28 1×1 | 0,040 ms | 0,037 ms |
-| C=16 K=16 32×32 5×5 | 0,073 ms | 0,107 ms |
-| C=64 K=64 56×56 3×3 | 0,127 ms | 0,301 ms |
-| C=128 K=128 28×28 3×3, 4 imágenes | 0,304 ms | 1,612 ms |
+| C=128 112×112 | 1,07–1,12 ms | 1,05–1,34 ms |
+| C=256 56×56 | 1,08–1,09 ms | 1,07–1,15 ms |
+| C=128 28×28, 4 imágenes | 0,31–0,33 ms | 0,49–0,50 ms |
+| C=128→256 27×27, 2 imágenes | 0,26–0,29 ms | 0,46–0,47 ms |
 
-El kernel es directo, sin tiles ni LDS. Empata en capas chicas y en 1×1, y pierde
-2,4–5,3× en 3×3 medianas y grandes. Probé calcular 4 capas de salida por hilo y fue 2–3×
-más lento: había menos hilos en vuelo. Por eso queda opt-in. El siguiente paso es un
-kernel por tiles, o reusar el Winograd de `newNDArrayConvolution2DWithDescriptor:`
-copiando de textura a buffer.
+- En capas grandes **empata** con Apple.
+- En 28×28 y menores **pierde 1,6–1,8×**. Hay pocas teselas, así que la GPU queda
+  medio vacía. La decisión se toma al crear la convolución, sin el tamaño de la imagen,
+  y al codificar ya no se puede devolver a MPS.
+
+Probé tres variantes:
+
+| Variante | C=128 112×112 | C=256 56×56 |
+|---|---|---|
+| Copia de entrada y salida a NCHW | 1,19 ms | 1,49 ms |
+| Leer la textura directo (`POLARIS_MPS_CNN_TEXIN=1`) | 1,31–1,44 ms | 1,88–2,20 ms |
+| **Híbrida (por defecto)** | 1,05–1,34 ms | 1,07–1,15 ms |
+
+Leer la textura directo es más lento: cada texel float16 trae 4 canales, y eso pesa más
+que un float32 de un buffer. Leer los texeles como `float4` en un solo hilo fue 4–5×
+más lento, por la presión de registros.
+
+En la API MPSCNN, Apple es más rápido que en MPSGraph. En C=128 112×112 tarda ~1,1 ms,
+y nuestro Winograd sobre buffers tarda 0,87 ms. Para ganar en capas chicas haría falta
+un tile más chico cuando hay pocas teselas.
 
 ## Pendiente
 
