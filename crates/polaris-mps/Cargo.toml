@@ -1,0 +1,11 @@
+[package]
+name = "polaris-mps"
+version = "0.1.0"
+description = "MPS plugin for AMD Polaris (gfx803) on macOS: faster GEMM for MetalPerformanceShaders"
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]

@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/polaris-mps"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license-file = "LICENSE.md"
+repository = "https://github.com/exo273/PolarisPro"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

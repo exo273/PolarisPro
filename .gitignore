@@ -1,7 +1,3 @@
 .DS_Store
 /target/
 *.o
-*.dylib
-research/probes/*
-!research/probes/*.m
-!research/probes/*.swift
