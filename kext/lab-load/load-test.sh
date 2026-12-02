@@ -1,0 +1,57 @@
+#!/bin/bash
+# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+#
+# Carga el kext de laboratorio, captura su log y lo descarga, todo seguido.
+# DEBE correr como root:  sudo kext/lab-load/load-test.sh
+#
+# Importante: si el kext provoca un panic al cargar, este script NO alcanza a
+# descargarlo (el kernel cae en kmutil load). Por eso el kext es solo-C, sin
+# IOKit ni vtables: el intento anterior con una clase IOService hizo NX fault
+# dentro de OSKext::load. Antes de correr esto, revisa que `verify.py` pase.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Hay que correrlo como root: sudo $0" >&2
+  exit 1
+fi
+
+bundle="${1:-$PWD/target/lab-load/PolarisProLabLoad.kext}"
+bundle_id="cl.polarispro.lab.load"
+
+if [ ! -d "$bundle" ]; then
+  echo "No existe el bundle: $bundle" >&2
+  exit 1
+fi
+
+# kmutil exige root:wheel. Lo ajustamos aqui (ya somos root).
+chown -R root:wheel "$bundle"
+
+echo "== Estado previo =="
+kmutil showloaded 2>/dev/null | grep -i "$bundle_id" && {
+  echo "Ya estaba cargado; lo descargo primero."
+  kmutil unload -b "$bundle_id" || true
+}
+
+start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+echo "== Cargando $bundle =="
+# timeout evita colgar la terminal si kmutil se queda esperando aprobacion.
+if ! /usr/bin/timeout 60 kmutil load -p "$bundle"; then
+  echo "kmutil load fallo o expiro. Reviso el log igualmente." >&2
+fi
+
+echo "== Esperando a que start() registre en el log =="
+sleep 2
+
+echo "== Log del kext (desde $start_ts) =="
+log show --start "$start_ts" --predicate 'eventMessage CONTAINS "PolarisProLabLoad"' 2>/dev/null \
+  | grep -iE "PolarisProLabLoad" || echo "(sin lineas; quizas no cargo)"
+
+echo "== Estado cargado =="
+kmutil showloaded 2>/dev/null | grep -i "$bundle_id" || echo "(no figura cargado)"
+
+echo "== Descargando =="
+kmutil unload -b "$bundle_id" || echo "unload fallo (quizas no estaba cargado)"
+
+echo "== Estado final =="
+kmutil showloaded 2>/dev/null | grep -i "$bundle_id" && echo "AUN CARGADO (revisar)" || echo "descargado, ok"

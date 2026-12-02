@@ -85,4 +85,25 @@ kmod_info_t *_antimain = &kmod_info;
 Tras esto el binario no deja `__realmain`/`__antimain` sin resolver y sigue sin SIMD.
 El `chown root:wheel` también es obligatorio: `kmutil` rechaza un bundle `501:20`.
 
-Criterio de cierre: **pendiente** la línea de log de la carga real y la prueba de reinicio.
+### Panic al cargar la clase IOKit (NX fault) → kext solo-C
+
+El primer `kmutil load` con una clase `IOService` **colgó la máquina**. El `.panic`
+mostró un **Kernel NX fault** dentro de `OSKext::load`, antes de `start()`: un salto a
+una página no ejecutable (`0x…980`, dentro de `__DATA`). Causa: enlazar a mano una clase
+C++ IOKit con `ld -kext` deja la **vtable de `IOService`/`OSMetaClass` sin ligar bien**;
+el kernel de Tahoe la construye con `kmutil create` y un parcheo de vtables que el enlace
+manual no hace. La llamada virtual a `registerService()` (`callq *0x5b0(%rax)`) saltaba a
+basura.
+
+Decisión: para la Fase 0 **no hace falta IOKit**. El kext de laboratorio pasó a ser
+**solo-C**: sin `OSMetaClass`, sin `IOService`, sin personalidad. `kmod_info.start` apunta
+directo a una función C que llama a Rust y a `IOLog`; `stop` limpia. El binario ahora solo
+importa `_IOLog` (cero vtables), lo que elimina toda esa clase de fallo.
+
+Prueba de carga segura: `sudo kext/lab-load/load-test.sh` carga, lee el log y descarga en
+un solo paso, con `timeout` para no colgar la terminal. Si un kext llegara a hacer panic al
+cargar, ningún script alcanza a descargarlo; por eso se evita IOKit y se corre `verify.py`
+antes.
+
+Criterio de cierre: **pendiente** la línea de log de la carga real (`abi=0x42661948
+selftest=0`) y la descarga limpia.
