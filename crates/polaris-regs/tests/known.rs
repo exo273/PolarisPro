@@ -10,3 +10,8 @@ fn gfx_8_0() {
         Field::new(0x8000_0000, 31)
     );
 }
+
+#[test]
+fn gmc_8_1() {
+    assert_eq!(gmc_8_1::mm::MC_VM_FB_LOCATION, 0x809);
+}
