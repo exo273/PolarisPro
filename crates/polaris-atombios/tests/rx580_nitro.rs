@@ -1,0 +1,93 @@
+// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+//! Prueba contra la VBIOS real de la Sapphire Nitro+ RX 580 8 GB (113-3E366DU-S4Y).
+//!
+//! La ROM no se versiona: se vuelca con `python3 tools/dump-vbios.py`. Sin ella,
+//! o si es de otra tarjeta, la prueba se salta. Los valores esperados salen de
+//! `upp 0.2.4 dump` (implementación independiente) sobre la misma ROM.
+use polaris_atombios::powerplay::PowerPlay;
+use polaris_atombios::AtomBios;
+
+fn rom() -> Option<Vec<u8>> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/vbios/polaris.rom"
+    );
+    let image = std::fs::read(path).ok()?;
+    let ours = AtomBios::new(&image).ok()?.subsystem().ok()? == (0x1da2, 0xe366);
+    if !ours {
+        eprintln!("ROM de otra tarjeta; se salta");
+    }
+    ours.then_some(image)
+}
+
+#[test]
+fn powerplay_matches_upp() {
+    let Some(image) = rom() else {
+        eprintln!("sin target/vbios/polaris.rom; se salta");
+        return;
+    };
+    let bios = AtomBios::new(&image).unwrap();
+    let pp = PowerPlay::new(&bios).unwrap();
+    assert_eq!(
+        (pp.header.size, pp.header.format_rev, pp.header.content_rev),
+        (833, 7, 1)
+    );
+    assert_eq!((pp.golden_pp_id, pp.golden_revision), (1742, 10500));
+    assert_eq!(pp.platform_caps, 16_941_056);
+    assert_eq!(
+        (pp.max_od_engine_clock, pp.max_od_memory_clock),
+        (200_000, 225_000)
+    );
+    assert_eq!(pp.power_control_limit, 50);
+
+    let sclk: Vec<_> = pp
+        .sclk_levels()
+        .unwrap()
+        .iter()
+        .map(|l| l.unwrap())
+        .collect();
+    let clocks: Vec<u32> = sclk.iter().map(|l| l.sclk).collect();
+    assert_eq!(
+        clocks,
+        [30000, 75100, 104800, 115800, 124000, 130900, 136400, 141100]
+    );
+    let vdd: Vec<u8> = sclk.iter().map(|l| l.vddc_index).collect();
+    assert_eq!(vdd, [0, 1, 2, 3, 4, 5, 6, 7]);
+    // CKSVOffsetandDisable = 128 solo en el nivel 0: Linux lo marca deshabilitado.
+    let enabled: Vec<bool> = sclk.iter().map(|l| l.enabled).collect();
+    assert_eq!(enabled, [false, true, true, true, true, true, true, true]);
+    assert!(sclk.iter().all(|l| l.sclk_offset == Some(0)));
+
+    let mclk: Vec<_> = pp
+        .mclk_levels()
+        .unwrap()
+        .iter()
+        .map(|l| l.unwrap())
+        .collect();
+    let rows: Vec<(u32, u8, u16, u16)> = mclk
+        .iter()
+        .map(|l| (l.mclk, l.vddc_index, l.vddci, l.mvdd))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (30000, 0, 800, 1000),
+            (100000, 8, 850, 1000),
+            (200000, 11, 950, 1000)
+        ]
+    );
+
+    let vddc: Vec<u16> = pp
+        .vddc_lookup()
+        .unwrap()
+        .iter()
+        .map(|v| v.unwrap().vdd)
+        .collect();
+    assert_eq!(
+        vddc,
+        [
+            750, 0xff02, 0xff03, 0xff04, 0xff05, 0xff06, 0xff07, 0xff08, 800, 850, 900, 950, 1000,
+            1050, 1100, 1150
+        ]
+    );
+}
