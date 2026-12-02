@@ -138,8 +138,9 @@ fn main() {
             };
             let theirs = theirs.map_or("-".to_string(), |t| format!("{t:#010x}"));
             println!(
-                "   {name:<18} {:>#8x} {ours:>#12010x} {theirs:>12}  {verdict}  [{block}]",
-                byte_offset(dword)
+                "   {name:<18} {:>#8x} {:>12} {theirs:>12}  {verdict}  [{block}]",
+                byte_offset(dword),
+                format!("{ours:#010x}")
             );
         }
     }
