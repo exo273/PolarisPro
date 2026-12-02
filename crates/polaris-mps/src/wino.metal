@@ -262,6 +262,49 @@ kernel void polaris_wino_filter_t(device const float* Wt [[buffer(0)]],
     }
 }
 
+// Cache de U validada en la GPU por contenido.
+//
+// MPSGraph reutiliza el mismo MTLBuffer de pesos entre ejecuciones, y el contenido puede
+// cambiar (entrenamiento, pesos alimentados por el usuario), asi que la identidad del
+// buffer no basta. Snap guarda una copia bit a bit de los pesos con que se calculo U.
+//   1. polaris_wino_fill: pone en cero los argumentos del despacho indirecto (y, al crear
+//      la cache, llena Snap con 0xFFFFFFFF, un NaN que ningun peso real tiene).
+//   2. polaris_wino_snap_check: compara W con Snap (lectura contigua) y, donde difieren,
+//      actualiza Snap y escribe en Args el tamano de grilla de polaris_wino_filter_t.
+//   3. polaris_wino_filter_t se despacha de forma indirecta con Args: 0 threadgroups si
+//      los pesos no cambiaron, la grilla completa si cambio cualquier valor.
+// Con pesos sin cambios el costo es leer W y Snap una vez, sin escrituras en U.
+struct WinoCheck {
+    uint  n;          // floats de W
+    uint  gx, gy;     // grilla de polaris_wino_filter_t (threadgroups de 64x4)
+    uint  _pad;
+    ulong offW;       // en floats
+};
+
+kernel void polaris_wino_fill(device uint* Buf [[buffer(0)]],
+                              constant uint2& nv [[buffer(1)]],   // (cantidad, valor)
+                              uint gid [[thread_position_in_grid]])
+{
+    if (gid < nv.x) Buf[gid] = nv.y;
+}
+
+kernel void polaris_wino_snap_check(device const uint* Wt   [[buffer(0)]],
+                                    device uint*       Snap [[buffer(1)]],
+                                    device uint*       Args [[buffer(2)]],
+                                    constant WinoCheck& ck  [[buffer(3)]],
+                                    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= ck.n) return;
+    uint w = Wt[ck.offW + gid];
+    if (w != Snap[gid]) {
+        Snap[gid] = w;
+        // varios hilos pueden escribir: todos escriben los mismos valores
+        Args[0] = ck.gx;
+        Args[1] = ck.gy;
+        Args[2] = 1u;
+    }
+}
+
 template <bool PF>
 static inline void wino_fused(device const float* U, device const float* X, device float* Y,
                               constant WinoParams& wp, uint2 tg, uint t,

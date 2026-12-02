@@ -42,7 +42,8 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
 | `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd fusionado para 3×3 con C, K ≥ 128; GEMM implícito para el resto) |
-| `POLARIS_MPS_WINO_ALL=1` | Usa Winograd también con C o K < 128 |
+| `POLARIS_MPS_WINO_ALL=1` | Usa Winograd también con C o K < 128, o con K·C > 65536 |
+| `POLARIS_MPS_WCACHE=0` | Desactiva la caché de pesos transformados |
 | `MPS_LOG_INFO=1` | Log de Apple: `Plugin` o `Internal Matrix Multiply` |
 
 Límite: `DYLD_INSERT_LIBRARIES` no funciona en apps con hardened runtime ni en binarios de Apple. Para esas apps hará falta otro mecanismo de carga (pendiente).
@@ -142,7 +143,39 @@ No ayudaron: leer U con `float4` (+5–10 %, peor) y compartir columnas de la ve
 
 - **C ≥ 128:** empata o gana hasta un 15 % en GPU, y gana entre un 9 y un 21 % en tiempo de pared.
 - **C = 64:** el 3×3 de Apple sigue ganando (0,82 frente a 0,95 ms), así que esos casos se devuelven a MPS. `POLARIS_MPS_WINO_ALL=1` fuerza Winograd en todos los casos.
-- **Transformación del filtro:** se repite en cada llamada, porque los pesos pueden cambiar entre llamadas (por ejemplo, en entrenamiento). En C512 cuesta 0,3–0,9 ms. Guardar U en caché para pesos constantes (inferencia) es la próxima mejora clara.
+- **Transformación del filtro:** ahora usa caché (ver abajo).
+
+**Caché de pesos transformados (U).** Cada nodo de convolución guarda, por cola de comandos, U y una copia bit a bit de los pesos (Snap). En cada llamada:
+
+1. `polaris_wino_snap_check` compara W con Snap (lectura contigua). Donde difieren, actualiza Snap y escribe los argumentos de un despacho indirecto.
+2. `polaris_wino_filter_t` se lanza con `dispatchThreadgroupsWithIndirectBuffer`. Si los pesos no cambiaron, se lanza con 0 threadgroups.
+
+La caché se valida por contenido y no por identidad del buffer. MPSGraph entrega el mismo `MTLBuffer` de pesos en cada ejecución (lo comprobé con una sonda), tanto para pesos constantes como para placeholders, y el contenido puede cambiar (entrenamiento). La caché se libera en `-dealloc` del nodo. `POLARIS_MPS_WCACHE=0` la desactiva.
+
+**Verificación:** `CHECK=1 target/conv-bench` ahora repite cada caso después de modificar pesos dentro del mismo buffer. `target/wcache-tune` comprueba los casos en frío, sin cambios y con un solo peso modificado. Todo da OK.
+
+**Filtro aislado** (`target/wcache-tune`, tiempo de GPU):
+
+| C = K | Recalcular siempre | Caché, pesos sin cambios |
+|---|---|---|
+| 128 | 0,021 ms | 0,020 ms |
+| 256 | 0,110 ms | 0,057 ms |
+| 512 | 0,682 ms | 0,094 ms |
+
+**Dentro de MPSGraph** (mediana de 5 corridas alternadas, tiempo de GPU):
+
+| Capa | Apple | Recalcular | Con caché |
+|---|---|---|---|
+| C128→128 112² | 0,871 | 0,912 | 0,907 |
+| C256→256 56² | 1,089 | 1,040 | **0,986** |
+| lote 4, C256 56² | 3,371 | 3,540 | 3,393 |
+
+La ganancia es pequeña (hasta 0,15 ms), porque en las capas donde se usa Winograd la transformación del filtro ya era barata. En C512 ahorraría ~0,6 ms, pero esas capas no se usan, por dos razones:
+
+- **C512 28²:** MPS no le pasa la capa al plugin.
+- **C512 56²:** MPS sí se la pasa, pero el kernel fusionado tarda 6,3 ms frente a 3,4 ms de Apple. U ocupa 16 MB y no cabe en la L2 de 2 MB, así que el kernel queda limitado por memoria. Por eso el plugin devuelve a MPS las capas con K·C > 65536. `POLARIS_MPS_WINO_ALL=1` fuerza Winograd igual.
+
+Hay una corrección respecto de mediciones anteriores: algunas cifras de "C512 28²" con el plugin activo eran en realidad de Apple, porque MPS no le pasaba esa capa al plugin.
 
 La convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`) hasta probarla con modelos reales.
 
@@ -151,6 +184,6 @@ La convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`) hasta probarla co
 ## Pendiente
 
 - Afinar NT/TT, que todavía están lejos del techo (FMA 5,8 TFLOPS).
-- Convoluciones: caché de U para pesos constantes; Winograd que gane con C = 64; F(4×4,3×3); `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
+- Convoluciones: Winograd que gane con C = 64 y con K·C grande (bloques de K que reutilicen U en L2); F(4×4,3×3); `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
 - Probar con apps reales (Core ML, PyTorch MPS) y medir el efecto completo.
 - Cargar el plugin en apps con hardened runtime.

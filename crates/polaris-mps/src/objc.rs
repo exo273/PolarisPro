@@ -24,6 +24,8 @@ extern "C" {
     pub fn class_getName(cls: Class) -> *const c_char;
     pub fn objc_msgSend();
     pub fn objc_msgSend_stret();
+    pub fn objc_msgSendSuper();
+    pub fn class_getSuperclass(cls: Class) -> Class;
     pub fn objc_release(obj: Id);
 }
 

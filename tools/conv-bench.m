@@ -37,7 +37,16 @@ static int run(id<MTLDevice> d, id<MTLCommandQueue> q, Case c, int check) {
   double t=(now()-t0)/reps;
   if(getenv("GPUTIME")) printf("     [cpu encode %.3f ms, gpu %.3f ms por iteracion]\n",tenc/reps*1e3,gpu/reps*1e3);
   int ok=1; double maxerr=0;
-  if(check){
+  // Con CHECK, se verifica dos veces: con los pesos originales y despues de modificar
+  // pesos dentro del MISMO MTLBuffer (como en entrenamiento), lo que debe invalidar
+  // cualquier cache de pesos transformados.
+  for(int pass=0; check && pass<2; pass++){
+    if(pass==1){
+      for(size_t i=0;i<nw;i+=13) pw[i]=-pw[i]+0.05f;
+      [wb didModifyRange:NSMakeRange(0,wb.length)];
+      cb=[MPSCommandBuffer commandBufferFromCommandQueue:q];
+      out=[ex encodeToCommandBuffer:cb inputsArray:inputs resultsArray:nil executionDescriptor:nil]; [cb commit]; [cb waitUntilCompleted];
+    }
     size_t ny=(size_t)c.N*c.K*P*Q; float*py=malloc(ny*4); [out[0].mpsndarray readBytes:py strideBytes:nil];
     int padT = c.pad ? ((P-1)*c.stride + (c.R-1)*c.dil + 1 - c.H)/2 : 0, padL = c.pad ? ((Q-1)*c.stride + (c.S-1)*c.dil + 1 - c.W)/2 : 0;
     if(padT<0)padT=0; if(padL<0)padL=0;
@@ -46,7 +55,7 @@ static int run(id<MTLDevice> d, id<MTLCommandQueue> q, Case c, int check) {
         int h=p*c.stride - padT + r*c.dil, ww=qq*c.stride - padL + u*c.dil; if(h<0||h>=c.H||ww<0||ww>=c.W) continue;
         s+=(double)px[(((size_t)n*c.C+ch)*c.H+h)*c.W+ww]*pw[(((size_t)k*c.C+ch)*c.R+r)*c.S+u]; }
       double e=fabs(s-py[(((size_t)n*c.K+k)*P+p)*Q+qq])/(1+fabs(s)); if(e>maxerr) maxerr=e; }
-    ok = maxerr<1e-4; free(py);
+    ok = ok && maxerr<1e-4; free(py);
   }
   printf("%s N=%d C=%3d H=%3d W=%3d K=%3d %dx%d s%d d%d %s -> %dx%d  %6.2f TFLOPS  %8.3f ms%s",
     check?(ok?"OK  ":"FAIL"):"    ", c.N,c.C,c.H,c.W,c.K,c.R,c.S,c.stride,c.dil,c.pad?"SAME ":"VALID",P,Q, flops/t/1e12, t*1e3, check?"":"\n");
@@ -59,15 +68,17 @@ int main(int argc,char**argv){@autoreleasepool{
   Case perf[] = {
     {1, 64,224,224, 64,3,3,1,1,1}, {1,128,112,112,128,3,3,1,1,1}, {1,256, 56, 56,256,3,3,1,1,1}, {1,512, 28, 28,512,3,3,1,1,1},
     {8, 64, 56, 56, 64,3,3,1,1,1}, {1,  3,224,224, 64,3,3,1,1,1},
+    {1,512, 56, 56,512,3,3,1,1,1}, {4,256, 56, 56,256,3,3,1,1,1},
     {1, 64, 56, 56,256,1,1,1,1,1}, {1,256, 56, 56, 64,1,1,1,1,1}, {1,512, 28, 28,512,1,1,1,1,1}, {8,256, 28, 28,256,1,1,1,1,1},
   };
   Case chk[] = {
     {1, 32, 64, 48, 64,3,3,1,1,1}, {2, 16, 33, 17,  8,3,3,1,1,1}, {1,  3, 31, 29, 16,3,3,1,1,1}, {1, 40, 20, 20, 24,3,3,1,1,0},
     {2, 64, 28, 28, 96,1,1,1,1,1}, {1, 17, 13, 11,  5,1,1,1,1,1},
     {1,128, 20, 18,128,3,3,1,1,1}, {2,160, 13, 11,136,3,3,1,1,1}, {1,256, 15, 16,200,3,3,1,1,0},
+    {1,128, 56, 56,128,3,3,1,1,1}, {2,256, 28, 30,192,3,3,1,1,1},
   };
   if(check) for(size_t i=0;i<sizeof chk/sizeof chk[0];i++) fails+=!run(d,q,chk[i],1);
-  else for(size_t i=0;i<sizeof perf/sizeof perf[0];i++) run(d,q,perf[i],0);
+  else for(size_t i=0;i<sizeof perf/sizeof perf[0];i++){ if(getenv("ONLY") && (int)i!=atoi(getenv("ONLY"))) continue; run(d,q,perf[i],0); }
   if(check) printf(fails?"%d casos FALLARON\n":"todos los casos OK\n",fails);
   return fails!=0;
 }}

@@ -15,7 +15,7 @@ use crate::objc::{self, class, sel, Class, Id, Imp, Sel};
 use crate::{is_polaris, msg, pipeline, plog, Kernel, MTLSize, MPS_DATATYPE_FLOAT32};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 pub(crate) const SRC: &str = include_str!("conv.metal");
 pub(crate) const WINO_SRC: &str = include_str!("wino.metal");
@@ -86,6 +86,8 @@ struct ConvState {
     groups: u32,
     data_format: u32,
     weights_format: u32,
+    /// `Box<WeightCache>` del nodo (0 = sin crear). Lo libera `dealloc`.
+    cache: usize,
 }
 
 /// `MPSPluginNDArrayConvolutionSizes` = {x, y, z} (24 bytes). En x86_64 un struct de
@@ -131,6 +133,7 @@ extern "C" fn new_conv2d(device: Id, _cmd: Sel, desc: Id) -> Id {
             groups: uint_prop(desc, "groups") as u32,
             data_format: msg!(u32; desc, sel("dataFormat")),
             weights_format: msg!(u32; desc, sel("weightsFormat")),
+            cache: 0,
         };
         let obj = objc::class_createInstance(CONV_CLASS, std::mem::size_of::<ConvState>());
         (objc::object_getIndexedIvars(obj) as *mut ConvState).write(state);
@@ -221,11 +224,16 @@ extern "C" fn encode(
             && pad.left >= 0
             && pad.top <= 2
             && pad.left <= 2;
-        if wino_shape
-            && (c_in < 128 || k < 128)
-            && std::env::var_os("POLARIS_MPS_WINO_ALL").is_none()
-        {
+        // Limite superior: el kernel fusionado lee U (16*K*C floats) desde L2/VRAM una vez
+        // por bloque de 32 teselas. Con K*C > 65536 (U > 4 MB, L2 de Polaris = 2 MB) queda
+        // limitado por memoria (~8 FLOP/byte): C512 56x56 tarda 6,3 ms frente a 3,4 de Apple.
+        let wino_all = std::env::var_os("POLARIS_MPS_WINO_ALL").is_some();
+        if wino_shape && !wino_all && (c_in < 128 || k < 128) {
             plog!("conv N={n} C={c_in} {h_in}x{w_in} K={k} 3x3 -> MPS interno (Apple gana con C o K < 128)");
+            return 1;
+        }
+        if wino_shape && !wino_all && (c_in as u64) * (k as u64) > 65536 {
+            plog!("conv N={n} C={c_in} {h_in}x{w_in} K={k} 3x3 -> MPS interno (U no cabe en L2)");
             return 1;
         }
         if wino_shape {
@@ -241,6 +249,7 @@ extern "C" fn encode(
                 msg!(Id; command_buffer, sel("commandQueue"))
             };
             let args = WinoArgs {
+                state: objc::object_getIndexedIvars(this) as *mut ConvState,
                 queue,
                 retained,
                 x,
@@ -355,6 +364,7 @@ struct WinoParams {
 }
 
 struct WinoArgs {
+    state: *mut ConvState,
     queue: Id,
     retained: bool,
     x: Id,
@@ -375,39 +385,6 @@ struct WinoArgs {
 
 const MTL_STORAGE_PRIVATE: u64 = 2 << 4; // MTLResourceStorageModePrivate
 
-/// Buffer intermedio de U reutilizado por (dispositivo, cola), crece segun haga falta.
-/// Crearlo en cada convolucion costaba hasta 1 ms. Es seguro compartirlo dentro de una
-/// cola: sus command buffers se ejecutan en orden y Metal rastrea las dependencias de
-/// los buffers (hazard tracking por defecto); colas distintas usan buffers distintos.
-/// Devuelve el buffer con +1 (el llamador lo libera).
-unsafe fn scratch_buffer(device: Id, queue: Id, size: u64) -> Option<Id> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), usize>>> = OnceLock::new();
-    let mut map = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()?;
-    let slot = map.entry((device as usize, queue as usize)).or_insert(0);
-    let cur = *slot as Id;
-    let cur_len: u64 = if cur.is_null() {
-        0
-    } else {
-        msg!(u64; cur, sel("length"))
-    };
-    if cur_len < size {
-        let b: Id = msg!(Id; device, sel("newBufferWithLength:options:"),
-            u64 = size, u64 = MTL_STORAGE_PRIVATE);
-        if b.is_null() {
-            return None;
-        }
-        if !cur.is_null() {
-            objc::objc_release(cur);
-        }
-        *slot = b as usize;
-    }
-    let b = *slot as Id;
-    let _: Id = msg!(Id; b, sel("retain"));
-    Some(b)
-}
 const WINO_FK: u64 = 32; // FK y FT de polaris_wino_fused
 const WINO_FT: u64 = 32;
 
@@ -427,14 +404,75 @@ unsafe fn barrier(encoder: Id) {
     msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 1);
 }
 
-/// Winograd F(2x2, 3x3) en dos despachos: transformacion del filtro (U^T, k contiguo) y
-/// un kernel fusionado que transforma la entrada en LDS, hace los 16 productos y aplica
-/// A^T M A antes de escribir. V y M nunca pasan por VRAM. Se exige `retainedReferences`
-/// para que el command buffer mantenga vivo el buffer de U.
+/// Cache de U de un nodo de convolucion, por cola de comandos. Cada cola tiene sus
+/// propios buffers: los command buffers de una cola se ejecutan en orden y Metal rastrea
+/// las dependencias entre ellos, asi que reutilizar U, Snap y Args dentro de una cola es
+/// seguro; colas distintas no comparten nada.
+#[derive(Default)]
+struct WeightCache {
+    per_queue: HashMap<usize, QueueCache>,
+}
+
+struct QueueCache {
+    n_weights: u64,
+    u: Id,    // 16 planos de U^T
+    snap: Id, // copia bit a bit de los pesos con que se calculo U
+    args: Id, // argumentos del despacho indirecto (3 x u32)
+}
+
+impl Drop for QueueCache {
+    fn drop(&mut self) {
+        unsafe {
+            objc::objc_release(self.u);
+            objc::objc_release(self.snap);
+            objc::objc_release(self.args);
+        }
+    }
+}
+
+/// Protege la creacion y el uso de las caches: MPS puede codificar el mismo nodo desde
+/// varios hilos. Solo se toma durante la codificacion (microsegundos).
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Debe coincidir con `struct WinoCheck` de wino.metal.
+#[repr(C)]
+struct WinoCheck {
+    n: u32,
+    gx: u32,
+    gy: u32,
+    _pad: u32,
+    off_w: u64,
+}
+
+unsafe fn new_private(device: Id, len: u64) -> Option<Id> {
+    let b: Id =
+        msg!(Id; device, sel("newBufferWithLength:options:"), u64 = len, u64 = MTL_STORAGE_PRIVATE);
+    (!b.is_null()).then_some(b)
+}
+
+unsafe fn encode_fill(encoder: Id, pso: Id, buf: Id, n: u32, value: u32) {
+    let nv = [n, value];
+    msg!((); encoder, sel("setComputePipelineState:"), Id = pso);
+    set_buf(encoder, buf, 0);
+    msg!((); encoder, sel("setBytes:length:atIndex:"),
+        *const c_void = nv.as_ptr() as *const c_void, u64 = 8, u64 = 1);
+    msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+        MTLSize = MTLSize { w: n as u64, h: 1, d: 1 }, MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+}
+
+/// Winograd F(2x2, 3x3): transformacion del filtro con cache validada en GPU y kernel
+/// fusionado (entrada en LDS, 16 productos en registros, A^T M A antes de escribir; V y
+/// M nunca pasan por VRAM).
+///
+/// Filtro: fill(Args = 0) -> snap_check(W vs Snap) -> filter_t indirecto con Args. Si los
+/// pesos no cambiaron, filter_t se despacha con 0 threadgroups. `POLARIS_MPS_WCACHE=0`
+/// desactiva la cache y recalcula U siempre.
 unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &'static str> {
-    let (Some(pf), Some(pw)) = (
+    let (Some(pf), Some(pw), Some(pfill), Some(pchk)) = (
         pipeline(device, Kernel::WinoFilterT),
         pipeline(device, Kernel::WinoFused),
+        pipeline(device, Kernel::WinoFill),
+        pipeline(device, Kernel::WinoSnapCheck),
     ) else {
         return Err("kernels de Winograd no disponibles");
     };
@@ -448,14 +486,53 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         return Err("demasiadas teselas");
     }
     let (c, k) = (a.c as u64, a.k as u64);
+    let n_weights = k * c * 9;
     if 16 * k * c > u32::MAX as u64
+        || n_weights > u32::MAX as u64
         || (a.c as u64) * (a.h as u64) * (a.w_in as u64) > u32::MAX as u64
     {
         return Err("tamano");
     }
     let plane_u = (k * c).div_ceil(64) * 64;
-    let ub = scratch_buffer(device, a.queue, 16 * plane_u * 4)
-        .ok_or("sin memoria para el buffer intermedio")?;
+
+    // cache del nodo para esta cola
+    let _guard = CACHE_LOCK.lock().map_err(|_| "cache envenenada")?;
+    let st = &mut *a.state;
+    if st.cache == 0 {
+        st.cache = Box::into_raw(Box::<WeightCache>::default()) as usize;
+    }
+    let cache = &mut *(st.cache as *mut WeightCache);
+    let qc = match cache.per_queue.get(&(a.queue as usize)) {
+        Some(qc) if qc.n_weights == n_weights => qc,
+        _ => {
+            cache.per_queue.remove(&(a.queue as usize));
+            let (Some(u), Some(snap), Some(args)) = (
+                new_private(device, 16 * plane_u * 4),
+                new_private(device, n_weights * 4),
+                new_private(device, 16),
+            ) else {
+                return Err("sin memoria para la cache de pesos");
+            };
+            // Snap = NaN 0xFFFFFFFF: el primer snap_check marca todos los pesos como nuevos
+            encode_fill(encoder, pfill, snap, n_weights as u32, 0xFFFF_FFFF);
+            barrier(encoder);
+            cache.per_queue.insert(
+                a.queue as usize,
+                QueueCache {
+                    n_weights,
+                    u,
+                    snap,
+                    args,
+                },
+            );
+            plog!(
+                "cache de pesos creada: {} MB",
+                (16 * plane_u * 4 + n_weights * 4) as f64 / 1e6
+            );
+            &cache.per_queue[&(a.queue as usize)]
+        }
+    };
+
     let wp = WinoParams {
         c: a.c,
         h: a.h,
@@ -478,25 +555,78 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         plane_v: 0,
         plane_m: 0,
     };
-    // 1. U^T = G g G^T
+    let filter_tg = MTLSize { w: 64, h: 4, d: 1 };
+    let use_cache = !matches!(std::env::var("POLARIS_MPS_WCACHE").as_deref(), Ok("0"));
+    if use_cache {
+        // 1. Args = 0
+        encode_fill(encoder, pfill, qc.args, 3, 0);
+        barrier(encoder);
+        // 2. W vs Snap
+        let ck = WinoCheck {
+            n: n_weights as u32,
+            gx: k.div_ceil(64) as u32,
+            gy: c.div_ceil(4) as u32,
+            _pad: 0,
+            off_w: a.wi.offset / 4,
+        };
+        msg!((); encoder, sel("setComputePipelineState:"), Id = pchk);
+        set_buf(encoder, a.w, 0);
+        set_buf(encoder, qc.snap, 1);
+        set_buf(encoder, qc.args, 2);
+        msg!((); encoder, sel("setBytes:length:atIndex:"),
+            *const c_void = &ck as *const WinoCheck as *const c_void,
+            u64 = std::mem::size_of::<WinoCheck>() as u64, u64 = 3);
+        msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+            MTLSize = MTLSize { w: n_weights, h: 1, d: 1 }, MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+        barrier(encoder);
+    }
+    // 3. U^T = G g G^T (indirecto con cache: 0 threadgroups si nada cambio)
     msg!((); encoder, sel("setComputePipelineState:"), Id = pf);
     set_buf(encoder, a.w, 0);
-    set_buf(encoder, ub, 1);
+    set_buf(encoder, qc.u, 1);
     set_params(encoder, &wp, 2);
-    msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
-        MTLSize = MTLSize { w: k, h: c, d: 1 }, MTLSize = MTLSize { w: 64, h: 4, d: 1 });
+    if use_cache {
+        msg!((); encoder, sel("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
+            Id = qc.args, u64 = 0, MTLSize = filter_tg);
+    } else {
+        msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+            MTLSize = MTLSize { w: k, h: c, d: 1 }, MTLSize = filter_tg);
+    }
     barrier(encoder);
-    // 2. kernel fusionado
+    // 4. kernel fusionado
     msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
-    set_buf(encoder, ub, 0);
+    set_buf(encoder, qc.u, 0);
     set_buf(encoder, a.x, 1);
     set_buf(encoder, a.y, 2);
     set_params(encoder, &wp, 3);
     msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
         MTLSize = MTLSize { w: t.div_ceil(WINO_FT), h: k.div_ceil(WINO_FK), d: 1 },
         MTLSize = MTLSize { w: 256, h: 1, d: 1 });
-    objc::objc_release(ub);
     Ok(())
+}
+
+/// -[PolarisMPSConv2d dealloc]: libera la cache de pesos y llama a [super dealloc].
+extern "C" fn conv_dealloc(this: Id, cmd: Sel) {
+    unsafe {
+        let st = &mut *(objc::object_getIndexedIvars(this) as *mut ConvState);
+        let _guard = CACHE_LOCK.lock();
+        if st.cache != 0 {
+            drop(Box::from_raw(st.cache as *mut WeightCache));
+            st.cache = 0;
+        }
+        #[repr(C)]
+        struct ObjcSuper {
+            receiver: Id,
+            super_class: Class,
+        }
+        let sup = ObjcSuper {
+            receiver: this,
+            super_class: objc::class_getSuperclass(CONV_CLASS),
+        };
+        let f: unsafe extern "C" fn(*const ObjcSuper, Sel) =
+            std::mem::transmute(objc::objc_msgSendSuper as *const c_void);
+        f(&sup, cmd);
+    }
 }
 
 pub(crate) unsafe fn install(device_class: Class) -> bool {
@@ -510,6 +640,7 @@ pub(crate) unsafe fn install(device_class: Class) -> bool {
         encode as Imp,
         c"q@:@@QQ@^v@^v@^v^v@Q".as_ptr(),
     );
+    objc::class_addMethod(cls, sel("dealloc"), conv_dealloc as Imp, c"v@:".as_ptr());
     objc::objc_registerClassPair(cls);
     CONV_CLASS = cls;
     objc::class_addMethod(

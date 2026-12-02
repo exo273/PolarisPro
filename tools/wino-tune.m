@@ -16,7 +16,7 @@ int main(int argc,char**argv){@autoreleasepool{
   id<MTLComputePipelineState> pf=pso(d,wf,@"polaris_wino_filter"), pi=pso(d,wf,@"polaris_wino_input"), po=pso(d,wf,@"polaris_wino_output"), pg=pso(d,gf,@"polaris_sgemm_nn"), pwg=pso(d,wf,[NSString stringWithFormat:@"polaris_wino_gemm_%s",(getenv("GEMM")&&strcmp(getenv("GEMM"),"sgemm"))?getenv("GEMM"):"64x128"]);
   const char*G=getenv("GEMM")?getenv("GEMM"):"64x128"; int fused=getenv("FUSED")!=NULL;
   id<MTLComputePipelineState> pfu=pso(d,wf,getenv("NP")?@"polaris_wino_fused_np":@"polaris_wino_fused"), pft=pso(d,wf,@"polaris_wino_filter_t"); int TM=atoi(G), TN=atoi(strchr(G,'x')?strchr(G,'x')+1:"64");
-  int cases[][5]={{1,64,224,224,64},{1,128,112,112,128},{1,256,56,56,256},{1,512,28,28,512},{8,64,56,56,64},{2,16,33,17,8},{1,3,31,29,16}};
+  int cases[][5]={{1,512,56,56,512},{4,256,56,56,256},{1,64,224,224,64},{1,128,112,112,128},{1,256,56,56,256},{1,512,28,28,512},{8,64,56,56,64},{2,16,33,17,8},{1,3,31,29,16}};
   int ncase=sizeof cases/sizeof cases[0], fails=0;
   for(int ci=0;ci<ncase;ci++){ int N=cases[ci][0],C=cases[ci][1],H=cases[ci][2],W=cases[ci][3],K=cases[ci][4];
     int P=H,Q=W; uint32_t tw=(Q+1)/2, th=(P+1)/2, tpi=tw*th, T=N*tpi;
