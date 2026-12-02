@@ -6,6 +6,8 @@
 //! da un [`Error`], nunca un panic ni una lectura fuera del búfer.
 #![no_std]
 
+pub mod powerplay;
+
 /// Error de lectura de la ROM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

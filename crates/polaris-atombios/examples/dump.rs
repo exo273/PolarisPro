@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 //! Resumen de una VBIOS: `cargo run -p polaris-atombios --example dump -- target/vbios/polaris.rom`
+use polaris_atombios::powerplay::PowerPlay;
 use polaris_atombios::{AtomBios, DataTable};
 
 fn main() {
@@ -29,5 +30,43 @@ fn main() {
             ),
             Err(e) => println!("  {table:?}: {e:?}"),
         }
+    }
+
+    let pp = PowerPlay::new(&bios).expect("PowerPlay");
+    println!(
+        "\nPowerPlay rev {}, caps {:#010x}, OD max {} / {} MHz, límite potencia {}",
+        pp.table_revision,
+        pp.platform_caps,
+        pp.max_od_engine_clock / 100,
+        pp.max_od_memory_clock / 100,
+        pp.power_control_limit
+    );
+    let vddc = pp.vddc_lookup().unwrap();
+    println!("VDDC ({} entradas, rev {}):", vddc.len(), vddc.revision);
+    for (i, v) in vddc.iter().enumerate() {
+        println!("  [{i}] {:#06x} ({} mV)", v.unwrap().vdd, v.unwrap().vdd);
+    }
+    let sclk = pp.sclk_levels().unwrap();
+    println!("SCLK ({} niveles, rev {}):", sclk.len(), sclk.revision);
+    for (i, l) in sclk.iter().enumerate() {
+        let l = l.unwrap();
+        println!(
+            "  [{i}] {} MHz  vddc[{}]  enabled={}",
+            l.sclk / 100,
+            l.vddc_index,
+            l.enabled
+        );
+    }
+    let mclk = pp.mclk_levels().unwrap();
+    println!("MCLK ({} niveles, rev {}):", mclk.len(), mclk.revision);
+    for (i, l) in mclk.iter().enumerate() {
+        let l = l.unwrap();
+        println!(
+            "  [{i}] {} MHz  vddc[{}]  vddci {} mV  mvdd {} mV",
+            l.mclk / 100,
+            l.vddc_index,
+            l.vddci,
+            l.mvdd
+        );
     }
 }
