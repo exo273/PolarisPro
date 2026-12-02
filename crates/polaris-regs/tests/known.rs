@@ -39,3 +39,8 @@ fn dce_11_2() {
 fn oss_3_0() {
     assert_eq!(oss_3_0::mm::SRBM_STATUS, 0x394);
 }
+
+#[test]
+fn bif_5_0() {
+    assert_eq!(bif_5_0::mm::BIOS_SCRATCH_4, 0x5cd);
+}
