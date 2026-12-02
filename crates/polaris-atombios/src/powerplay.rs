@@ -173,6 +173,11 @@ impl<'a> PowerPlay<'a> {
         })
     }
 
+    /// Bytes de la tabla completa, tal como Linux los expone en `pp_table`.
+    pub fn raw(&self) -> Result<&'a [u8], Error> {
+        self.rom.bytes(self.base, usize::from(self.header.size))
+    }
+
     fn records<T>(
         &self,
         pointer: usize,
