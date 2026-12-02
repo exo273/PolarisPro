@@ -208,7 +208,10 @@ extern "C" fn encode(
         }
 
         let device: Id = msg!(Id; encoder, sel("device"));
-        if r == 3
+        // 3x3 stride 1: Winograd fusionado solo donde gana o empata con Apple en tiempo de
+        // GPU (RX 580, MPSGraph): C y K >= 128. Con C = 64 el 3x3 de Apple es ~25 % mas
+        // rapido, y el GEMM implicito tambien pierde, asi que se le devuelve a MPS.
+        let wino_shape = r == 3
             && s == 3
             && st.stride_x == 1
             && st.stride_y == 1
@@ -217,8 +220,15 @@ extern "C" fn encode(
             && pad.top >= 0
             && pad.left >= 0
             && pad.top <= 2
-            && pad.left <= 2
+            && pad.left <= 2;
+        if wino_shape
+            && (c_in < 128 || k < 128)
+            && std::env::var_os("POLARIS_MPS_WINO_ALL").is_none()
         {
+            plog!("conv N={n} C={c_in} {h_in}x{w_in} K={k} 3x3 -> MPS interno (Apple gana con C o K < 128)");
+            return 1;
+        }
+        if wino_shape {
             let retained: bool = command_buffer.is_null()
                 || msg!(i8; command_buffer, sel("retainedReferences")) != 0;
             plog!(
@@ -333,7 +343,7 @@ struct WinoParams {
     tiles_w: u32,
     tiles_per_img: u32,
     t: u32,
-    _pad: u32,
+    ldv: u32,
     off_x: u64,
     off_w: u64,
     off_y: u64,
@@ -365,48 +375,41 @@ struct WinoArgs {
 
 const MTL_STORAGE_PRIVATE: u64 = 2 << 4; // MTLResourceStorageModePrivate
 
-/// Buffers intermedios U, V y M reutilizados por cola de comandos (crecen segun haga
-/// falta). Crearlos en cada convolucion costaba hasta 1 ms por llamada. Son seguros de
-/// compartir dentro de una cola: los command buffers de una cola se ejecutan en orden y
-/// Metal rastrea las dependencias de los buffers (hazard tracking por defecto); colas
-/// distintas usan buffers distintos. Devuelve los buffers con +1 (el llamador los libera).
-unsafe fn scratch_buffers(device: Id, queue: Id, sizes: [u64; 3]) -> Option<[Id; 3]> {
-    type Cache = HashMap<(usize, usize), [usize; 3]>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+/// Buffer intermedio de U reutilizado por (dispositivo, cola), crece segun haga falta.
+/// Crearlo en cada convolucion costaba hasta 1 ms. Es seguro compartirlo dentro de una
+/// cola: sus command buffers se ejecutan en orden y Metal rastrea las dependencias de
+/// los buffers (hazard tracking por defecto); colas distintas usan buffers distintos.
+/// Devuelve el buffer con +1 (el llamador lo libera).
+unsafe fn scratch_buffer(device: Id, queue: Id, size: u64) -> Option<Id> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), usize>>> = OnceLock::new();
     let mut map = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()?;
-    let entry = map
-        .entry((device as usize, queue as usize))
-        .or_insert([0; 3]);
-    for (slot, len) in entry.iter_mut().zip(sizes) {
-        let cur = *slot as Id;
-        let cur_len: u64 = if cur.is_null() {
-            0
-        } else {
-            msg!(u64; cur, sel("length"))
-        };
-        if cur_len < len {
-            let b: Id = msg!(Id; device, sel("newBufferWithLength:options:"),
-                u64 = len, u64 = MTL_STORAGE_PRIVATE);
-            if b.is_null() {
-                return None;
-            }
-            if !cur.is_null() {
-                objc::objc_release(cur);
-            }
-            *slot = b as usize;
+    let slot = map.entry((device as usize, queue as usize)).or_insert(0);
+    let cur = *slot as Id;
+    let cur_len: u64 = if cur.is_null() {
+        0
+    } else {
+        msg!(u64; cur, sel("length"))
+    };
+    if cur_len < size {
+        let b: Id = msg!(Id; device, sel("newBufferWithLength:options:"),
+            u64 = size, u64 = MTL_STORAGE_PRIVATE);
+        if b.is_null() {
+            return None;
         }
+        if !cur.is_null() {
+            objc::objc_release(cur);
+        }
+        *slot = b as usize;
     }
-    let out = entry.map(|b| b as Id);
-    for b in out {
-        let _: Id = msg!(Id; b, sel("retain"));
-    }
-    Some(out)
+    let b = *slot as Id;
+    let _: Id = msg!(Id; b, sel("retain"));
+    Some(b)
 }
-const WINO_TM: u64 = 64; // polaris_wino_gemm_64x128
-const WINO_TN: u64 = 128;
+const WINO_FK: u64 = 32; // FK y FT de polaris_wino_fused
+const WINO_FT: u64 = 32;
 
 unsafe fn set_buf(encoder: Id, buf: Id, index: u64) {
     msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = buf, u64 = 0, u64 = index);
@@ -424,21 +427,18 @@ unsafe fn barrier(encoder: Id) {
     msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 1);
 }
 
-/// Winograd F(2x2, 3x3): filtro -> entrada -> 16 GEMM -> salida, todo en el encoder de MPS.
-/// Los buffers intermedios vienen de `scratch_buffers`; ademas se exige
-/// `retainedReferences` para que el command buffer los mantenga vivos.
+/// Winograd F(2x2, 3x3) en dos despachos: transformacion del filtro (U^T, k contiguo) y
+/// un kernel fusionado que transforma la entrada en LDS, hace los 16 productos y aplica
+/// A^T M A antes de escribir. V y M nunca pasan por VRAM. Se exige `retainedReferences`
+/// para que el command buffer mantenga vivo el buffer de U.
 unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &'static str> {
-    let (Some(pf), Some(pi), Some(pg), Some(po)) = (
-        pipeline(device, Kernel::WinoFilter),
-        pipeline(device, Kernel::WinoInput),
-        pipeline(device, Kernel::WinoGemm),
-        pipeline(device, Kernel::WinoOutput),
+    let (Some(pf), Some(pw)) = (
+        pipeline(device, Kernel::WinoFilterT),
+        pipeline(device, Kernel::WinoFused),
     ) else {
         return Err("kernels de Winograd no disponibles");
     };
     if !a.retained {
-        // Los buffers intermedios se liberan al terminar de codificar; sin
-        // retainedReferences el command buffer no los mantendria vivos.
         return Err("command buffer sin retainedReferences");
     }
     let tiles_w = a.q.div_ceil(2);
@@ -448,11 +448,14 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         return Err("demasiadas teselas");
     }
     let (c, k) = (a.c as u64, a.k as u64);
-    let align = |x: u64| x.div_ceil(64) * 64;
-    let planes = [align(k * c), align(c * t), align(k * t)];
-    let bufs = scratch_buffers(device, a.queue, planes.map(|p| 16 * p * 4))
-        .ok_or("sin memoria para los buffers intermedios")?;
-    let [ub, vb, mb] = bufs;
+    if 16 * k * c > u32::MAX as u64
+        || (a.c as u64) * (a.h as u64) * (a.w_in as u64) > u32::MAX as u64
+    {
+        return Err("tamano");
+    }
+    let plane_u = (k * c).div_ceil(64) * 64;
+    let ub = scratch_buffer(device, a.queue, 16 * plane_u * 4)
+        .ok_or("sin memoria para el buffer intermedio")?;
     let wp = WinoParams {
         c: a.c,
         h: a.h,
@@ -465,49 +468,34 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         tiles_w,
         tiles_per_img,
         t: t as u32,
-        _pad: 0,
+        ldv: 0,
         off_x: a.xi.offset / 4,
         off_w: a.wi.offset / 4,
         off_y: a.yi.offset / 4,
         stride_x: (a.xi.strides[3] / 4) as u64,
         stride_y: (a.yi.strides[3] / 4) as u64,
-        plane_u: planes[0],
-        plane_v: planes[1],
-        plane_m: planes[2],
+        plane_u,
+        plane_v: 0,
+        plane_m: 0,
     };
-    let tg = MTLSize { w: 64, h: 4, d: 1 };
-    let dispatch = |pso: Id, grid: MTLSize| {
-        msg!((); encoder, sel("setComputePipelineState:"), Id = pso);
-        msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"), MTLSize = grid, MTLSize = tg);
-    };
-    // 1. filtro
+    // 1. U^T = G g G^T
+    msg!((); encoder, sel("setComputePipelineState:"), Id = pf);
     set_buf(encoder, a.w, 0);
     set_buf(encoder, ub, 1);
     set_params(encoder, &wp, 2);
-    dispatch(pf, MTLSize { w: c, h: k, d: 1 });
-    // 2. entrada
-    set_buf(encoder, a.x, 0);
-    set_buf(encoder, vb, 1);
-    dispatch(pi, MTLSize { w: t, h: c, d: 1 });
+    msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+        MTLSize = MTLSize { w: k, h: c, d: 1 }, MTLSize = MTLSize { w: 64, h: 4, d: 1 });
     barrier(encoder);
-    // 3. GEMM por lotes
-    msg!((); encoder, sel("setComputePipelineState:"), Id = pg);
+    // 2. kernel fusionado
+    msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
     set_buf(encoder, ub, 0);
-    set_buf(encoder, vb, 1);
-    set_buf(encoder, mb, 2);
+    set_buf(encoder, a.x, 1);
+    set_buf(encoder, a.y, 2);
     set_params(encoder, &wp, 3);
     msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-        MTLSize = MTLSize { w: t.div_ceil(WINO_TN), h: k.div_ceil(WINO_TM), d: 16 },
-        MTLSize = MTLSize { w: 16, h: 16, d: 1 });
-    barrier(encoder);
-    // 4. salida
-    set_buf(encoder, mb, 0);
-    set_buf(encoder, a.y, 1);
-    set_params(encoder, &wp, 2);
-    dispatch(po, MTLSize { w: t, h: k, d: 1 });
-    for b in bufs {
-        objc::objc_release(b);
-    }
+        MTLSize = MTLSize { w: t.div_ceil(WINO_FT), h: k.div_ceil(WINO_FK), d: 1 },
+        MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+    objc::objc_release(ub);
     Ok(())
 }
 

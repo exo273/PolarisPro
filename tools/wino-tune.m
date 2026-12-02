@@ -14,7 +14,8 @@ int main(int argc,char**argv){@autoreleasepool{
   id<MTLDevice> d=MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q=[d newCommandQueue];
   NSString*wf=@"crates/polaris-mps/src/wino.metal", *gf=@"crates/polaris-mps/src/gemm.metal";
   id<MTLComputePipelineState> pf=pso(d,wf,@"polaris_wino_filter"), pi=pso(d,wf,@"polaris_wino_input"), po=pso(d,wf,@"polaris_wino_output"), pg=pso(d,gf,@"polaris_sgemm_nn"), pwg=pso(d,wf,[NSString stringWithFormat:@"polaris_wino_gemm_%s",(getenv("GEMM")&&strcmp(getenv("GEMM"),"sgemm"))?getenv("GEMM"):"64x128"]);
-  const char*G=getenv("GEMM")?getenv("GEMM"):"64x128"; int TM=atoi(G), TN=atoi(strchr(G,'x')?strchr(G,'x')+1:"64");
+  const char*G=getenv("GEMM")?getenv("GEMM"):"64x128"; int fused=getenv("FUSED")!=NULL;
+  id<MTLComputePipelineState> pfu=pso(d,wf,getenv("NP")?@"polaris_wino_fused_np":@"polaris_wino_fused"), pft=pso(d,wf,@"polaris_wino_filter_t"); int TM=atoi(G), TN=atoi(strchr(G,'x')?strchr(G,'x')+1:"64");
   int cases[][5]={{1,64,224,224,64},{1,128,112,112,128},{1,256,56,56,256},{1,512,28,28,512},{8,64,56,56,64},{2,16,33,17,8},{1,3,31,29,16}};
   int ncase=sizeof cases/sizeof cases[0], fails=0;
   for(int ci=0;ci<ncase;ci++){ int N=cases[ci][0],C=cases[ci][1],H=cases[ci][2],W=cases[ci][3],K=cases[ci][4];
@@ -28,8 +29,13 @@ int main(int argc,char**argv){@autoreleasepool{
     [X didModifyRange:NSMakeRange(0,X.length)]; [Wb didModifyRange:NSMakeRange(0,Wb.length)];
     GemmParams gp={K,T,C, C,T,T, 0,0,0, wp.planeU,wp.planeV,wp.planeM, 1.0f,0.0f};
     void (^stage)(id<MTLComputeCommandEncoder>,int)=^(id<MTLComputeCommandEncoder> en,int s){
+      if(s==0 && fused){ [en setComputePipelineState:pft]; [en setBuffer:Wb offset:0 atIndex:0]; [en setBuffer:U offset:0 atIndex:1]; [en setBytes:&wp length:sizeof wp atIndex:2];
+        [en dispatchThreads:MTLSizeMake(K,C,1) threadsPerThreadgroup:MTLSizeMake(64,4,1)]; return; }
       if(s==0){ [en setComputePipelineState:pf]; [en setBuffer:Wb offset:0 atIndex:0]; [en setBuffer:U offset:0 atIndex:1]; [en setBytes:&wp length:sizeof wp atIndex:2];
         [en dispatchThreads:MTLSizeMake(C,K,1) threadsPerThreadgroup:MTLSizeMake(64,4,1)]; }
+      if(fused && (s==1||s==3)) return;
+      if(fused && s==2){ [en setComputePipelineState:pfu]; [en setBuffer:U offset:0 atIndex:0]; [en setBuffer:X offset:0 atIndex:1]; [en setBuffer:Y offset:0 atIndex:2]; [en setBytes:&wp length:sizeof wp atIndex:3];
+        [en dispatchThreadgroups:MTLSizeMake((T+31)/32,(K+31)/32,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; return; }
       if(s==1){ [en setComputePipelineState:pi]; [en setBuffer:X offset:0 atIndex:0]; [en setBuffer:V offset:0 atIndex:1]; [en setBytes:&wp length:sizeof wp atIndex:2];
         [en dispatchThreads:MTLSizeMake(T,C,1) threadsPerThreadgroup:MTLSizeMake(64,4,1)]; }
       if(s==2 && !strcmp(G,"sgemm")){ [en setComputePipelineState:pg]; [en setBuffer:U offset:0 atIndex:0]; [en setBuffer:V offset:0 atIndex:1]; [en setBuffer:M offset:0 atIndex:2]; [en setBytes:&gp length:sizeof gp atIndex:3];
@@ -53,7 +59,14 @@ int main(int argc,char**argv){@autoreleasepool{
       for(int r=-1;r<reps;r++){ if(r==0)t0=now(); last=[q commandBuffer]; id<MTLComputeCommandEncoder> e2=[last computeCommandEncoder];
         if(s<4) stage(e2,s); else for(int k2=0;k2<4;k2++) stage(e2,k2); [e2 endEncoding]; [last commit]; if(r<0)[last waitUntilCompleted]; }
       [last waitUntilCompleted]; ts[s]=(now()-t0)/reps; }
+    double gst[4];
+    for(int s=0;s<4;s++){ id<MTLCommandBuffer> c2=[q commandBuffer]; id<MTLComputeCommandEncoder> e3=[c2 computeCommandEncoder];
+      for(int r=0;r<reps;r++) stage(e3,s); [e3 endEncoding]; [c2 commit]; [c2 waitUntilCompleted]; gst[s]=(c2.GPUEndTime-c2.GPUStartTime)/reps; }
+    double gall; { id<MTLCommandBuffer> c2=[q commandBuffer]; id<MTLComputeCommandEncoder> e3=[c2 computeCommandEncoder];
+      for(int r=0;r<reps;r++) for(int s=0;s<4;s++) stage(e3,s); [e3 endEncoding]; [c2 commit]; [c2 waitUntilCompleted]; gall=(c2.GPUEndTime-c2.GPUStartTime)/reps; }
     double flops=2.0*N*K*P*Q*C*9;
+    printf("     GPU: filtro %.3f entrada %.3f gemm/fusionado %.3f salida %.3f | total %.3f ms = %.2f TFLOPS efectivos (GPU)\n",
+      gst[0]*1e3,gst[1]*1e3,gst[2]*1e3,gst[3]*1e3,gall*1e3,flops/gall/1e12);
     printf("%s N=%d C=%3d %3dx%3d K=%3d err=%.1e | filtro %.3f entrada %.3f gemm %.3f (%.2f TF) salida %.3f | total %.3f ms = %.2f TFLOPS efectivos\n",
       ok?"OK  ":"FAIL",N,C,H,W,K,maxerr,ts[0]*1e3,ts[1]*1e3,ts[2]*1e3,2.0*16*K*T*C/ts[2]/1e12,ts[3]*1e3,ts[4]*1e3,flops/ts[4]/1e12);
   }

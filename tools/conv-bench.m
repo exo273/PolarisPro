@@ -64,6 +64,7 @@ int main(int argc,char**argv){@autoreleasepool{
   Case chk[] = {
     {1, 32, 64, 48, 64,3,3,1,1,1}, {2, 16, 33, 17,  8,3,3,1,1,1}, {1,  3, 31, 29, 16,3,3,1,1,1}, {1, 40, 20, 20, 24,3,3,1,1,0},
     {2, 64, 28, 28, 96,1,1,1,1,1}, {1, 17, 13, 11,  5,1,1,1,1,1},
+    {1,128, 20, 18,128,3,3,1,1,1}, {2,160, 13, 11,136,3,3,1,1,1}, {1,256, 15, 16,200,3,3,1,1,0},
   };
   if(check) for(size_t i=0;i<sizeof chk/sizeof chk[0];i++) fails+=!run(d,q,chk[i],1);
   else for(size_t i=0;i<sizeof perf/sizeof perf[0];i++) run(d,q,perf[i],0);

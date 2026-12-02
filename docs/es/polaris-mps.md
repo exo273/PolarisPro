@@ -41,7 +41,8 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_LOG=1` | Muestra cada GEMM y si lo hizo PolarisPro o MPS |
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
-| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd para 3×3, GEMM implícito para el resto) |
+| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd fusionado para 3×3 con C, K ≥ 128; GEMM implícito para el resto) |
+| `POLARIS_MPS_WINO_ALL=1` | Usa Winograd también con C o K < 128 |
 | `MPS_LOG_INFO=1` | Log de Apple: `Plugin` o `Internal Matrix Multiply` |
 
 Límite: `DYLD_INSERT_LIBRARIES` no funciona en apps con hardened runtime ni en binarios de Apple. Para esas apps hará falta otro mecanismo de carga (pendiente).
@@ -105,48 +106,51 @@ MPS decide qué formas manda al plugin:
 
 El kernel aislado (`target/conv-tune`) llega a 1,4–2,4 TFLOPS en 3×3 y a 1,2–1,4 en 1×1 grande. Dentro de MPSGraph los 1×1 rinden mucho menos (0,2–0,6) tanto con Apple como con PolarisPro, porque el costo lo domina el propio MPSGraph y no el kernel.
 
-**Winograd F(2×2, 3×3)** (`crates/polaris-mps/src/wino.metal`). Para los 3×3 con stride 1, que son justo los que MPS manda al plugin, se usa Winograd en cuatro etapas dentro del encoder de MPS:
+**Winograd F(2×2, 3×3) fusionado** (`crates/polaris-mps/src/wino.metal`, `polaris_wino_fused`). Se usa para los 3×3 con stride 1 cuando C ≥ 128 y K ≥ 128. Funciona en dos despachos:
 
-1. **Filtro:** U = G g Gᵀ, 16 planos K×C.
-2. **Entrada:** V = Bᵀ d B, 16 planos C×T, donde T son las teselas 2×2 de todo el lote.
-3. **GEMM:** 16 GEMM por lotes M = U·V, con tile de 64×128 y precarga.
-4. **Salida:** Y = Aᵀ M A.
+1. **Filtro:** `polaris_wino_filter_t` calcula Uᵀ = G g Gᵀ (16 planos C×K, con k contiguo).
+2. **Kernel fusionado:** cada threadgroup de 256 hilos calcula 32 canales de salida × 32 teselas de los 16 planos. Por cada bloque de 8 canales de entrada, copia U a LDS, lee las ventanas 4×4, aplica Bᵀ d B en LDS y cada hilo acumula un bloque 8×8 de su plano en registros. Al final aplica Aᵀ M A y escribe Y.
 
-Los buffers intermedios se reutilizan por cola de comandos. Crearlos en cada llamada costaba hasta 1 ms.
+V y M nunca pasan por VRAM. En C64 224², el tráfico baja de ~232 MB a ~26 MB. LDS: 32 KB exactos, con 2 threadgroups por CU.
 
-**Kernel aislado** (`target/wino-tune`, las 4 etapas, error ≤ 2,8·10⁻⁶):
+**Kernel aislado** (`FUSED=1 target/wino-tune`, tiempo de GPU del kernel fusionado, error ≤ 2,8·10⁻⁶):
 
-| Capa | ms | TFLOPS efectivos |
+| Capa | Separado (4 etapas) | Fusionado |
 |---|---|---|
-| C64→64 224² | 1,58 | 2,34 |
-| C128→128 112² | 0,98 | 3,77 |
-| C256→256 56² | 1,05 | 3,53 |
-| C512→512 28² | 1,25 | 2,97 |
-| lote 8, C64 56² | 0,86 | 2,14 |
+| C64→64 224² | 1,57 ms | 0,95 ms |
+| C128→128 112² | 0,97 ms | 0,87 ms |
+| C256→256 56² | 0,89 ms | 0,92 ms |
+| C512→512 28² | 1,42 ms | 1,22 ms |
+| lote 8, C64 56² | 0,85 ms | 0,49 ms |
 
-Probé dos alternativas que resultaron peores:
-- **El GEMM de 128×128 de `gemm.metal` para las 16 matrices:** 1,1–2,9 TFLOPS. Con K = 64 o T chico, medio tile queda vacío.
-- **Una versión que fusiona la transformación de entrada con la carga del GEMM:** 1,9–2,9 TFLOPS.
+Lo que resolvió el tiempo en el kernel fusionado:
+- **Ventana de entrada:** se precalculan el desplazamiento y una máscara de 16 bits una sola vez, en lugar de recalcular los límites en cada canal. Ganancia de 10–15 %.
+- **Precarga del bloque siguiente en registros:** ganancia de ~8 %.
+- **Leer U transpuesto (k contiguo):** ~15 % mejor que con c contiguo.
 
-**Dentro de MPSGraph** (mediana de 3 corridas alternadas; tiempo de GPU por iteración medido con `GPUStartTime`/`GPUEndTime`):
+No ayudaron: leer U con `float4` (+5–10 %, peor) y compartir columnas de la ventana entre hilos con `simd_shuffle_down` (+30 %, peor).
+
+**Dentro de MPSGraph** (mediana de 3 corridas alternadas, tiempo de GPU por iteración, que incluye la transformación del filtro):
 
 | Capa | GPU Apple | GPU PolarisPro | Pared Apple | Pared PolarisPro |
 |---|---|---|---|---|
-| C64→64 224² | 0,79 ms | 1,75 ms | 3,30 ms | 3,29 ms |
-| C128→128 112² | 1,14 ms | 1,42 ms | 2,27 ms | 2,38 ms |
-| C256→256 56² | 1,27 ms | **1,05 ms** | 2,29 ms | **1,58 ms** |
-| C512→512 28² | 1,58 ms | 1,95 ms | 2,44 ms | 2,89 ms |
-| lote 8, C64 56² | 0,47 ms | 0,88 ms | 1,57 ms | 1,60 ms |
+| C64→64 224² | 0,82 ms | (MPS) | 3,59 ms | 3,77 ms |
+| C128→128 112² | 1,10 ms | **0,96 ms** | 2,19 ms | **1,94 ms** |
+| C256→256 56² | 1,25 ms | 1,24 ms | 2,38 ms | **1,87 ms** |
+| C512→512 28² | 2,01 ms | 1,98 ms | 2,85 ms | **2,60 ms** |
+| lote 8, C64 56² | 0,49 ms | (MPS) | 1,93 ms | 1,75 ms |
 
-**Conclusión:** el kernel de Apple para 3×3 ya rinde 3–4,7 TFLOPS efectivos en tiempo de GPU, por encima de lo que se le atribuía. Nuestro Winograd F(2×2) solo le gana en C256 56². Además, el tiempo de pared lo domina la codificación en CPU de MPSGraph, de 0,6 a 2,4 ms por iteración. Por eso la convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`).
+- **C ≥ 128:** empata o gana hasta un 15 % en GPU, y gana entre un 9 y un 21 % en tiempo de pared.
+- **C = 64:** el 3×3 de Apple sigue ganando (0,82 frente a 0,95 ms), así que esos casos se devuelven a MPS. `POLARIS_MPS_WINO_ALL=1` fuerza Winograd en todos los casos.
+- **Transformación del filtro:** se repite en cada llamada, porque los pesos pueden cambiar entre llamadas (por ejemplo, en entrenamiento). En C512 cuesta 0,3–0,9 ms. Guardar U en caché para pesos constantes (inferencia) es la próxima mejora clara.
 
-Próximos pasos posibles:
-- La transformación de entrada en 224² tarda 1,4 ms por el ancho de banda: escribe 51 MB repartidos en 16 planos.
-- F(4×4, 3×3) reduce 4 veces las multiplicaciones en lugar de 2,25.
+La convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`) hasta probarla con modelos reales.
+
+**Experimentos descartados:** `research/probes/wino-input4/` (transformación de entrada con `float4`: las escrituras ya eran contiguas y no mejoró).
 
 ## Pendiente
 
 - Afinar NT/TT, que todavía están lejos del techo (FMA 5,8 TFLOPS).
-- Convoluciones: transformación de entrada más eficiente, F(4×4,3×3) y `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
+- Convoluciones: caché de U para pesos constantes; Winograd que gane con C = 64; F(4×4,3×3); `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
 - Probar con apps reales (Core ML, PyTorch MPS) y medir el efecto completo.
 - Cargar el plugin en apps con hardened runtime.
