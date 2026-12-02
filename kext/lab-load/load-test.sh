@@ -35,9 +35,19 @@ kmutil showloaded 2>/dev/null | grep -i "$bundle_id" && {
 
 start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
 echo "== Cargando $bundle =="
-# timeout evita colgar la terminal si kmutil se queda esperando aprobacion.
-if ! /usr/bin/timeout 60 kmutil load -p "$bundle"; then
-  echo "kmutil load fallo o expiro. Reviso el log igualmente." >&2
+# macOS no trae `timeout` de serie; usar gtimeout (MacPorts/coreutils) si esta.
+timeout_bin=""
+for cand in /opt/local/bin/gtimeout /usr/local/bin/gtimeout "$(command -v timeout 2>/dev/null)" "$(command -v gtimeout 2>/dev/null)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then timeout_bin="$cand"; break; fi
+done
+
+if [ -n "$timeout_bin" ]; then
+  "$timeout_bin" 60 kmutil load -p "$bundle" \
+    || echo "kmutil load fallo o expiro. Reviso el log igualmente." >&2
+else
+  echo "(sin timeout disponible; kmutil directo)"
+  kmutil load -p "$bundle" \
+    || echo "kmutil load fallo. Reviso el log igualmente." >&2
 fi
 
 echo "== Esperando a que start() registre en el log =="
