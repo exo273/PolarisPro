@@ -36,6 +36,10 @@ pub const fn byte_offset(dword: u32) -> u32 {
     dword * 4
 }
 
+// Bloques generados por regs-gen.
+#[rustfmt::skip]
+pub mod gfx_8_0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
