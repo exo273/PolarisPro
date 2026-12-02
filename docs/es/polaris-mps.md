@@ -41,6 +41,7 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_LOG=1` | Muestra cada GEMM y si lo hizo PolarisPro o MPS |
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
+| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental) |
 | `MPS_LOG_INFO=1` | Log de Apple: `Plugin` o `Internal Matrix Multiply` |
 
 Límite: `DYLD_INSERT_LIBRARIES` no funciona en apps con hardened runtime ni en binarios de Apple. Para esas apps hará falta otro mecanismo de carga (pendiente).
@@ -75,9 +76,40 @@ RX 580 8 GB, macOS Tahoe 26.7.3 con el Bronze de Monterey (OCLP). Matrices cuadr
 - **NN grande:** hasta 1,75 veces más rápido.
 - MPSGraph `matmul` en N=8192 también pasa por el plugin (`Plugin Matrix Multiply` en el log), pero su tiempo total cambia poco, porque MPSGraph reparte el trabajo de otra forma. Está pendiente analizarlo.
 
+## Convoluciones (experimental, opt-in)
+
+MPSGraph (y por lo tanto Core ML y PyTorch MPS) consulta `-[MTLDevice newNDArrayConvolution2DWithDescriptor:]` en cada convolución NCHW. La librería lo implementa con un kernel de GEMM implícito: im2col al vuelo, tile de 64×64, 4×4 resultados por hilo y precarga del bloque siguiente en registros (`crates/polaris-mps/src/conv.metal`).
+
+Lo que entrega MPS (medido):
+- **Descriptor** `MPSPluginNDArrayConvolutionDescriptor`. Trae `kernelSizes`, `strides` y `dilationRates` como struct `{u64 x,y,z}` (en x86_64 se lee con `objc_msgSend_stret`), además de `groups`, `dataFormat` (u32, 0 = NCHW) y `weightsFormat` (u32, 1 = OIHW).
+- **Encode** `encodeToCommandBuffer:encoder:options:pluginOptions:primaryBuffer:primaryInfo:secondaryBuffer:secondaryInfo:destinationBuffer:destinationInfo:padding:predicationBuffer:predicationOffset:`. Cada `*Info` es `{u64 offset; u32 dims[4] (W,H,C,N); u32 strides[4] en bytes; u32 dataType}`, y `padding` es `{izq, der, arriba, abajo}` en i64.
+
+MPS decide qué formas manda al plugin:
+- **Por defecto:** solo 3×3 con stride y dilatación 1, relleno simétrico y tensores empaquetados.
+- **Con `MPS_ALLOW_ALL_PLUGINS=1`:** también 1×1 e imágenes chicas.
+- **Nunca:** stride 2, 5×5 ni relleno asimétrico.
+
+**Corrección:** `CHECK=1 target/conv-bench` compara contra una convolución en CPU. Probé 3×3 y 1×1, lotes de 1 y 2, tamaños impares, relleno SAME y VALID, y C=3. Todos los casos dan OK, con error ≤ 3·10⁻⁷.
+
+**Rendimiento** (TFLOPS fp32, tiempo de pared, MPSGraph):
+
+| Capa | Apple | PolarisPro |
+|---|---|---|
+| 3×3 C64→64 224² | 1,22 | 1,26 |
+| 3×3 C128→128 112² | 2,27 | 2,00 |
+| 3×3 C256→256 56² | 2,46 | 1,86 |
+| 3×3 C512→512 28² | 1,90 | 1,75 |
+| 3×3 lote 8, C64 56² | 1,16 | 1,21 |
+| 1×1 C256→64 56² | 0,20 | 0,24 |
+| 1×1 C512→512 28² | 0,61 | 0,64 |
+
+El kernel aislado (`target/conv-tune`) llega a 1,4–2,4 TFLOPS en 3×3 y a 1,2–1,4 en 1×1 grande. Dentro de MPSGraph los 1×1 rinden mucho menos (0,2–0,6) tanto con Apple como con PolarisPro, porque el costo lo domina el propio MPSGraph y no el kernel.
+
+**Conclusión:** en los 3×3 que MPS deriva al plugin, el Winograd de Apple todavía empata o gana. Por eso la convolución queda **desactivada por defecto** y se activa con `POLARIS_MPS_CONV=1`. Para ganar en 3×3 hace falta Winograd F(2,3)/F(4,3) propio, o los kernels de MIOpen gfx803.
+
 ## Pendiente
 
 - Afinar NT/TT, que todavía están lejos del techo (FMA 5,8 TFLOPS).
-- Convoluciones: `newCNNConvolutionWithDescriptor:convolutionData:`.
+- Convoluciones: Winograd 3×3 para superar a MPS; `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
 - Probar con apps reales (Core ML, PyTorch MPS) y medir el efecto completo.
 - Cargar el plugin en apps con hardened runtime.

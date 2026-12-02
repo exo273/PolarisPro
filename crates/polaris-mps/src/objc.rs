@@ -23,6 +23,7 @@ extern "C" {
     pub fn object_getClass(obj: Id) -> Class;
     pub fn class_getName(cls: Class) -> *const c_char;
     pub fn objc_msgSend();
+    pub fn objc_msgSend_stret();
     pub fn objc_release(obj: Id);
 }
 
