@@ -128,5 +128,26 @@ sudo kext/lab-load/install-test.sh check      # lee el log de arranque y desinst
 El warning `failed to create bundle … 20261202-145513` es una ruta muerta que
 `kmutil` recuerda; es **no fatal** (la kext igual entra en `newAuxiliaryContents`).
 
-Criterio de cierre: **pendiente** la línea de log tras el reinicio (`abi=0x42661948
-selftest=0`) y la desinstalación limpia.
+### La AKC manual no cargó; se pasa a inyección por OpenCore (USB)
+
+Reconstruir la AKC a mano con `kmutil create -z` sí la regeneró, pero el arranque
+**no la honró**: la kext de laboratorio no corrió y además HighPoint dejó de cargar
+(la AKC manual quedó incompleta para el boot de OCLP). `kmutil rebuild`, que sería
+la vía correcta, pide aprobación biométrica y falla en este Mac Pro sin Touch ID.
+
+Decisión (idea de Raimundo): **inyectar la kext por OpenCore**, como Lilu/AMFIPass.
+OpenCore la mete en el prelinked antes del kernel, sin AKC, sin aprobación de
+syspolicy y sin biometría. Se hace en el **USB OpenCore** (`/Volumes/OPENCORE`,
+disk7, removable), no en el EFI interno: si falla, se quita el USB y se arranca
+normal, recuperación inmediata.
+
+Pasos hechos:
+- Copiada `PolarisProLabLoad.kext` a `EFI/OC/Kexts/` del USB.
+- Añadida a `Kernel>Add` del `config.plist` del USB (`Enabled=True`, arch x86_64),
+  con respaldo `config.plist.bak-*`.
+
+Pendiente de limpieza del experimento previo: sacar la kext de `/Library/Extensions`
+y reconstruir la AKC para recuperar HighPoint (`kmutil rebuild` interactivo).
+
+Criterio de cierre: **pendiente** arrancar desde el USB y leer la línea de log
+(`abi=0x42661948 selftest=0`).
