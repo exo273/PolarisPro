@@ -49,12 +49,18 @@ case "$mode" in
     # (-z = --no-authorization), desde /Library/Extensions (zfs, highpoint y la
     # nuestra). Respaldo la aux antes por si algo sale mal.
     aux="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+    bootkc="/System/Library/KernelCollections/BootKernelExtensions.kc"
+    syskc="/System/Library/KernelCollections/SystemKernelExtensions.kc"
     kernel="/System/Library/Kernels/kernel"   # x86_64 real (OCLP)
     cp "$aux" "$aux.bak.$(date +%s)" 2>/dev/null || true
+    # Para resolver los KPI del kernel (com.apple.kpi.iokit, etc.) hay que darle
+    # la boot y la system collection con -B/-S; si no, falla al linkear deps.
+    # Los repos son los mismos que usa el arranque para la aux.
     if kmutil create -z -a x86_64 -n aux \
          -k "$kernel" \
-         -A "$aux" \
+         -B "$bootkc" -S "$syskc" -A "$aux" \
          -r /Library/Extensions \
+         -r /Library/Apple/System/Library/Extensions \
          --allow-missing-kdk; then
       echo "   aux reconstruida"
     else
