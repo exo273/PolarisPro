@@ -34,8 +34,35 @@ desarrollar el plugin (C2), no para usar Metal 3 o 4.
 
 Si una versión de macOS cambia `_MTLDevice`, el shim no instala nada y lo dice en el log.
 
-## Pendiente
+## C2: objetos MTL4 sobre memoria de CPU (hecho)
 
-- **C2:** objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre
-  memoria de CPU.
+`plugin/mtl4-fake/` reemplaza, solo en el proceso de prueba, los constructores MTL4 de
+`_MTLDevice`. En Tahoe 26.7.3 Bronze no implementa ninguno y Metal devuelve `nil`.
+
+```sh
+plugin/mtl4-fake/run.sh
+```
+
+| Objeto | Qué hace el backend falso |
+|---|---|
+| `MTL4CommandQueue` | cuenta commits; `signalEvent` sobre `MTLSharedEvent` se aplica al instante |
+| `MTL4CommandAllocator` | `allocatedSize` crece al grabar; `reset` lo vuelve a 0 |
+| `MTL4CommandBuffer` | comprueba begin/end y grupos de depuración; los encoders devuelven `nil` |
+| `MTL4ArgumentTable` | arreglos de CPU del tamaño del descriptor; límites Mac 31/128/16 |
+| `MTL4Compiler` | librerías con el compilador de Bronze; pipelines dan error claro |
+
+Resultado: 15/15 chequeos con los shims; sin ellos la app falla, como control.
+
+Un método MTL4 que no implementamos no rompe la app: se anota una vez en el log
+(`PolarisMTL4: no implementado: …`) y devuelve cero. Así se ve qué llamadas faltan
+cuando se prueba una app real.
+
+Límites:
+
+- No hay GPU detrás: nada se ejecuta. Los feedback handlers de `commit:…options:` no
+  se llaman.
+- Está en Objective-C. Es una capa de prueba; la lógica real del plugin va en Rust
+  (plan §3) cuando haya backend de verdad.
+
+## Pendiente
 - **C3:** cómo descubre MPSCore el plugin MPS de un driver.

@@ -24,7 +24,7 @@ un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se 
   match**, así que `start()` nunca corre. Falta: un kext que **cargue, ejecute Rust en
   kernel y descargue** sin tocar la GPU. Ese es el criterio de cierre.
 - **Fase 2 (bloque B) — hecha y cotejada con amdgpu en Linux** ([fase-2.md](fase-2.md)). Registros de los 5 bloques generados; PowerPlay, VRAM y conectores leídos de la ROM real.
-- **Fase 1 (bloque C) — C1 hecho**: familias Metal 3/4 en un proceso de prueba.
+- **Fase 1 (bloque C) — C1 y C2 hechos**: familias Metal 3/4 y objetos MTL4 falsos, en un proceso de prueba.
 - Fases 3-10: no empezadas (ver plan.md §7).
 
 ## Orden de ejecución
@@ -56,7 +56,7 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 | # | Paso | Criterio |
 |---|------|----------|
 | C1 | Shim en un proceso de prueba: `featureProfile 0x2712` + familia 5002. El plugin en `/Library/GPUBundles` va con C2. | **Hecho** ([fase-1.md](fase-1.md)): app de prueba ve Metal3 y Metal4. Solo etiqueta. |
-| C2 | Objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre memoria de CPU. | La app los crea con nuestras clases sin caerse. |
+| C2 | Objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre memoria de CPU. | **Hecho** ([fase-1.md](fase-1.md)): 15/15, backend falso. |
 | C3 | Volcar con lldb cómo MPSCore descubre el plugin MPS (ver plan §2b). | Traza del `respondsToSelector:` registrada. |
 
 ### Bloque D y siguientes — tocar la GPU (bloqueado por recuperación)
