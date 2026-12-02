@@ -24,4 +24,40 @@ Rust nightly con `rust-src` quedó instalado para los experimentos de target. Un
 
 El build usa los headers del SDK de Xcode 26.5 y comprueba símbolos con el KDK instalado para Tahoe 25G342; el BootKC reporta 25.6.0. No es una validación de carga en kernel.
 
-Criterio de cierre original: cargar y descargar el kext de laboratorio sin panic. **Pendiente**.
+Criterio de cierre original: cargar y descargar el kext de laboratorio sin panic.
+
+## Kext de laboratorio CARGABLE (`kext/lab-load`)
+
+El probe anterior enlaza el símbolo Rust pero **no tiene personalidad**, así que `start()`
+nunca corre. Para cerrar la fase se añadió `kext/lab-load`, que **sí ejecuta Rust en el
+kernel sin tocar la GPU**:
+
+- Personalidad matcheada a **`IOResources`** (no a `pci1002,67df`): `start()` se invoca al
+  cargar, sin reclamar la RX 580. `verify.py` **rechaza** cualquier personalidad que
+  referencie `pci`, `1002` o `67df`.
+- En `start()` el kext llama a dos símbolos Rust: `polaris_pro_probe_abi` (contrato de
+  enlace) y `polaris_pro_lab_selftest`, una secuencia MMIO no trivial contra un mock en
+  memoria de pila (`CellMmio`, sin `alloc` ni FP/SIMD) que valida escritura, lectura, RMW,
+  alineación, límites y un barrido completo del banco. Devuelve 0 si pasa; si no, el kext
+  no publica el servicio.
+- El binario cargable **no contiene instrucciones SIMD** (`xmm/ymm/zmm`: 0) ni accesos bajo
+  `%rsp`; `codesign` ad-hoc pasa `--verify` y `satisfies its Designated Requirement`.
+
+Estado de los pasos del bloque A (ver [hoja-de-ruta.md](hoja-de-ruta.md)):
+
+- **A1/A2 — hecho hasta el enlace y la firma.** El kext compila, firma ad-hoc, ejecuta la
+  autoprueba Rust en su propio proceso de host (`cargo test`, 8/8) y pasa la inspección
+  estática. SIMD-free confirmado en el binario cargable.
+- **A1 — prueba de carga: pendiente de ejecución supervisada.** Requiere `sudo`, lo corre
+  Raimundo:
+  ```sh
+  sudo kmutil load -p target/lab-load/PolarisProLabLoad.kext
+  log show --last 2m --predicate 'eventMessage CONTAINS "PolarisProLabLoad"'
+  # esperado: "start en kernel; Rust abi=0x42661948 selftest=0"
+  sudo kmutil unload -b cl.polarispro.lab.load
+  ```
+- **A3 — firma/respaldo/rollback:** la firma ad-hoc ya está en el build; el rollback es que
+  el kext no es persistente (`kmutil load` no lo instala en `/Library/Extensions`), así que
+  un reinicio lo descarga solo. Queda anotar la prueba de reinicio tras la carga real.
+
+Criterio de cierre: **pendiente** la línea de log de la carga real y la prueba de reinicio.
