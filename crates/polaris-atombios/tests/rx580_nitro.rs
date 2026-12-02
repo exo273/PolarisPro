@@ -114,3 +114,41 @@ fn vram_modules() {
         assert_eq!(m.memory_size_mb, 8192);
     }
 }
+
+#[test]
+fn display_paths() {
+    use polaris_atombios::object::{connector_name, encoder_name, ObjectTable};
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    let objects = ObjectTable::new(&bios).unwrap();
+    let paths: Vec<_> = objects.paths().map(|p| p.unwrap()).collect();
+    let rows: Vec<(u16, &str, u8, &str)> = paths
+        .iter()
+        .map(|p| {
+            assert_eq!(p.graphic_count, 1);
+            let enc = p.graphic(0).unwrap();
+            (
+                p.device_tag,
+                connector_name(p.connector.id()),
+                p.connector.instance(),
+                encoder_name(enc.id()),
+            )
+        })
+        .collect();
+    // Las salidas físicas de la Nitro+ RX 580: 2 DP, 2 HDMI, 1 DVI-D.
+    assert_eq!(
+        rows,
+        [
+            (0x0008, "DisplayPort", 1, "UNIPHY2"),
+            (0x0080, "DisplayPort", 2, "UNIPHY2"),
+            (0x0200, "HDMI tipo A", 1, "UNIPHY1"),
+            (0x0400, "HDMI tipo A", 2, "UNIPHY1"),
+            (0x0800, "DVI-D dual link", 1, "UNIPHY"),
+        ]
+    );
+    // usDeviceSupport es la unión de los tags de las rutas.
+    assert_eq!(
+        objects.device_support,
+        paths.iter().fold(0, |acc, p| acc | p.device_tag)
+    );
+}
