@@ -89,9 +89,14 @@ compara la ROM de esa tarjeta con lo que amdgpu dice de esa misma tarjeta.
 | Fabricante | `ucMemoryVenderID` | `mem_info_vram_vendor`, si existe |
 | Conectores | `Object_Header` | `/sys/class/drm/cardN-*` |
 
-El comparador ya se probó con datos simulados: sale bien con datos coherentes y falla al
-cambiar un conector. Eso solo prueba el comparador, no la ROM: falta correrlo con datos
-reales de Linux.
+### Resultado en la Nitro+ RX 580 (CachyOS live, kernel 7.3.5, 2026-12-02)
+
+Los 9 chequeos pasan (el de fabricante se salta: amdgpu no lo expone en Polaris).
+`BIOS_SCRATCH_4 = 0x00020000` → módulo 2: **Hynix `H5GQ8H24MJR`**, GDDR5, igual que
+`MC_SEQ_MISC0 = 0x506076b2`. La ROM de Linux (118 784 bytes) coincide con la de IOKit en
+sus primeros 65 536 bytes.
+
+Falta probar otras Polaris (otro modelo u otra memoria). El comparador no cambia.
 
 Cosas que pueden cambiar entre Polaris y que el lector rechaza con
 `Error::UnsupportedRevision` en vez de adivinar: otra revisión de `VRAM_Info` o de sus
