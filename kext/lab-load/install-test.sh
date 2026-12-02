@@ -42,6 +42,12 @@ case "$mode" in
     # -z salta la aprobacion de syspolicy; SIP ya tiene Kext Signing: disabled.
     kmutil load -z -p "$dest" || true
 
+    echo "== Reconstruyendo la coleccion auxiliar (kmutil rebuild) =="
+    # kmutil load -z NO regenera la aux .kc por si solo; sin esto la kext no entra
+    # en la coleccion de arranque y no corre tras reiniciar. rebuild la rearma
+    # desde /Library/Extensions (incluye zfs, highpoint y la nuestra).
+    kmutil rebuild || echo "   rebuild fallo; revisar salida de arriba"
+
     echo "== Verifico que quede en la coleccion auxiliar de /Library =="
     # La aux .kc del sistema esta protegida por SIP; miramos la fecha para ver si
     # se regenero recien (incluye nuestra kext) y confirmamos la instalacion.
