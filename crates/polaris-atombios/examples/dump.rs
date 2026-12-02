@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 //! Resumen de una VBIOS: `cargo run -p polaris-atombios --example dump -- target/vbios/polaris.rom`
 use polaris_atombios::powerplay::PowerPlay;
+use polaris_atombios::vram::{vendor_name, VramInfo};
 use polaris_atombios::{AtomBios, DataTable};
 
 fn main() {
@@ -67,6 +68,26 @@ fn main() {
             l.vddc_index,
             l.vddci,
             l.mvdd
+        );
+    }
+
+    let vram = VramInfo::new(&bios).expect("VRAM_Info");
+    println!(
+        "\nVRAM_Info {} módulos (V{}):",
+        vram.module_count, vram.module_version
+    );
+    for m in vram.modules() {
+        let m = m.unwrap();
+        println!(
+            "  id {} {:?} {} MB, {} canales x {} bits, {} rev {}, {:?}",
+            m.ext_memory_id,
+            m.memory_type,
+            m.memory_size_mb,
+            m.channel_num,
+            m.channel_width,
+            vendor_name(m.vendor_id),
+            m.vendor_id >> 4,
+            m.part_number
         );
     }
 }

@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod powerplay;
+pub mod vram;
 
 /// Error de lectura de la ROM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
