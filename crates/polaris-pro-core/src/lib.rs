@@ -1,6 +1,12 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 #![no_std]
 
+/// Prueba del enlace C↔Rust: no usa asignador, punto flotante ni estado global.
+#[no_mangle]
+pub extern "C" fn polaris_pro_probe_abi(value: u32) -> u32 {
+    value ^ 0x50_52_4f_30
+}
+
 pub trait Mmio {
     /// El adaptador de plataforma garantiza que estas operaciones son volátiles y ordenadas.
     fn read32(&self, byte_offset: u32) -> u32;

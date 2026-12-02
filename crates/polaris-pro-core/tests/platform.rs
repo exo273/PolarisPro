@@ -115,6 +115,15 @@ fn last_register_is_valid_but_short_windows_reject_it() {
 }
 
 #[test]
+fn c_abi_probe_returns_stable_value_without_platform_state() {
+    assert_eq!(polaris_pro_core::polaris_pro_probe_abi(0), 0x50_52_4f_30);
+    assert_eq!(
+        polaris_pro_core::polaris_pro_probe_abi(0x1234_5678),
+        0x4266_1948
+    );
+}
+
+#[test]
 fn dma_contract_reports_device_address_and_length() {
     let a = FakeDma.allocate(4096, 4096).unwrap();
     assert_eq!(a.device_address, 0x1000);
