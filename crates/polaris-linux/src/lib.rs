@@ -151,23 +151,35 @@ impl polaris_pro_core::Mmio for MmioMap {
     }
 }
 
-/// `debugfs/dri/N/amdgpu_regs` de la tarjeta (lecturas hechas por amdgpu).
+/// Un archivo de registros de amdgpu en `debugfs/dri/N/` (lecturas hechas por amdgpu,
+/// con sus propios bloqueos): `amdgpu_regs` (MMIO), `amdgpu_regs_smc`, `amdgpu_regs_pcie`.
 pub struct DebugfsRegs(File);
 
-impl DebugfsRegs {
-    /// Busca la carpeta `dri/N` cuyo `name` menciona el BDF de la tarjeta.
-    pub fn open(debugfs: &Path, dev: &PciDevice) -> io::Result<Self> {
-        for entry in fs::read_dir(debugfs.join("dri"))? {
-            let dir = entry?.path();
-            let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
-            if name.contains(&dev.bdf) {
-                return Ok(Self(File::open(dir.join("amdgpu_regs"))?));
-            }
+/// Carpeta `dri/N` de la tarjeta: la que nombra su BDF.
+pub fn dri_dir(debugfs: &Path, dev: &PciDevice) -> io::Result<PathBuf> {
+    for entry in fs::read_dir(debugfs.join("dri"))? {
+        let dir = entry?.path();
+        let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
+        if name.contains(&dev.bdf) {
+            return Ok(dir);
         }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "sin dri/N para esta tarjeta",
-        ))
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "sin dri/N para esta tarjeta",
+    ))
+}
+
+impl DebugfsRegs {
+    /// `amdgpu_regs`: registros MMIO; el offset es en bytes.
+    pub fn open(debugfs: &Path, dev: &PciDevice) -> io::Result<Self> {
+        Self::open_named(debugfs, dev, "amdgpu_regs")
+    }
+
+    /// Otro espacio de registros. En `amdgpu_regs_smc` y `amdgpu_regs_pcie` el offset es
+    /// la dirección del registro indirecto, y amdgpu exige que sea múltiplo de 4.
+    pub fn open_named(debugfs: &Path, dev: &PciDevice, file: &str) -> io::Result<Self> {
+        Ok(Self(File::open(dri_dir(debugfs, dev)?.join(file))?))
     }
 
     pub fn read32(&self, byte_offset: u32) -> io::Result<u32> {
