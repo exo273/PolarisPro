@@ -76,7 +76,7 @@ struct ConvParams {
 /// Configuracion de la convolucion guardada en el objeto plugin.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct ConvState {
+pub(crate) struct ConvState {
     kw: u32,
     kh: u32,
     stride_x: u32,
@@ -279,6 +279,12 @@ extern "C" fn encode(
                 }
             };
         }
+        // GEMM implicito: Apple gana en todas las capas medidas (1x1, 3x3 con C = 64,
+        // stride 2), asi que por defecto se le devuelven. POLARIS_MPS_CONV_ALL=1 lo usa igual.
+        if std::env::var_os("POLARIS_MPS_CONV_ALL").is_none() {
+            plog!("conv N={n} C={c_in} {h_in}x{w_in} K={k} {r}x{s} -> MPS interno (Apple gana)");
+            return 1;
+        }
         let Some(pso) = pipeline(device, Kernel::Conv2d) else {
             return 1;
         };
@@ -331,56 +337,57 @@ extern "C" fn encode(
     }
 }
 
-/// Opt-in con `POLARIS_MPS_CONV=1`: dentro de MPSGraph el Winograd de Apple todavia
-/// gana en tiempo de GPU en la mayoria de las capas medidas (docs/es/polaris-mps.md).
+/// Activa por defecto: solo se toman las 3x3 stride 1 con C y K >= 128, donde el
+/// Winograd empata o gana a Apple; el resto vuelve a MPS. `POLARIS_MPS_CONV=0` la apaga.
+/// Medidas en docs/es/polaris-mps.md.
 fn conv_enabled() -> bool {
-    matches!(std::env::var("POLARIS_MPS_CONV").as_deref(), Ok("1"))
+    !matches!(std::env::var("POLARIS_MPS_CONV").as_deref(), Ok("0"))
 }
 
 /// Debe coincidir con `struct WinoParams` de wino.metal.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct WinoParams {
-    c: u32,
-    h: u32,
-    w: u32,
-    k: u32,
-    p: u32,
-    q: u32,
-    pt: i32,
-    pl: i32,
-    tiles_w: u32,
-    tiles_per_img: u32,
-    t: u32,
-    ldv: u32,
-    off_x: u64,
-    off_w: u64,
-    off_y: u64,
-    stride_x: u64,
-    stride_y: u64,
-    plane_u: u64,
-    plane_v: u64,
-    plane_m: u64,
+pub(crate) struct WinoParams {
+    pub(crate) c: u32,
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+    pub(crate) k: u32,
+    pub(crate) p: u32,
+    pub(crate) q: u32,
+    pub(crate) pt: i32,
+    pub(crate) pl: i32,
+    pub(crate) tiles_w: u32,
+    pub(crate) tiles_per_img: u32,
+    pub(crate) t: u32,
+    pub(crate) ldv: u32,
+    pub(crate) off_x: u64,
+    pub(crate) off_w: u64,
+    pub(crate) off_y: u64,
+    pub(crate) stride_x: u64,
+    pub(crate) stride_y: u64,
+    pub(crate) plane_u: u64,
+    pub(crate) plane_v: u64,
+    pub(crate) plane_m: u64,
 }
 
-struct WinoArgs {
-    state: *mut ConvState,
-    queue: Id,
-    retained: bool,
-    x: Id,
-    w: Id,
-    y: Id,
-    xi: NDArrayInfo,
-    wi: NDArrayInfo,
-    yi: NDArrayInfo,
-    pad: Padding,
-    n: u32,
-    c: u32,
-    h: u32,
-    w_in: u32,
-    k: u32,
-    p: u32,
-    q: u32,
+pub(crate) struct WinoArgs {
+    pub(crate) state: *mut ConvState,
+    pub(crate) queue: Id,
+    pub(crate) retained: bool,
+    pub(crate) x: Id,
+    pub(crate) w: Id,
+    pub(crate) y: Id,
+    pub(crate) xi: NDArrayInfo,
+    pub(crate) wi: NDArrayInfo,
+    pub(crate) yi: NDArrayInfo,
+    pub(crate) pad: Padding,
+    pub(crate) n: u32,
+    pub(crate) c: u32,
+    pub(crate) h: u32,
+    pub(crate) w_in: u32,
+    pub(crate) k: u32,
+    pub(crate) p: u32,
+    pub(crate) q: u32,
 }
 
 const MTL_STORAGE_PRIVATE: u64 = 2 << 4; // MTLResourceStorageModePrivate
@@ -398,7 +405,7 @@ unsafe fn set_params(encoder: Id, wp: &WinoParams, index: u64) {
         u64 = std::mem::size_of::<WinoParams>() as u64, u64 = index);
 }
 
-unsafe fn barrier(encoder: Id) {
+pub(crate) unsafe fn barrier(encoder: Id) {
     // MTLBarrierScopeBuffers = 1. Garantiza el orden entre etapas aunque el encoder
     // de MPS fuese de despacho concurrente.
     msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 1);
@@ -444,7 +451,7 @@ struct WinoCheck {
     off_w: u64,
 }
 
-unsafe fn new_private(device: Id, len: u64) -> Option<Id> {
+pub(crate) unsafe fn new_private(device: Id, len: u64) -> Option<Id> {
     let b: Id =
         msg!(Id; device, sel("newBufferWithLength:options:"), u64 = len, u64 = MTL_STORAGE_PRIVATE);
     (!b.is_null()).then_some(b)
@@ -467,10 +474,39 @@ unsafe fn encode_fill(encoder: Id, pso: Id, buf: Id, n: u32, value: u32) {
 /// Filtro: fill(Args = 0) -> snap_check(W vs Snap) -> filter_t indirecto con Args. Si los
 /// pesos no cambiaron, filter_t se despacha con 0 threadgroups. `POLARIS_MPS_WCACHE=0`
 /// desactiva la cache y recalcula U siempre.
-unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &'static str> {
-    let (Some(pf), Some(pw), Some(pfill), Some(pchk)) = (
+pub(crate) unsafe fn encode_winograd(
+    device: Id,
+    encoder: Id,
+    a: &WinoArgs,
+) -> Result<(), &'static str> {
+    let Some(pw) = pipeline(device, Kernel::WinoFused) else {
+        return Err("kernels de Winograd no disponibles");
+    };
+    encode_winograd_with(device, encoder, a, false, &mut |u, wp| {
+        // 4. kernel fusionado
+        msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
+        set_buf(encoder, u, 0);
+        set_buf(encoder, a.x, 1);
+        set_buf(encoder, a.y, 2);
+        set_params(encoder, wp, 3);
+        msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            MTLSize = MTLSize { w: (wp.t as u64).div_ceil(WINO_FT), h: (wp.k as u64).div_ceil(WINO_FK), d: 1 },
+            MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+    })
+}
+
+/// Prepara U (con la cache por cola) y llama a `last(U, params)` para el despacho final.
+/// `immutable`: los pesos no cambian nunca (cnn.rs los copia al crear): con la cache ya
+/// creada no se vuelve a comparar W contra Snap.
+pub(crate) unsafe fn encode_winograd_with(
+    device: Id,
+    encoder: Id,
+    a: &WinoArgs,
+    immutable: bool,
+    last: &mut dyn FnMut(Id, &WinoParams),
+) -> Result<(), &'static str> {
+    let (Some(pf), Some(pfill), Some(pchk)) = (
         pipeline(device, Kernel::WinoFilterT),
-        pipeline(device, Kernel::WinoFused),
         pipeline(device, Kernel::WinoFill),
         pipeline(device, Kernel::WinoSnapCheck),
     ) else {
@@ -502,9 +538,11 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         st.cache = Box::into_raw(Box::<WeightCache>::default()) as usize;
     }
     let cache = &mut *(st.cache as *mut WeightCache);
+    let mut fresh = false;
     let qc = match cache.per_queue.get(&(a.queue as usize)) {
         Some(qc) if qc.n_weights == n_weights => qc,
         _ => {
+            fresh = true;
             cache.per_queue.remove(&(a.queue as usize));
             let (Some(u), Some(snap), Some(args)) = (
                 new_private(device, 16 * plane_u * 4),
@@ -556,7 +594,12 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
         plane_m: 0,
     };
     let filter_tg = MTLSize { w: 64, h: 4, d: 1 };
-    let use_cache = !matches!(std::env::var("POLARIS_MPS_WCACHE").as_deref(), Ok("0"));
+    if immutable && !fresh {
+        last(qc.u, &wp);
+        return Ok(());
+    }
+    let use_cache =
+        !immutable && !matches!(std::env::var("POLARIS_MPS_WCACHE").as_deref(), Ok("0"));
     if use_cache {
         // 1. Args = 0
         encode_fill(encoder, pfill, qc.args, 3, 0);
@@ -593,16 +636,33 @@ unsafe fn encode_winograd(device: Id, encoder: Id, a: &WinoArgs) -> Result<(), &
             MTLSize = MTLSize { w: k, h: c, d: 1 }, MTLSize = filter_tg);
     }
     barrier(encoder);
-    // 4. kernel fusionado
-    msg!((); encoder, sel("setComputePipelineState:"), Id = pw);
-    set_buf(encoder, qc.u, 0);
-    set_buf(encoder, a.x, 1);
-    set_buf(encoder, a.y, 2);
-    set_params(encoder, &wp, 3);
-    msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-        MTLSize = MTLSize { w: t.div_ceil(WINO_FT), h: k.div_ceil(WINO_FK), d: 1 },
-        MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+    last(qc.u, &wp);
     Ok(())
+}
+
+/// Estado de un nodo 3x3 stride 1 para usar `encode_winograd` desde otro plugin (cnn.rs).
+pub(crate) fn wino_state() -> ConvState {
+    ConvState {
+        kw: 3,
+        kh: 3,
+        stride_x: 1,
+        stride_y: 1,
+        dil_x: 1,
+        dil_y: 1,
+        groups: 1,
+        data_format: 0,
+        weights_format: 1,
+        cache: 0,
+    }
+}
+
+/// Libera la cache de pesos de un estado (la usa el dealloc de cnn.rs).
+pub(crate) fn free_cache(st: &mut ConvState) {
+    let _guard = CACHE_LOCK.lock();
+    if st.cache != 0 {
+        unsafe { drop(Box::from_raw(st.cache as *mut WeightCache)) };
+        st.cache = 0;
+    }
 }
 
 /// -[PolarisMPSConv2d dealloc]: libera la cache de pesos y llama a [super dealloc].

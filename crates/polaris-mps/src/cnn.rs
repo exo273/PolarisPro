@@ -16,9 +16,17 @@
 // salida queda sin escribir (medido con tools/cnn-check.m). Todo lo que no se
 // soporte hay que rechazarlo al crear el objeto (devolviendo nil).
 // edgeMode: el kernel de Apple trata clamp igual que zero (medido), y este tambien.
+//
+// Camino: solo se acepta 3x3, stride 1, dilatacion 1, C y K >= 128 y K*C <= 65536.
+// Se usa el Winograd fusionado de wino.metal leyendo y escribiendo las texturas
+// directamente (polaris_wino_fused_tex), con bias y ReLU al escribir; U sale de la cache
+// de conv.rs. El kernel directo (polaris_cnn_conv) solo queda de respaldo para lo que
+// el Winograd rechace al codificar, porque ahi ya no se puede devolver a MPS.
+// POLARIS_MPS_WINO_ALL=1 acepta tambien C o K < 128 y K*C > 65536 (para medir).
 
+use crate::conv::{self, ConvState, NDArrayInfo, Padding, WinoArgs};
 use crate::objc::{self, class, sel, Class, Id, Imp, Sel};
-use crate::{is_polaris, msg, pipeline, plog, Kernel, MTLSize};
+use crate::{is_polaris, msg, pipeline, plog, Kernel, MTLSize, MPS_DATATYPE_FLOAT32 as F32};
 use std::ffi::{c_void, CString};
 use std::sync::OnceLock;
 
@@ -29,11 +37,21 @@ const ENCODE_SEL: &str = "encodeBatchToCommandBuffer:computeCommandEncoder:optio
 const IVAR: &str = "polaris_state";
 
 const MPS_DATATYPE_FLOAT16: u32 = 0x1000_0010;
-const MPS_DATATYPE_FLOAT32: u32 = 0x1000_0020;
 const MTL_TEXTURE_TYPE_2D_ARRAY: u64 = 3;
 const MTL_STORAGE_SHARED: u64 = 0;
 /// Debe coincidir con OUT_SLICES de cnn.metal.
 const OUT_SLICES: u32 = 1;
+/// FK y FT de polaris_wino_fused_tex (wino.metal).
+const WINO_TILE: u64 = 32;
+/// WTEX_N de wino.metal: imagenes por despacho.
+const WTEX_N: u64 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRange {
+    location: u64,
+    length: u64,
+}
 
 /// `MPSPluginCNNConvolutionData` = {I, i, I, ^v, ^f, ^f, ^^{BN}}.
 #[repr(C)]
@@ -94,7 +112,19 @@ struct CnnParams {
     relu: u32,
 }
 
-#[derive(Debug)]
+/// Debe coincidir con `struct CopyParams` de cnn.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CopyParams {
+    w: u32,
+    h: u32,
+    c: u32,
+    image: u32,
+    clip_x: u32,
+    clip_y: u32,
+    relu: u32,
+}
+
 struct CnnState {
     c: u32,
     k: u32,
@@ -105,6 +135,18 @@ struct CnnState {
     relu: bool,
     weights: Id, // MTLBuffer float4 [k_slices][kh][kw][c_slices*4]
     bias: Id,    // MTLBuffer float4 [k_slices]
+    w_oihw: Id,  // MTLBuffer float32 OIHW para el Winograd
+    wino: ConvState,
+}
+
+impl std::fmt::Debug for CnnState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "C={} K={} {}x{} stride={:?} dil={:?} relu={}",
+            self.c, self.k, self.kh, self.kw, self.stride, self.dilation, self.relu
+        )
+    }
 }
 
 fn cnn_enabled() -> bool {
@@ -188,7 +230,7 @@ unsafe fn unsupported(desc: Id, data: *const ConvData) -> Option<&'static str> {
         return Some("sin pesos");
     }
     let d = &*data;
-    if d.weights_type != MPS_DATATYPE_FLOAT16 && d.weights_type != MPS_DATATYPE_FLOAT32 {
+    if d.weights_type != MPS_DATATYPE_FLOAT16 && d.weights_type != F32 {
         return Some("pesos que no son float16/float32");
     }
     if d.unknown_b != 0 || d.unknown_c != 0 || !d.unknown_f.is_null() || !d.batch_norm.is_null() {
@@ -206,6 +248,27 @@ unsafe fn unsupported(desc: Id, data: *const ConvData) -> Option<&'static str> {
         || flag(desc, "isConvolutionTranspose")
     {
         return Some("subpixel, fully connected o transpuesta");
+    }
+    // Solo donde el Winograd empata o gana a Apple; lo demas lo hace MPS.
+    let wino_all = std::env::var_os("POLARIS_MPS_WINO_ALL").is_some();
+    let (c, k) = (
+        uint(desc, "inputFeatureChannels"),
+        uint(desc, "outputFeatureChannels"),
+    );
+    if uint(desc, "kernelWidth") != 3
+        || uint(desc, "kernelHeight") != 3
+        || uint(desc, "strideInPixelsX") != 1
+        || uint(desc, "strideInPixelsY") != 1
+        || uint(desc, "dilationRateX") != 1
+        || uint(desc, "dilationRateY") != 1
+    {
+        return Some("no es 3x3 stride 1 (Apple gana)");
+    }
+    if !wino_all && (c < 128 || k < 128) {
+        return Some("C o K < 128 (Apple gana)");
+    }
+    if !wino_all && c * k > 65536 {
+        return Some("K*C > 65536 (U no cabe en L2)");
     }
     let neuron: Id = msg!(Id; desc, sel("fusedNeuronDescriptor"));
     if !neuron.is_null() {
@@ -267,11 +330,24 @@ extern "C" fn new_cnn(device: Id, _cmd: Sel, desc: Id, data: *const ConvData) ->
             let base = (((ko / 4) * khu + ky) * kwu + kx) * cs * 4 + ci;
             w[base * 4 + ko % 4] = read(i);
         }
+        // OIHW float32 para el Winograd: [K][C][kH][kW]
+        let mut oihw = vec![0f32; n];
+        for i in 0..n {
+            let ci = i % cu;
+            let kx = (i / cu) % kwu;
+            let ky = (i / (cu * kwu)) % khu;
+            let ko = i / (cu * kwu * khu);
+            oihw[((ko * cu + ci) * khu + ky) * kwu + kx] = read(i);
+        }
         let mut b = vec![0f32; ks * 4];
         if !d.bias.is_null() {
             b[..ku].copy_from_slice(std::slice::from_raw_parts(d.bias, ku));
         }
-        let (Some(wbuf), Some(bbuf)) = (new_shared(device, &w), new_shared(device, &b)) else {
+        let (Some(wbuf), Some(bbuf), Some(obuf)) = (
+            new_shared(device, &w),
+            new_shared(device, &b),
+            new_shared(device, &oihw),
+        ) else {
             return std::ptr::null_mut();
         };
         let state = Box::new(CnnState {
@@ -290,12 +366,15 @@ extern "C" fn new_cnn(device: Id, _cmd: Sel, desc: Id, data: *const ConvData) ->
             relu,
             weights: wbuf,
             bias: bbuf,
+            w_oihw: obuf,
+            wino: conv::wino_state(),
         });
         let obj: Id = msg!(Id; cls, sel("alloc"));
         let obj: Id = msg!(Id; obj, sel("initWithDevice:"), Id = device);
         if obj.is_null() {
             objc::objc_release(wbuf);
             objc::objc_release(bbuf);
+            objc::objc_release(obuf);
             return std::ptr::null_mut();
         }
         plog!("cnn creado {state:?}");
@@ -308,7 +387,7 @@ extern "C" fn new_cnn(device: Id, _cmd: Sel, desc: Id, data: *const ConvData) ->
 extern "C" fn encode(
     this: Id,
     _cmd: Sel,
-    _command_buffer: Id,
+    command_buffer: Id,
     encoder: Id,
     _options: u64,
     _plugin_options: u64,
@@ -324,7 +403,7 @@ extern "C" fn encode(
         if st.is_null() || encoder.is_null() || si.is_null() || di.is_null() {
             return 1;
         }
-        let (st, si, di) = (&*st, *si, *di);
+        let (st, si, di) = (&mut *st, *si, *di);
         let images = di.size[2];
         let count_src: u64 = msg!(u64; sources, sel("count"));
         let count_dst: u64 = msg!(u64; dests, sel("count"));
@@ -365,6 +444,17 @@ extern "C" fn encode(
                 plog!("cnn -> MPS interno (textura 2D: 4 canales o menos)");
                 return 1;
             }
+        }
+        match encode_winograd(st, command_buffer, encoder, sources, dests, &si, &di) {
+            Ok(()) => {
+                plog!(
+                    "cnn {st:?} -> PolarisPro Winograd ({images} imagen(es) {}x{})",
+                    di.size[0],
+                    di.size[1]
+                );
+                return 0;
+            }
+            Err(why) => plog!("cnn: Winograd no aplica ({why}); kernel directo"),
         }
         let s0: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = 0);
         let prm = CnnParams {
@@ -419,13 +509,190 @@ extern "C" fn encode(
     }
 }
 
+fn packed_info(dims: [u32; 4]) -> NDArrayInfo {
+    let [w, h, c, _] = dims;
+    NDArrayInfo {
+        offset: 0,
+        dims,
+        strides: [4, 4 * w, 4 * w * h, 4 * w * h * c],
+        data_type: F32,
+    }
+}
+
+/// Debe coincidir con `struct WinoTexOut` de wino.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct WinoTexOut {
+    clip_x: u32,
+    clip_y: u32,
+    k_slices: u32,
+    relu: u32,
+}
+
+/// Winograd F(2x2,3x3) directo sobre las texturas (polaris_wino_fused_tex), con U de la
+/// cache de conv.rs. Un despacho por imagen. Devuelve Err sin codificar nada que escriba
+/// la salida si no se puede.
+unsafe fn encode_winograd(
+    st: &mut CnnState,
+    command_buffer: Id,
+    encoder: Id,
+    sources: Id,
+    dests: Id,
+    si: &SourceInfo,
+    di: &DestInfo,
+) -> Result<(), &'static str> {
+    let device: Id = msg!(Id; encoder, sel("device"));
+    // Por defecto la entrada se copia a un buffer NCHW float32 (lectura rapida) y la
+    // salida va directa a la textura. POLARIS_MPS_CNN_TEXIN=1 lee la textura directo.
+    let tex_in = std::env::var_os("POLARIS_MPS_CNN_TEXIN").is_some();
+    let kernel = if tex_in {
+        Kernel::WinoFusedTex
+    } else {
+        Kernel::WinoFusedBuf2Tex
+    };
+    let (Some(pso), Some(to_nchw)) = (
+        pipeline(device, kernel),
+        pipeline(device, Kernel::CnnToNchw),
+    ) else {
+        return Err("kernel de Winograd sobre texturas no disponible");
+    };
+    // U vive en la cache por cola: el command buffer tiene que retenerla.
+    if command_buffer.is_null() || msg!(i8; command_buffer, sel("retainedReferences")) == 0 {
+        return Err("command buffer sin retainedReferences");
+    }
+    // El centro del filtro cae en x + offset; el Winograd usa relleno = 1 - offset.
+    let (pl, pt) = (1 - si.offset[0], 1 - si.offset[1]);
+    if !(0..=2).contains(&pl) || !(0..=2).contains(&pt) {
+        return Err("offset fuera de lo que soporta el Winograd");
+    }
+    let images = di.size[2];
+    let s0: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = 0);
+    let (w_in, h_in) = (
+        msg!(u64; s0, sel("width")) as u32,
+        msg!(u64; s0, sel("height")) as u32,
+    );
+    let (q, p) = (di.size[0] as u32, di.size[1] as u32);
+    // Buffer de entrada NCHW (solo en el camino hibrido). Lo retiene el command buffer.
+    let plane_x = w_in as u64 * h_in as u64 * st.c as u64;
+    let x_buf = if tex_in {
+        std::ptr::null_mut()
+    } else {
+        let Some(x) = conv::new_private(device, 4 * plane_x * images) else {
+            return Err("sin memoria para el buffer de entrada");
+        };
+        msg!((); encoder, sel("setComputePipelineState:"), Id = to_nchw);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = x, u64 = 0, u64 = 0);
+        for i in 0..images {
+            let cp = CopyParams {
+                w: w_in,
+                h: h_in,
+                c: st.c,
+                image: i as u32,
+                ..Default::default()
+            };
+            let s: Id = msg!(Id; sources, sel("objectAtIndex:"), u64 = i);
+            msg!((); encoder, sel("setTexture:atIndex:"), Id = s, u64 = 0);
+            msg!((); encoder, sel("setBytes:length:atIndex:"),
+                *const c_void = &cp as *const CopyParams as *const c_void,
+                u64 = std::mem::size_of::<CopyParams>() as u64, u64 = 1);
+            msg!((); encoder, sel("dispatchThreads:threadsPerThreadgroup:"),
+                MTLSize = MTLSize { w: w_in as u64, h: h_in as u64, d: st.c.div_ceil(4) as u64 },
+                MTLSize = MTLSize { w: 8, h: 8, d: 1 });
+        }
+        // MTLBarrierScopeBuffers | Textures
+        msg!((); encoder, sel("memoryBarrierWithScope:"), u64 = 3);
+        x
+    };
+    let args = WinoArgs {
+        state: &mut st.wino,
+        queue: msg!(Id; command_buffer, sel("commandQueue")),
+        retained: true,
+        // x e y no se usan: la entrada y la salida son texturas.
+        x: std::ptr::null_mut(),
+        w: st.w_oihw,
+        y: std::ptr::null_mut(),
+        xi: packed_info([w_in, h_in, st.c, 1]),
+        wi: packed_info([3, 3, st.c, st.k]),
+        yi: packed_info([q, p, st.k, 1]),
+        pad: Padding {
+            left: pl,
+            right: 0,
+            top: pt,
+            bottom: 0,
+        },
+        n: 1,
+        c: st.c,
+        h: h_in,
+        w_in,
+        k: st.k,
+        p,
+        q,
+    };
+    let out = WinoTexOut {
+        clip_x: di.origin[0] as u32,
+        clip_y: di.origin[1] as u32,
+        k_slices: st.k.div_ceil(4),
+        relu: st.relu as u32,
+    };
+    let bias = st.bias;
+    let result = conv::encode_winograd_with(device, encoder, &args, true, &mut |u, wp| {
+        msg!((); encoder, sel("setComputePipelineState:"), Id = pso);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = u, u64 = 0, u64 = 0);
+        msg!((); encoder, sel("setBytes:length:atIndex:"),
+            *const c_void = wp as *const conv::WinoParams as *const c_void,
+            u64 = std::mem::size_of::<conv::WinoParams>() as u64, u64 = 1);
+        msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = bias, u64 = 0, u64 = 2);
+        msg!((); encoder, sel("setBytes:length:atIndex:"),
+            *const c_void = &out as *const WinoTexOut as *const c_void,
+            u64 = std::mem::size_of::<WinoTexOut>() as u64, u64 = 3);
+        if !x_buf.is_null() {
+            msg!((); encoder, sel("setBuffer:offset:atIndex:"), Id = x_buf, u64 = 0, u64 = 4);
+        }
+        // Hasta WTEX_N imagenes por despacho (arreglos de texturas en el kernel).
+        let mut i = 0;
+        while i < images {
+            let g = (images - i).min(WTEX_N);
+            let mut texs: [Id; 2 * WTEX_N as usize] = [std::ptr::null_mut(); 2 * WTEX_N as usize];
+            for j in 0..WTEX_N {
+                // los huecos repiten la ultima imagen: no se leen ni se escriben
+                let idx = i + j.min(g - 1);
+                texs[j as usize] = msg!(Id; sources, sel("objectAtIndex:"), u64 = idx);
+                texs[(WTEX_N + j) as usize] = msg!(Id; dests, sel("objectAtIndex:"), u64 = idx);
+            }
+            msg!((); encoder, sel("setTextures:withRange:"),
+                *const Id = texs.as_ptr(), NSRange = NSRange { location: 0, length: 2 * WTEX_N });
+            let mut wpg = *wp;
+            wpg.t = (g as u32) * wp.tiles_per_img;
+            wpg.off_x = i * plane_x;
+            wpg.stride_x = plane_x;
+            msg!((); encoder, sel("setBytes:length:atIndex:"),
+                *const c_void = &wpg as *const conv::WinoParams as *const c_void,
+                u64 = std::mem::size_of::<conv::WinoParams>() as u64, u64 = 1);
+            let groups = MTLSize {
+                w: (wpg.t as u64).div_ceil(WINO_TILE),
+                h: (wp.k as u64).div_ceil(WINO_TILE),
+                d: 1,
+            };
+            msg!((); encoder, sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+                MTLSize = groups, MTLSize = MTLSize { w: 256, h: 1, d: 1 });
+            i += g;
+        }
+    });
+    if !x_buf.is_null() {
+        objc::objc_release(x_buf);
+    }
+    result
+}
+
 extern "C" fn cnn_dealloc(this: Id, cmd: Sel) {
     unsafe {
         let slot = state_slot(this);
         if !(*slot).is_null() {
-            let st = Box::from_raw(*slot);
+            let mut st = Box::from_raw(*slot);
+            conv::free_cache(&mut st.wino);
             objc::objc_release(st.weights);
             objc::objc_release(st.bias);
+            objc::objc_release(st.w_oihw);
             *slot = std::ptr::null_mut();
         }
         #[repr(C)]
