@@ -41,6 +41,8 @@ pub const fn byte_offset(dword: u32) -> u32 {
 pub mod gfx_8_0;
 #[rustfmt::skip]
 pub mod gmc_8_1;
+#[rustfmt::skip]
+pub mod smu_7_1_3;
 
 #[cfg(test)]
 mod tests {

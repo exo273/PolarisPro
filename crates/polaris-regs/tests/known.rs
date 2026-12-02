@@ -15,3 +15,13 @@ fn gfx_8_0() {
 fn gmc_8_1() {
     assert_eq!(gmc_8_1::mm::MC_VM_FB_LOCATION, 0x809);
 }
+
+#[test]
+fn smu_7_1_3() {
+    assert_eq!(smu_7_1_3::mm::SMC_IND_INDEX_0, 0x80);
+    assert_eq!(smu_7_1_3::ix::SMC_PC_C, 0x8000_0370);
+    assert_eq!(
+        smu_7_1_3::fields::CURRENT_PG_STATUS::UVD_PG_STATUS,
+        Field::new(0x4, 2)
+    );
+}
