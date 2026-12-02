@@ -279,6 +279,12 @@ extern "C" fn encode(
                 }
             };
         }
+        // GEMM implicito: Apple gana en todas las capas medidas (1x1, 3x3 con C = 64,
+        // stride 2), asi que por defecto se le devuelven. POLARIS_MPS_CONV_ALL=1 lo usa igual.
+        if std::env::var_os("POLARIS_MPS_CONV_ALL").is_none() {
+            plog!("conv N={n} C={c_in} {h_in}x{w_in} K={k} {r}x{s} -> MPS interno (Apple gana)");
+            return 1;
+        }
         let Some(pso) = pipeline(device, Kernel::Conv2d) else {
             return 1;
         };
@@ -331,10 +337,11 @@ extern "C" fn encode(
     }
 }
 
-/// Opt-in con `POLARIS_MPS_CONV=1`: dentro de MPSGraph el Winograd de Apple todavia
-/// gana en tiempo de GPU en la mayoria de las capas medidas (docs/es/polaris-mps.md).
+/// Activa por defecto: solo se toman las 3x3 stride 1 con C y K >= 128, donde el
+/// Winograd empata o gana a Apple; el resto vuelve a MPS. `POLARIS_MPS_CONV=0` la apaga.
+/// Medidas en docs/es/polaris-mps.md.
 fn conv_enabled() -> bool {
-    matches!(std::env::var("POLARIS_MPS_CONV").as_deref(), Ok("1"))
+    !matches!(std::env::var("POLARIS_MPS_CONV").as_deref(), Ok("0"))
 }
 
 /// Debe coincidir con `struct WinoParams` de wino.metal.
