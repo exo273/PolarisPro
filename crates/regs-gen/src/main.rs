@@ -22,6 +22,8 @@ const BLOCKS: &[(&str, &str)] = &[
     ("smu_7_1_3", "smu/smu_7_1_3"),
     ("dce_11_2", "dce/dce_11_2"),
     ("oss_3_0", "oss/oss_3_0"),
+    // BIF 5.0: lo usa vi.c; trae BIOS_SCRATCH_*, donde la VBIOS deja el módulo de VRAM.
+    ("bif_5_0", "bif/bif_5_0"),
 ];
 
 const ASIC_REG: &str = "drivers/gpu/drm/amd/include/asic_reg";
