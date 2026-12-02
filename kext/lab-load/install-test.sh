@@ -48,11 +48,13 @@ chown -R root:wheel "$dest"
 
 start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
 
-echo "== Cargando (kmutil load, ruta instalada) =="
-if ! kmutil load -p "$dest"; then
-  echo "kmutil load fallo." >&2
-  echo "Si dice 'not approved': aprobar PolarisProLabLoad en Ajustes del Sistema"
-  echo "-> General -> Inicio y extensiones (o Privacidad y Seguridad), y reintentar."
+echo "== Cargando (kmutil load -z, salta aprobacion) =="
+# -z/--no-authorization salta la verificacion de aprobacion de syspolicy. Es
+# coherente aqui porque SIP tiene Kext Signing: disabled; una firma ad-hoc nunca
+# va a quedar "aprobada" de forma estable por ruta. No se puede aprobar en Ajustes
+# una ad-hoc sin Team ID de forma persistente, asi que saltamos ese chequeo.
+if ! kmutil load -z -p "$dest"; then
+  echo "kmutil load fallo pese a -z." >&2
 fi
 
 echo "== Esperando a que start() registre en el log =="

@@ -50,12 +50,14 @@ for cand in /opt/local/bin/gtimeout /usr/local/bin/gtimeout "$(command -v timeou
   if [ -n "$cand" ] && [ -x "$cand" ]; then timeout_bin="$cand"; break; fi
 done
 
+# -z salta la aprobacion de syspolicy (SIP ya tiene Kext Signing: disabled; una
+# firma ad-hoc nunca queda aprobada de forma estable por ruta).
 if [ -n "$timeout_bin" ]; then
-  "$timeout_bin" 60 kmutil load -p "$bundle" \
+  "$timeout_bin" 60 kmutil load -z -p "$bundle" \
     || echo "kmutil load fallo o expiro. Reviso el log igualmente." >&2
 else
   echo "(sin timeout disponible; kmutil directo)"
-  kmutil load -p "$bundle" \
+  kmutil load -z -p "$bundle" \
     || echo "kmutil load fallo. Reviso el log igualmente." >&2
 fi
 
