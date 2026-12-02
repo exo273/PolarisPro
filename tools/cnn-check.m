@@ -159,6 +159,13 @@ int main(void) {
             {.c = 16, .k = 4, .w = 32, .kw = 3, .stride = 1, .dilation = 1, .images = 1},
             {.c = 64, .k = 64, .w = 56, .kw = 3, .stride = 1, .dilation = 1, .images = 1},
             {.c = 128, .k = 128, .w = 28, .kw = 3, .stride = 1, .dilation = 1, .images = 4},
+            // Donde se usa el Winograd: 3x3, stride 1, C y K >= 128, K*C <= 65536.
+            {.c = 128, .k = 128, .w = 112, .kw = 3, .stride = 1, .dilation = 1, .images = 1},
+            {.c = 256, .k = 256, .w = 56, .kw = 3, .stride = 1, .dilation = 1, .images = 1},
+            {.c = 128, .k = 256, .w = 27, .kw = 3, .stride = 1, .dilation = 1, .images = 2, .relu = YES},
+            {.c = 128, .k = 128, .w = 28, .kw = 3, .stride = 1, .dilation = 1, .images = 1, .offset = 1},
+            {.c = 128, .k = 128, .w = 28, .kw = 3, .stride = 1, .dilation = 1, .images = 1, .offset = -1},
+            {.c = 160, .k = 136, .w = 30, .kw = 3, .stride = 1, .dilation = 1, .images = 1, .fp32 = YES},
         };
         int fails = 0;
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) fails += run(dev, q, cases[i]);
