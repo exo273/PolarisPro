@@ -139,6 +139,38 @@ impl<'a> VramInfo<'a> {
     }
 }
 
+impl<'a> VramInfo<'a> {
+    /// Módulo `index` de la lista (0 = el primero).
+    pub fn module(&self, index: u8) -> Result<VramModule<'a>, Error> {
+        if index >= self.module_count {
+            return Err(Error::OutOfBounds(usize::from(index)));
+        }
+        self.modules()
+            .nth(usize::from(index))
+            .ok_or(Error::OutOfBounds(usize::from(index)))?
+    }
+
+    /// El módulo montado en esta tarjeta, a partir de `BIOS_SCRATCH_4` leído del hardware.
+    ///
+    /// Distintas Polaris montan memorias distintas (Samsung, Hynix, Micron, Elpida...)
+    /// con la misma ROM; la VBIOS deja el índice elegido al hacer el POST.
+    pub fn installed(&self, bios_scratch_4: u32) -> Result<VramModule<'a>, Error> {
+        self.module(module_index(bios_scratch_4))
+    }
+}
+
+/// Índice del módulo de VRAM montado: `BIOS_SCRATCH_4[23:16]`.
+///
+/// Igual que `polaris10_get_memory_modile_index` en `polaris10_smumgr.c` de Linux.
+pub const fn module_index(bios_scratch_4: u32) -> u8 {
+    (bios_scratch_4 >> 16) as u8
+}
+
+/// Tipo de memoria según `MC_SEQ_MISC0[31:28]`, como `gmc_v8_0_mc_init` en Linux.
+pub fn memory_type_from_mc_seq_misc0(mc_seq_misc0: u32) -> MemoryType {
+    MemoryType::from_byte((mc_seq_misc0 >> 24) as u8)
+}
+
 fn read_module(rom: Rom<'_>, at: usize, end: usize) -> Result<VramModule<'_>, Error> {
     let size = usize::from(rom.u16(at + 4)?);
     if size < MODULE_V8_MIN || at + size > end {
@@ -156,4 +188,19 @@ fn read_module(rom: Rom<'_>, at: usize, end: usize) -> Result<VramModule<'_>, Er
         vendor_id: rom.u8(at + 28)?,
         part_number: rom.cstr(at + PART_NUMBER, size - PART_NUMBER)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strap_decoding() {
+        assert_eq!(module_index(0x1234_5678), 0x34);
+        assert_eq!(
+            memory_type_from_mc_seq_misc0(0x5000_0000),
+            MemoryType::Gddr5
+        );
+        assert_eq!(memory_type_from_mc_seq_misc0(0xb012_3456), MemoryType::Ddr3);
+    }
 }
