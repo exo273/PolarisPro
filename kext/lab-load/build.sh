@@ -39,8 +39,23 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle"
 codesign --verify --verbose "$bundle"
 file "$bundle/Contents/MacOS/PolarisProLabLoad"
+
+# kmutil exige que el bundle sea root:wheel (0:0). Copiamos a una ruta de staging
+# NUEVA en cada build (con marca de tiempo) para no chocar con una copia que el
+# usuario ya volvio root:wheel en un intento anterior. El chown a root y la carga
+# los hace el usuario con sudo, porque esta herramienta no corre como root.
+staging="${POLARIS_LAB_STAGING:-$PWD/target/lab-load-staging}"
+stamp="$(date +%Y%m%d-%H%M%S)"
+staged_dir="$staging/$stamp"
+mkdir -p "$staged_dir"
+cp -R "$bundle" "$staged_dir/"
+staged="$staged_dir/PolarisProLabLoad.kext"
+# Enlace estable al ultimo staging, para comandos reproducibles.
+ln -sfn "$staged_dir" "$staging/latest" 2>/dev/null || true
+
 echo "Bundle listo: $bundle"
-echo "Para cargar (requiere sudo; lo ejecuta el usuario):"
-echo "  sudo kmutil load -p \"$bundle\""
-echo "  log show --last 2m --predicate 'sender == \"cl.polarispro.lab.load\" OR eventMessage CONTAINS \"PolarisProLabLoad\"'"
+echo "Copia para cargar (ajustar dueno y cargar; lo ejecuta el usuario con sudo):"
+echo "  sudo chown -R root:wheel \"$staged\""
+echo "  sudo kmutil load -p \"$staged\""
+echo "  log show --last 2m --predicate 'eventMessage CONTAINS \"PolarisProLabLoad\"'"
 echo "  sudo kmutil unload -b cl.polarispro.lab.load"

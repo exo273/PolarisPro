@@ -60,4 +60,29 @@ Estado de los pasos del bloque A (ver [hoja-de-ruta.md](hoja-de-ruta.md)):
   el kext no es persistente (`kmutil load` no lo instala en `/Library/Extensions`), así que
   un reinicio lo descarga solo. Queda anotar la prueba de reinicio tras la carga real.
 
+### Glue de arranque C++ en x86_64 (descubierto en la primera carga)
+
+El primer `kmutil load` falló al construir la colección:
+`Failed to bind '__realmain' ... could not find a kext which exports this symbol`.
+
+Causa: `libkmod.a` (`c_start.o`) define `__start`, pero **importa** `__realmain`; en
+x86_64 ese símbolo lo debía aportar `libkmodc++.a`, cuyo slice x86_64 en el SDK de
+Xcode 26.5 está **vacío** (`cplus_start.o` sin símbolos). Apple solo mantiene el glue
+C++ de kext para arm64. Desensamblado de `c_start.o`:
+
+```
+__start: rax = *(void**)__realmain ; jmp *((kmod_info_t*)rax)->start
+```
+
+`__realmain`/`__antimain` son variables con un puntero al `kmod_info` del módulo. Se
+definen en `Module.cpp`:
+
+```c
+kmod_info_t *_realmain = &kmod_info;
+kmod_info_t *_antimain = &kmod_info;
+```
+
+Tras esto el binario no deja `__realmain`/`__antimain` sin resolver y sigue sin SIMD.
+El `chown root:wheel` también es obligatorio: `kmutil` rechaza un bundle `501:20`.
+
 Criterio de cierre: **pendiente** la línea de log de la carga real y la prueba de reinicio.
