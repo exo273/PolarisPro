@@ -23,7 +23,8 @@ un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se 
   lab-probe enlaza el símbolo Rust en un `KEXTBUNDLE` pero **no tiene personalidad ni
   match**, así que `start()` nunca corre. Falta: un kext que **cargue, ejecute Rust en
   kernel y descargue** sin tocar la GPU. Ese es el criterio de cierre.
-- Fases 1-10: no empezadas (ver plan.md §7).
+- **Fase 2 (bloque B) — hecha, salvo cotejar con Linux** ([fase-2.md](fase-2.md)). Registros de los 5 bloques generados; PowerPlay, VRAM y conectores leídos de la ROM real.
+- Fases 1 y 3-10: no empezadas (ver plan.md §7).
 
 ## Orden de ejecución
 
@@ -44,8 +45,8 @@ Linux) y da cimiento a todo lo demás.
 
 | # | Paso | Criterio |
 |---|------|----------|
-| B1 | `regs-gen`: generador Rust que lee `asic_reg/{gfx_8_0,gmc_8_1,smu_7_1_3,dce_11_2,oss_3_0}` del checkout de Linux y emite módulos de registros. | Compila; nº de registros por bloque coincide con los headers de Linux. |
-| B2 | Parser AtomBIOS en Rust sobre un volcado de la ROM real. | Extrae las mismas tablas PowerPlay, VRAM y conectores que Linux muestra para esta tarjeta. |
+| B1 | `regs-gen`: generador Rust que lee `asic_reg/{gfx_8_0,gmc_8_1,smu_7_1_3,dce_11_2,oss_3_0}` del checkout de Linux y emite módulos de registros. | **Hecho.** Cuentas `mm`/`ix` iguales a los headers. |
+| B2 | Parser AtomBIOS en Rust sobre un volcado de la ROM real. | **Hecho, parcial.** PowerPlay igual a `upp`; VRAM y conectores cuadran con IOKit y la tarjeta. Falta cotejar con `amdgpu` (fase 3). |
 
 ### Bloque C — Fase 1 (plugin Metal con backend falso, en paralelo, sin tocar la GPU)
 
