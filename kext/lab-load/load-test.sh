@@ -26,12 +26,14 @@ fi
 
 # NUNCA hacemos chown del bundle que compila el build (quedaria root y el
 # siguiente `cp` del build fallaria en silencio, dejando un Info.plist viejo).
-# Copiamos a una ruta temporal nueva, propiedad de root, y cargamos desde ahi.
-work="$(mktemp -d /tmp/polaris-lab-load.XXXXXX)"
+# Copiamos a una ruta FIJA (no mktemp): con firma ad-hoc, macOS liga la
+# aprobacion a la ruta, asi que una ruta estable evita volver a pedir permiso.
+work="/private/tmp/polaris-lab-load"
 bundle="$work/PolarisProLabLoad.kext"
+rm -rf "$work"
+mkdir -p "$work"
 cp -R "$src_bundle" "$bundle"
 chown -R root:wheel "$bundle"
-trap 'rm -rf "$work"' EXIT
 echo "== Copia de trabajo: $bundle =="
 
 echo "== Estado previo =="
