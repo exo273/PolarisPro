@@ -27,6 +27,15 @@ extern "C" {
     pub fn objc_msgSendSuper();
     pub fn class_getSuperclass(cls: Class) -> Class;
     pub fn objc_release(obj: Id);
+    pub fn class_addIvar(
+        cls: Class,
+        name: *const c_char,
+        size: usize,
+        align: u8,
+        types: *const c_char,
+    ) -> i8;
+    pub fn class_getInstanceVariable(cls: Class, name: *const c_char) -> *mut c_void;
+    pub fn ivar_getOffset(ivar: *mut c_void) -> isize;
 }
 
 pub fn sel(name: &str) -> Sel {

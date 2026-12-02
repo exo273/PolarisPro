@@ -41,6 +41,7 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_LOG=1` | Muestra cada GEMM y si lo hizo PolarisPro o MPS |
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
+| `POLARIS_MPS_CNN=1` | Activa la convolución de `MPSCNNConvolution` (experimental; más lenta que Apple en capas medianas y grandes, ver abajo). Pone `MPS_ALLOW_ALL_PLUGINS=1` |
 | `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd fusionado para 3×3 con C, K ≥ 128; GEMM implícito para el resto) |
 | `POLARIS_MPS_WINO_ALL=1` | Usa Winograd también con C o K < 128, o con K·C > 65536 |
 | `POLARIS_MPS_WCACHE=0` | Desactiva la caché de pesos transformados |
@@ -181,9 +182,55 @@ La convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`) hasta probarla co
 
 **Experimentos descartados:** `research/probes/wino-input4/` (transformación de entrada con `float4`: las escrituras ya eran contiguas y no mejoró).
 
+## MPSCNNConvolution (experimental, opt-in)
+
+Es la API clásica de MPS, sobre `MPSImage` (texturas). Se activa con `POLARIS_MPS_CNN=1`.
+
+Lo que hace MPS, medido en Tahoe 26.7.3 con `research/probes/cnnplug.m`:
+
+- Consulta `-[MTLDevice newCNNConvolutionWithDescriptor:convolutionData:]` siempre, pero
+  **solo usa el plugin con `MPS_ALLOW_ALL_PLUGINS=1`**. Lo lee tarde, así que la librería
+  lo pone al cargarse. Solo afecta a los selectores que el dispositivo responde, que son
+  los de esta librería.
+- El objeto devuelto tiene que heredar de `MPSExternalCNNUnary`, una clase no pública de
+  MPSNeuralNetwork. MPS llama a su `encodeBatchToCommandBuffer:…sourceTextures:…`.
+- Los pesos llegan en `[K][kH][kW][C]` y en float16, aunque la fuente los dé en float32.
+  El bias llega en float32. Hay una textura por imagen, `texture2d_array` con 4 canales
+  por capa.
+- **Si el encode devuelve ≠ 0, MPS no usa su kernel: la salida queda vacía.** Pasa al
+  revés que en el GEMM. Por eso todo lo no soportado se rechaza al crear el objeto:
+  4 canales o menos (textura 2D), grupos, depthwise, transpuesta, batch norm fusionado y
+  neuronas distintas de ReLU.
+- `edgeMode` clamp: el kernel de Apple da lo mismo que con zero, y este también.
+
+**Corrección:** `target/cnn-check` compara 15 casos con el kernel de Apple en la misma
+app: stride 2, dilatación 2, 1×1, 5×5, ReLU, lotes, offset, edgeMode, float32 y
+4 canales o menos. Todos dan OK. El error es de 1 ulp de float16 (≤ 9,8·10⁻⁴ sobre
+valores de hasta 1,7).
+
+```sh
+DYLD_INSERT_LIBRARIES=target/release/libpolaris_mps.dylib target/cnn-check
+```
+
+**Rendimiento (tiempo de GPU, RX 580):**
+
+| Caso | Apple | PolarisPro |
+|---|---|---|
+| C=8 K=8 16×16 3×3 | 0,029 ms | 0,030 ms |
+| C=64 K=128 28×28 1×1 | 0,040 ms | 0,037 ms |
+| C=16 K=16 32×32 5×5 | 0,073 ms | 0,107 ms |
+| C=64 K=64 56×56 3×3 | 0,127 ms | 0,301 ms |
+| C=128 K=128 28×28 3×3, 4 imágenes | 0,304 ms | 1,612 ms |
+
+El kernel es directo, sin tiles ni LDS. Empata en capas chicas y en 1×1, y pierde
+2,4–5,3× en 3×3 medianas y grandes. Probé calcular 4 capas de salida por hilo y fue 2–3×
+más lento: había menos hilos en vuelo. Por eso queda opt-in. El siguiente paso es un
+kernel por tiles, o reusar el Winograd de `newNDArrayConvolution2DWithDescriptor:`
+copiando de textura a buffer.
+
 ## Pendiente
 
 - Afinar NT/TT, que todavía están lejos del techo (FMA 5,8 TFLOPS).
-- Convoluciones: Winograd que gane con C = 64 y con K·C grande (bloques de K que reutilicen U en L2); F(4×4,3×3); `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
+- Convoluciones: Winograd que gane con C = 64 y con K·C grande (bloques de K que reutilicen U en L2); F(4×4,3×3); kernel rápido para `MPSCNNConvolution` (hoy es correcto pero más lento que Apple).
 - Probar con apps reales (Core ML, PyTorch MPS) y medir el efecto completo.
 - Cargar el plugin en apps con hardened runtime.
