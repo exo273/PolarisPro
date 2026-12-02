@@ -19,7 +19,7 @@ un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se 
 
 ## Estado actual (resumen)
 
-- **Fase 0 — casi cerrada.** `polaris-pro-core` (`no_std`) compila y pasa pruebas; el
+- **Fase 0 — cerrada (2026-12-02).** Rust corrió en kernel: `abi=0x42661948 selftest=0`. Antes: `polaris-pro-core` (`no_std`) compila y pasa pruebas; el
   lab-probe enlaza el símbolo Rust en un `KEXTBUNDLE` pero **no tiene personalidad ni
   match**, así que `start()` nunca corre. Falta: un kext que **cargue, ejecute Rust en
   kernel y descargue** sin tocar la GPU. Ese es el criterio de cierre.

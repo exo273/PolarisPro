@@ -149,5 +149,30 @@ Pasos hechos:
 Pendiente de limpieza del experimento previo: sacar la kext de `/Library/Extensions`
 y reconstruir la AKC para recuperar HighPoint (`kmutil rebuild` interactivo).
 
-Criterio de cierre: **pendiente** arrancar desde el USB y leer la línea de log
-(`abi=0x42661948 selftest=0`).
+### Resultado: Rust corrió en el kernel (2026-12-02 16:38)
+
+La inyección por OpenCore se descartó y se revirtió en el USB: una kext sin
+personalidad no arranca sola, ni desde la AKC ni desde OpenCore. Hay que pedirla
+por nombre. Lo que funcionó:
+
+1. La kext ya estaba en la AKC (de `kmutil create -z`), sin cargar.
+2. Se devolvió a `/Library/Extensions` el **mismo binario** (UUID
+   `4C75B994-FB9D-379F-86F0-DB6DC3E77312`), para no forzar otro `rebuild`.
+3. `sudo kmutil load -b cl.polarispro.lab.load` → en el log del kernel:
+
+```
+kernel: (PolarisProLabLoad) PolarisProLabLoad: start en kernel; Rust abi=0x42661948 selftest=0
+```
+
+4. `sudo kmutil unload -b cl.polarispro.lab.load` → sin error; `kmutil showloaded`
+   ya no la lista. Sin panic.
+
+Causa real del primer panic: `_realmain` apuntaba a `&kmod_info` (datos, NX);
+`c_start.o` hace `jmp *_realmain`, así que debe guardar la función de arranque.
+Corregido en `Module.cpp`. La clase IOKit probablemente no era culpable.
+
+**Fase 0: cerrada.** Rust `no_std` compilado para kernel carga, corre su autoprueba
+MMIO y se descarga en Tahoe 25G342.
+
+Para iterar: cada cambio del binario cambia su UUID y exige `kmutil create -z` +
+reinicio para meterlo en la AKC (`rebuild` pide biometría en este equipo).
