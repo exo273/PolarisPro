@@ -8,10 +8,12 @@
 //
 // - `newMatrixMultiplicationWithTransposeLeft:...` -> GEMM fp32 (gemm.rs)
 // - `newNDArrayConvolution2DWithDescriptor:`       -> convolucion 2D fp32 (conv.rs)
+// - `newCNNConvolutionWithDescriptor:convolutionData:` -> MPSCNNConvolution (cnn.rs)
 //
 // Si un caso no esta soportado el plugin devuelve != 0 y MPS usa su implementacion.
 // Desactivar: POLARIS_MPS_DISABLE=1. Log: POLARIS_MPS_LOG=1.
 
+mod cnn;
 mod conv;
 mod gemm;
 mod objc;
@@ -44,9 +46,10 @@ pub(crate) enum Kernel {
     WinoFused = 6,
     WinoFill = 7,
     WinoSnapCheck = 8,
+    CnnConv = 9,
 }
 
-const NKERNELS: usize = 9;
+const NKERNELS: usize = 10;
 const KERNELS: [(&str, &str); NKERNELS] = [
     (gemm::SRC, "polaris_sgemm_nn"),
     (gemm::SRC, "polaris_sgemm_tn"),
@@ -57,6 +60,7 @@ const KERNELS: [(&str, &str); NKERNELS] = [
     (conv::WINO_SRC, "polaris_wino_fused"),
     (conv::WINO_SRC, "polaris_wino_fill"),
     (conv::WINO_SRC, "polaris_wino_snap_check"),
+    (cnn::SRC, "polaris_cnn_conv"),
 ];
 
 struct Pipelines([usize; NKERNELS]); // Id como usize para Send
@@ -140,11 +144,12 @@ unsafe fn install_into(device_class: Class) -> bool {
     }
     let g = gemm::install(device_class);
     let c = conv::install(device_class);
+    let n = cnn::install(device_class);
     plog!(
-        "instalado en {}: gemm={g} conv={c}",
+        "instalado en {}: gemm={g} conv={c} cnn={n}",
         CStr::from_ptr(objc::class_getName(device_class)).to_string_lossy()
     );
-    g || c
+    g || c || n
 }
 
 /// API publica para instalar el plugin a mano desde otra libreria o app.
@@ -156,6 +161,14 @@ pub extern "C" fn polaris_mps_install() -> bool {
 extern "C" fn init() {
     if std::env::var_os("POLARIS_MPS_DISABLE").is_some() {
         return;
+    }
+    // MPS solo usa el plugin de MPSCNNConvolution con MPS_ALLOW_ALL_PLUGINS=1, y lo lee
+    // tarde (medido): basta con ponerlo aqui. Solo cambia algo para los selectores que
+    // el dispositivo responde, que son los de esta libreria.
+    if matches!(std::env::var("POLARIS_MPS_CNN").as_deref(), Ok("1"))
+        && std::env::var_os("MPS_ALLOW_ALL_PLUGINS").is_none()
+    {
+        std::env::set_var("MPS_ALLOW_ALL_PLUGINS", "1");
     }
     // MTLIOAccelDevice (Metal.framework, ya cargado) es la superclase de BronzeMtlDevice.
     // Agregar los metodos ahi evita esperar a que Metal cargue el driver y no tiene carreras.
