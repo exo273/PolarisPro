@@ -7,6 +7,14 @@ name = "polaris-atombios"
 version = "0.1.0"
 
 [[package]]
+name = "polaris-linux"
+version = "0.1.0"
+dependencies = [
+ "polaris-pro-core",
+ "polaris-regs",
+]
+
+[[package]]
 name = "polaris-mps"
 version = "0.1.0"
 
