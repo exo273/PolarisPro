@@ -91,3 +91,26 @@ fn powerplay_matches_upp() {
         ]
     );
 }
+
+#[test]
+fn vram_modules() {
+    use polaris_atombios::vram::{vendor_name, MemoryType, VramInfo};
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    let vram = VramInfo::new(&bios).unwrap();
+    assert_eq!((vram.module_count, vram.module_version), (3, 8));
+    let modules: Vec<_> = vram.modules().map(|m| m.unwrap()).collect();
+    let parts: Vec<(&str, &str)> = modules
+        .iter()
+        .map(|m| (vendor_name(m.vendor_id), m.part_number))
+        .collect();
+    // Los números de parte coinciden con los fabricantes: K4G = Samsung, H5GQ = Hynix.
+    assert_eq!(parts[1], ("Samsung", "K4G80325FB"));
+    assert_eq!(parts[2], ("Hynix", "H5GQ8H24MJR"));
+    assert_eq!(parts[0].1, "");
+    for m in &modules {
+        assert_eq!(m.memory_type, MemoryType::Gddr5);
+        // 8192 MB, igual que VRAM,totalMB en IOKit.
+        assert_eq!(m.memory_size_mb, 8192);
+    }
+}
