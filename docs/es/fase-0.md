@@ -105,5 +105,28 @@ un solo paso, con `timeout` para no colgar la terminal. Si un kext llegara a hac
 cargar, ningún script alcanza a descargarlo; por eso se evita IOKit y se corre `verify.py`
 antes.
 
-Criterio de cierre: **pendiente** la línea de log de la carga real (`abi=0x42661948
-selftest=0`) y la descarga limpia.
+### Carga de kexts en este Tahoe x86_64 (OCLP): diferida a reinicio
+
+En esta máquina las kexts de terceros **no cargan en caliente**. La secuencia real
+observada:
+
+1. Firma ad-hoc sin Team ID → syspolicy nunca recuerda la aprobación por ruta y
+   `kmutil load` pide permiso en cada intento, con cualquier ruta.
+2. Con SIP `Kext Signing: disabled`, el flag **`kmutil load -z`** (`--no-authorization`)
+   salta ese chequeo.
+3. Entonces `kmutil load -z` responde **`Loading extension(s): … requires a reboot`**:
+   la kext queda **encolada en la colección auxiliar** y solo se activa **al reiniciar**.
+
+Flujo de prueba (`install-test.sh`, dos pasos con reinicio en medio):
+
+```sh
+sudo kext/lab-load/install-test.sh install   # instala en /Library/Extensions y encola
+# reiniciar
+sudo kext/lab-load/install-test.sh check      # lee el log de arranque y desinstala
+```
+
+El warning `failed to create bundle … 20261202-145513` es una ruta muerta que
+`kmutil` recuerda; es **no fatal** (la kext igual entra en `newAuxiliaryContents`).
+
+Criterio de cierre: **pendiente** la línea de log tras el reinicio (`abi=0x42661948
+selftest=0`) y la desinstalación limpia.
