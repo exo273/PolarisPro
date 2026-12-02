@@ -45,6 +45,8 @@ pub mod gmc_8_1;
 pub mod smu_7_1_3;
 #[rustfmt::skip]
 pub mod dce_11_2;
+#[rustfmt::skip]
+pub mod oss_3_0;
 
 #[cfg(test)]
 mod tests {

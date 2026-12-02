@@ -34,3 +34,8 @@ fn dce_11_2() {
         Field::new(0x1, 0)
     );
 }
+
+#[test]
+fn oss_3_0() {
+    assert_eq!(oss_3_0::mm::SRBM_STATUS, 0x394);
+}
