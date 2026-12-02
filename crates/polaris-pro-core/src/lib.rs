@@ -170,9 +170,105 @@ pub trait Logger {
     fn log(&self, level: LogLevel, message: &'static str);
 }
 
+/// Acceso indirecto por un par de registros índice/dato (`SMC_IND_INDEX_n`/`DATA_n`,
+/// `PCIE_INDEX`/`PCIE_DATA`): se escribe la dirección en el índice y se lee o escribe
+/// el dato.
+///
+/// No es atómico. El llamador debe excluir a cualquier otro usuario del mismo par
+/// (amdgpu usa un spinlock): si otro cambia el índice entre medio, se lee otro registro.
+pub struct Indirect<'a, M: Mmio> {
+    window: &'a RegisterWindow<'a, M>,
+    index: u32,
+    data: u32,
+    readback: bool,
+}
+
+impl<'a, M: Mmio> Indirect<'a, M> {
+    /// `index` y `data` en bytes. `readback`: leer el índice antes del dato para que la
+    /// escritura llegue (amdgpu lo hace con `PCIE_INDEX`, no con `SMC_IND_INDEX_11`).
+    pub const fn new(
+        window: &'a RegisterWindow<'a, M>,
+        index: u32,
+        data: u32,
+        readback: bool,
+    ) -> Self {
+        Self {
+            window,
+            index,
+            data,
+            readback,
+        }
+    }
+
+    pub fn read(&self, reg: u32) -> Result<u32, RegisterError> {
+        self.window.write(self.index, reg)?;
+        if self.readback {
+            self.window.read(self.index)?;
+        }
+        self.window.read(self.data)
+    }
+
+    pub fn write(&self, reg: u32, value: u32) -> Result<(), RegisterError> {
+        self.window.write(self.index, reg)?;
+        if self.readback {
+            self.window.read(self.index)?;
+        }
+        self.window.write(self.data, value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+
+    /// MMIO con semántica índice/dato: escribir el dato (offset 4) va a mem[índice].
+    struct IndexData {
+        index: Cell<u32>,
+        reads_of_index: Cell<u32>,
+        mem: [Cell<u32>; 8],
+    }
+
+    impl Mmio for IndexData {
+        fn read32(&self, off: u32) -> u32 {
+            match off {
+                0 => {
+                    self.reads_of_index.set(self.reads_of_index.get() + 1);
+                    self.index.get()
+                }
+                _ => self.mem[self.index.get() as usize % 8].get(),
+            }
+        }
+        fn write32(&self, off: u32, v: u32) {
+            match off {
+                0 => self.index.set(v),
+                _ => self.mem[self.index.get() as usize % 8].set(v),
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_read_write() {
+        let m = IndexData {
+            index: Cell::new(0),
+            reads_of_index: Cell::new(0),
+            mem: [const { Cell::new(0) }; 8],
+        };
+        let w = RegisterWindow::new(&m, 8);
+        let plain = Indirect::new(&w, 0, 4, false);
+        plain.write(3, 0xabcd).unwrap();
+        assert_eq!(plain.read(3), Ok(0xabcd));
+        assert_eq!(plain.read(2), Ok(0));
+        assert_eq!(m.reads_of_index.get(), 0);
+        let rb = Indirect::new(&w, 0, 4, true);
+        assert_eq!(rb.read(3), Ok(0xabcd));
+        assert_eq!(m.reads_of_index.get(), 1);
+        // un par fuera de la ventana da error, sin tocar nada
+        assert_eq!(
+            Indirect::new(&w, 0, 8, false).read(1),
+            Err(RegisterError::OutOfRange)
+        );
+    }
 
     #[test]
     fn abi_contract_matches_kext() {
