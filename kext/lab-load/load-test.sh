@@ -16,16 +16,23 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-bundle="${1:-$PWD/target/lab-load/PolarisProLabLoad.kext}"
+src_bundle="${1:-$PWD/target/lab-load/PolarisProLabLoad.kext}"
 bundle_id="cl.polarispro.lab.load"
 
-if [ ! -d "$bundle" ]; then
-  echo "No existe el bundle: $bundle" >&2
+if [ ! -d "$src_bundle" ]; then
+  echo "No existe el bundle: $src_bundle" >&2
   exit 1
 fi
 
-# kmutil exige root:wheel. Lo ajustamos aqui (ya somos root).
+# NUNCA hacemos chown del bundle que compila el build (quedaria root y el
+# siguiente `cp` del build fallaria en silencio, dejando un Info.plist viejo).
+# Copiamos a una ruta temporal nueva, propiedad de root, y cargamos desde ahi.
+work="$(mktemp -d /tmp/polaris-lab-load.XXXXXX)"
+bundle="$work/PolarisProLabLoad.kext"
+cp -R "$src_bundle" "$bundle"
 chown -R root:wheel "$bundle"
+trap 'rm -rf "$work"' EXIT
+echo "== Copia de trabajo: $bundle =="
 
 echo "== Estado previo =="
 kmutil showloaded 2>/dev/null | grep -i "$bundle_id" && {
