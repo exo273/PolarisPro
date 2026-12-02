@@ -40,17 +40,26 @@ pub(crate) enum Kernel {
     GemmNT = 2,
     GemmTT = 3,
     Conv2d = 4,
+    WinoFilter = 5,
+    WinoInput = 6,
+    WinoGemm = 7,
+    WinoOutput = 8,
 }
 
-const KERNELS: [(&str, &str); 5] = [
+const NKERNELS: usize = 9;
+const KERNELS: [(&str, &str); NKERNELS] = [
     (gemm::SRC, "polaris_sgemm_nn"),
     (gemm::SRC, "polaris_sgemm_tn"),
     (gemm::SRC, "polaris_sgemm_nt"),
     (gemm::SRC, "polaris_sgemm_tt"),
     (conv::SRC, "polaris_conv2d_nchw"),
+    (conv::WINO_SRC, "polaris_wino_filter"),
+    (conv::WINO_SRC, "polaris_wino_input"),
+    (conv::WINO_SRC, "polaris_wino_gemm_64x128"),
+    (conv::WINO_SRC, "polaris_wino_output"),
 ];
 
-struct Pipelines([usize; 5]); // Id como usize para Send
+struct Pipelines([usize; NKERNELS]); // Id como usize para Send
 
 static PIPELINES: OnceLock<Mutex<HashMap<usize, Option<Pipelines>>>> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -85,7 +94,7 @@ pub(crate) unsafe fn pipeline(device: Id, k: Kernel) -> Option<Id> {
 }
 
 unsafe fn compile_all(device: Id) -> Option<Pipelines> {
-    let mut out = [0usize; 5];
+    let mut out = [0usize; NKERNELS];
     let mut libs: Vec<(&str, Id)> = Vec::new();
     for (i, (src, name)) in KERNELS.iter().enumerate() {
         let lib = match libs.iter().find(|(s, _)| std::ptr::eq(*s, *src)) {

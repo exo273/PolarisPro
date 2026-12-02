@@ -31,8 +31,11 @@ static int run(id<MTLDevice> d, id<MTLCommandQueue> q, Case c, int check) {
   int P=(int)[out[0].shape[2] intValue], Q=(int)[out[0].shape[3] intValue];
   double flops=2.0*c.N*c.K*P*Q*c.C*c.R*c.S;
   int reps = flops>2e10?5:(flops>2e9?20:100);
-  double t0=now(); for(int r=0;r<reps;r++){ cb=[MPSCommandBuffer commandBufferFromCommandQueue:q]; [ex encodeToCommandBuffer:cb inputsArray:inputs resultsArray:nil executionDescriptor:nil]; [cb commit]; } [cb waitUntilCompleted];
+  __block double gpu=0; double tenc=0;
+  double t0=now(); for(int r=0;r<reps;r++){ cb=[MPSCommandBuffer commandBufferFromCommandQueue:q]; double e0=now(); [ex encodeToCommandBuffer:cb inputsArray:inputs resultsArray:nil executionDescriptor:nil]; tenc+=now()-e0;
+    [cb.rootCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> c){ gpu+=c.GPUEndTime-c.GPUStartTime; }]; [cb commit]; } [cb waitUntilCompleted]; usleep(2000);
   double t=(now()-t0)/reps;
+  if(getenv("GPUTIME")) printf("     [cpu encode %.3f ms, gpu %.3f ms por iteracion]\n",tenc/reps*1e3,gpu/reps*1e3);
   int ok=1; double maxerr=0;
   if(check){
     size_t ny=(size_t)c.N*c.K*P*Q; float*py=malloc(ny*4); [out[0].mpsndarray readBytes:py strideBytes:nil];

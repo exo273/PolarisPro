@@ -41,7 +41,7 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_LOG=1` | Muestra cada GEMM y si lo hizo PolarisPro o MPS |
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
-| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental) |
+| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd para 3×3, GEMM implícito para el resto) |
 | `MPS_LOG_INFO=1` | Log de Apple: `Plugin` o `Internal Matrix Multiply` |
 
 Límite: `DYLD_INSERT_LIBRARIES` no funciona en apps con hardened runtime ni en binarios de Apple. Para esas apps hará falta otro mecanismo de carga (pendiente).
@@ -105,11 +105,48 @@ MPS decide qué formas manda al plugin:
 
 El kernel aislado (`target/conv-tune`) llega a 1,4–2,4 TFLOPS en 3×3 y a 1,2–1,4 en 1×1 grande. Dentro de MPSGraph los 1×1 rinden mucho menos (0,2–0,6) tanto con Apple como con PolarisPro, porque el costo lo domina el propio MPSGraph y no el kernel.
 
-**Conclusión:** en los 3×3 que MPS deriva al plugin, el Winograd de Apple todavía empata o gana. Por eso la convolución queda **desactivada por defecto** y se activa con `POLARIS_MPS_CONV=1`. Para ganar en 3×3 hace falta Winograd F(2,3)/F(4,3) propio, o los kernels de MIOpen gfx803.
+**Winograd F(2×2, 3×3)** (`crates/polaris-mps/src/wino.metal`). Para los 3×3 con stride 1, que son justo los que MPS manda al plugin, se usa Winograd en cuatro etapas dentro del encoder de MPS:
+
+1. **Filtro:** U = G g Gᵀ, 16 planos K×C.
+2. **Entrada:** V = Bᵀ d B, 16 planos C×T, donde T son las teselas 2×2 de todo el lote.
+3. **GEMM:** 16 GEMM por lotes M = U·V, con tile de 64×128 y precarga.
+4. **Salida:** Y = Aᵀ M A.
+
+Los buffers intermedios se reutilizan por cola de comandos. Crearlos en cada llamada costaba hasta 1 ms.
+
+**Kernel aislado** (`target/wino-tune`, las 4 etapas, error ≤ 2,8·10⁻⁶):
+
+| Capa | ms | TFLOPS efectivos |
+|---|---|---|
+| C64→64 224² | 1,58 | 2,34 |
+| C128→128 112² | 0,98 | 3,77 |
+| C256→256 56² | 1,05 | 3,53 |
+| C512→512 28² | 1,25 | 2,97 |
+| lote 8, C64 56² | 0,86 | 2,14 |
+
+Probé dos alternativas que resultaron peores:
+- **El GEMM de 128×128 de `gemm.metal` para las 16 matrices:** 1,1–2,9 TFLOPS. Con K = 64 o T chico, medio tile queda vacío.
+- **Una versión que fusiona la transformación de entrada con la carga del GEMM:** 1,9–2,9 TFLOPS.
+
+**Dentro de MPSGraph** (mediana de 3 corridas alternadas; tiempo de GPU por iteración medido con `GPUStartTime`/`GPUEndTime`):
+
+| Capa | GPU Apple | GPU PolarisPro | Pared Apple | Pared PolarisPro |
+|---|---|---|---|---|
+| C64→64 224² | 0,79 ms | 1,75 ms | 3,30 ms | 3,29 ms |
+| C128→128 112² | 1,14 ms | 1,42 ms | 2,27 ms | 2,38 ms |
+| C256→256 56² | 1,27 ms | **1,05 ms** | 2,29 ms | **1,58 ms** |
+| C512→512 28² | 1,58 ms | 1,95 ms | 2,44 ms | 2,89 ms |
+| lote 8, C64 56² | 0,47 ms | 0,88 ms | 1,57 ms | 1,60 ms |
+
+**Conclusión:** el kernel de Apple para 3×3 ya rinde 3–4,7 TFLOPS efectivos en tiempo de GPU, por encima de lo que se le atribuía. Nuestro Winograd F(2×2) solo le gana en C256 56². Además, el tiempo de pared lo domina la codificación en CPU de MPSGraph, de 0,6 a 2,4 ms por iteración. Por eso la convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`).
+
+Próximos pasos posibles:
+- La transformación de entrada en 224² tarda 1,4 ms por el ancho de banda: escribe 51 MB repartidos en 16 planos.
+- F(4×4, 3×3) reduce 4 veces las multiplicaciones en lugar de 2,25.
 
 ## Pendiente
 
 - Afinar NT/TT, que todavía están lejos del techo (FMA 5,8 TFLOPS).
-- Convoluciones: Winograd 3×3 para superar a MPS; `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
+- Convoluciones: transformación de entrada más eficiente, F(4×4,3×3) y `newCNNConvolutionWithDescriptor:` (API MPSCNN clásica).
 - Probar con apps reales (Core ML, PyTorch MPS) y medir el efecto completo.
 - Cargar el plugin en apps con hardened runtime.
