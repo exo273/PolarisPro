@@ -25,3 +25,12 @@ fn smu_7_1_3() {
         Field::new(0x4, 2)
     );
 }
+
+#[test]
+fn dce_11_2() {
+    assert_eq!(dce_11_2::mm::CRTC_CONTROL, 0x1b9c);
+    assert_eq!(
+        dce_11_2::fields::CRTC_CONTROL::CRTC_MASTER_EN,
+        Field::new(0x1, 0)
+    );
+}
