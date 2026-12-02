@@ -25,7 +25,8 @@ un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se 
   kernel y descargue** sin tocar la GPU. Ese es el criterio de cierre.
 - **Fase 2 (bloque B) — hecha y cotejada con amdgpu en Linux** ([fase-2.md](fase-2.md)). Registros de los 5 bloques generados; PowerPlay, VRAM y conectores leídos de la ROM real.
 - **Fase 1 (bloque C) — hecha**: familias Metal 3/4, objetos MTL4 falsos y traza de MPS, en un proceso de prueba.
-- Fases 3-10: no empezadas (ver plan.md §7).
+- **Fase 3 — 3.1 hecho** ([fase-3.md](fase-3.md)): Rust lee registros reales por MMIO, igual que amdgpu.
+- Fases 4-10: no empezadas (ver plan.md §7).
 
 ## Orden de ejecución
 

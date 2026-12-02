@@ -34,3 +34,23 @@ Son registros de estado, sin efectos al leerlos: GRBM, SRBM, CP, RLC, SDMA, GMC 
 
 Criterio: los registros estables (memoria, straps, configuración) dan **igual** por
 Rust y por amdgpu. Los de estado pueden cambiar entre dos lecturas.
+
+### Resultado (CachyOS live, RX 580 Nitro+, 2026-12-02): hecho
+
+`0 problema(s)`. Los 8 registros estables dan igual por Rust y por amdgpu:
+
+| Registro | Valor |
+|---|---|
+| `MC_SEQ_MISC0` | `0x506076b2` (GDDR5) |
+| `MC_ARB_RAMCFG` | `0x000060a2` |
+| `MC_SHARED_CHMAP` | `0x00433210` |
+| `MC_VM_FB_LOCATION` | `0xf5fff400` |
+| `CONFIG_MEMSIZE` | `0x00002000` (8192 MB) |
+| `BIOS_SCRATCH_4` | `0x00020000` (módulo 2, Hynix) |
+| `GB_ADDR_CONFIG` | `0x22011003` |
+| `CC_DRM_ID_STRAPS` | `0x17e67df1` |
+
+De los 8 de estado, 7 dieron igual. `SRBM_STATUS` cambió entre las dos lecturas
+(`0x20000a40` contra `0x20000040`), cosa normal mientras amdgpu trabaja.
+
+Con esto, Rust lee registros reales de la GPU con los offsets generados de Linux.
