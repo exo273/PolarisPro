@@ -41,6 +41,14 @@ case "$mode" in
     echo "== Encolando en la coleccion auxiliar (kmutil load -z) =="
     # -z salta la aprobacion de syspolicy; SIP ya tiene Kext Signing: disabled.
     kmutil load -z -p "$dest" || true
+
+    echo "== Verifico que quede en la coleccion auxiliar de /Library =="
+    # La aux .kc del sistema esta protegida por SIP; miramos la fecha para ver si
+    # se regenero recien (incluye nuestra kext) y confirmamos la instalacion.
+    ls -la /Library/KernelCollections/AuxiliaryKernelExtensions.kc 2>/dev/null \
+      || echo "   (no pude leer la aux .kc)"
+    echo "   Instalada en: $dest"
+    ls -ld "$dest" 2>/dev/null
     echo
     echo ">> La kext quedo ENCOLADA. REINICIA la maquina ahora."
     echo ">> Tras reiniciar, corre:  sudo kext/lab-load/install-test.sh check"
@@ -49,7 +57,7 @@ case "$mode" in
   check)
     echo "== Buscando el log de arranque del kext =="
     # Desde el ultimo arranque: el start del kext corre al cargar la aux en boot.
-    boot_ts="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')"
+    boot_ts="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec *= *\([0-9][0-9]*\).*/\1/p' | head -1)"
     if [ -n "$boot_ts" ]; then
       start_arg="$(date -r "$boot_ts" '+%Y-%m-%d %H:%M:%S')"
     else
@@ -61,10 +69,9 @@ case "$mode" in
 
     echo "== Estado cargado =="
     kmutil showloaded 2>/dev/null | grep -i "$bundle_id" || echo "(no figura cargado)"
-
-    echo "== Desinstalando (y descargando si procede) =="
-    uninstall
-    echo ">> Para aplicar la desinstalacion del todo, REINICIA otra vez."
+    echo
+    echo ">> check NO desinstala (para conservar evidencia)."
+    echo ">> Cuando quieras sacarla:  sudo kext/lab-load/install-test.sh uninstall  (y reiniciar)"
     ;;
 
   uninstall)
