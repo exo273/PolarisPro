@@ -60,5 +60,5 @@ Las cifras en la tabla son medianas de una serie de corridas alternadas; otra re
 
 - PyTorch 2.2.2 es antiguo; la disponibilidad de MPS y la implementación de cada operación no representan PyTorch moderno en Apple Silicon.
 - No se midieron modelos publicados, exactitud de entrenamiento a largo plazo, consumo de VRAM ni estabilidad durante horas.
-- Si se activa `POLARIS_MPS_CONV=1`, el Winograd es experimental; por defecto la convolución sigue en Apple.
+- La convolución 2D usa el Winograd por defecto solo en las 3×3 con C y K ≥ 128; el resto sigue en Apple (`POLARIS_MPS_CONV=0` la apaga). Las medidas de esta página son anteriores a ese cambio.
 - Los tiempos son de pared con sincronización; el tiempo de GPU puede diferir por sobrecarga de MPSGraph y Python.

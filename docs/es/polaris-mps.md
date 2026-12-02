@@ -41,8 +41,9 @@ DYLD_INSERT_LIBRARIES=$PWD/target/release/libpolaris_mps.dylib <programa>
 | `POLARIS_MPS_LOG=1` | Muestra cada GEMM y si lo hizo PolarisPro o MPS |
 | `POLARIS_MPS_DISABLE=1` | No instala el plugin |
 | `POLARIS_MPS_MIN_DIM=<n>` | Umbral único: PolarisPro si min(M,N,K) ≥ n (0 = siempre) |
-| `POLARIS_MPS_CNN=1` | Activa la convolución de `MPSCNNConvolution` (experimental; más lenta que Apple en capas medianas y grandes, ver abajo). Pone `MPS_ALLOW_ALL_PLUGINS=1` |
-| `POLARIS_MPS_CONV=1` | Activa la convolución 2D (experimental: Winograd fusionado para 3×3 con C, K ≥ 128; GEMM implícito para el resto) |
+| `POLARIS_MPS_CONV=0` | Apaga la convolución 2D de MPSGraph/NDArray. Por defecto está activa y solo toma las 3×3 stride 1 con C y K ≥ 128 (Winograd), donde empata o gana; el resto lo hace Apple |
+| `POLARIS_MPS_CONV_ALL=1` | Usa también el GEMM implícito en las demás convoluciones (pierde con Apple; para medir) |
+| `POLARIS_MPS_CNN=1` | Activa la convolución de `MPSCNNConvolution` (experimental: empata en 3×3 grandes y pierde en las chicas, ver abajo). Pone `MPS_ALLOW_ALL_PLUGINS=1`. Por defecto la hace Apple |
 | `POLARIS_MPS_WINO_ALL=1` | Usa Winograd también con C o K < 128, o con K·C > 65536 |
 | `POLARIS_MPS_WCACHE=0` | Desactiva la caché de pesos transformados |
 | `MPS_LOG_INFO=1` | Log de Apple: `Plugin` o `Internal Matrix Multiply` |
@@ -178,7 +179,24 @@ La ganancia es pequeña (hasta 0,15 ms), porque en las capas donde se usa Winogr
 
 Hay una corrección respecto de mediciones anteriores: algunas cifras de "C512 28²" con el plugin activo eran en realidad de Apple, porque MPS no le pasaba esa capa al plugin.
 
-La convolución sigue siendo **opt-in** (`POLARIS_MPS_CONV=1`) hasta probarla con modelos reales.
+**Por defecto (desde 2026-12-02):** la convolución está activa, pero solo en las capas
+donde gana. Toma las 3×3 stride 1 con C y K ≥ 128 (Winograd); el resto vuelve a MPS.
+Medido con `GPUTIME=1 target/conv-bench` (MPSGraph, tiempo de GPU por iteración):
+
+| Capa 3×3 | Apple | PolarisPro |
+|---|---|---|
+| C=128 112² | 1,103 ms | 1,075 ms |
+| C=256 56² | 1,383 ms | **1,149 ms** |
+| C=128 56² | 0,500 ms | **0,332 ms** |
+| C=128 28² | 0,431 ms | 0,432 ms |
+| C=128 28², lote 4 | 0,460 ms | 0,468 ms |
+| C=256 28² | 0,600 ms | 0,565 ms |
+| C=256 14² | 0,608 ms | **0,520 ms** |
+| C=256 14², lote 8 | 0,767 ms | 0,765 ms |
+
+El GEMM implícito (1×1, stride 2, C < 128) pierde en todas las capas medidas, así que esas
+capas las hace Apple. `POLARIS_MPS_CONV_ALL=1` lo fuerza. Falta probarlo con modelos
+reales.
 
 **Experimentos descartados:** `research/probes/wino-input4/` (transformación de entrada con `float4`: las escrituras ya eran contiguas y no mejoró).
 
