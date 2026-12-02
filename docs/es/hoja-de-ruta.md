@@ -55,7 +55,7 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 
 | # | Paso | Criterio |
 |---|------|----------|
-| C1 | Plugin esqueleto en `/Library/GPUBundles` con `featureProfile 0x2712` + hook que añade la familia 5002. | **Hecho** ([fase-1.md](fase-1.md)): app de prueba ve Metal3 y Metal4. Solo etiqueta. |
+| C1 | Shim en un proceso de prueba: `featureProfile 0x2712` + familia 5002. El plugin en `/Library/GPUBundles` va con C2. | **Hecho** ([fase-1.md](fase-1.md)): app de prueba ve Metal3 y Metal4. Solo etiqueta. |
 | C2 | Objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre memoria de CPU. | La app los crea con nuestras clases sin caerse. |
 | C3 | Volcar con lldb cómo MPSCore descubre el plugin MPS (ver plan §2b). | Traza del `respondsToSelector:` registrada. |
 
