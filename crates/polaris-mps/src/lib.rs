@@ -47,9 +47,11 @@ pub(crate) enum Kernel {
     WinoFill = 7,
     WinoSnapCheck = 8,
     CnnConv = 9,
+    CnnToNchw = 10,
+    CnnToTex = 11,
 }
 
-const NKERNELS: usize = 10;
+const NKERNELS: usize = 12;
 const KERNELS: [(&str, &str); NKERNELS] = [
     (gemm::SRC, "polaris_sgemm_nn"),
     (gemm::SRC, "polaris_sgemm_tn"),
@@ -61,6 +63,8 @@ const KERNELS: [(&str, &str); NKERNELS] = [
     (conv::WINO_SRC, "polaris_wino_fill"),
     (conv::WINO_SRC, "polaris_wino_snap_check"),
     (cnn::SRC, "polaris_cnn_conv"),
+    (cnn::SRC, "polaris_cnn_tex_to_nchw"),
+    (cnn::SRC, "polaris_cnn_nchw_to_tex"),
 ];
 
 struct Pipelines([usize; NKERNELS]); // Id como usize para Send
