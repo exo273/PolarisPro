@@ -6,6 +6,7 @@
 //! da un [`Error`], nunca un panic ni una lectura fuera del búfer.
 #![no_std]
 
+pub mod object;
 pub mod powerplay;
 pub mod vram;
 

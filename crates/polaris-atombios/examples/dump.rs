@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 //! Resumen de una VBIOS: `cargo run -p polaris-atombios --example dump -- target/vbios/polaris.rom`
+use polaris_atombios::object::{connector_name, encoder_name, ObjectTable};
 use polaris_atombios::powerplay::PowerPlay;
 use polaris_atombios::vram::{vendor_name, VramInfo};
 use polaris_atombios::{AtomBios, DataTable};
@@ -88,6 +89,28 @@ fn main() {
             vendor_name(m.vendor_id),
             m.vendor_id >> 4,
             m.part_number
+        );
+    }
+
+    let objects = ObjectTable::new(&bios).expect("Object_Header");
+    println!(
+        "\nRutas de pantalla ({}), device_support {:#06x}:",
+        objects.path_count, objects.device_support
+    );
+    for p in objects.paths() {
+        let p = p.unwrap();
+        let encoders: Vec<String> = (0..p.graphic_count)
+            .map(|i| {
+                let o = p.graphic(i).unwrap();
+                format!("{}#{}", encoder_name(o.id()), o.instance())
+            })
+            .collect();
+        println!(
+            "  tag {:#06x}: {} #{} <- {}",
+            p.device_tag,
+            connector_name(p.connector.id()),
+            p.connector.instance(),
+            encoders.join(" <- ")
         );
     }
 }
