@@ -53,8 +53,9 @@ Límites:
 - **No hay Linux en esta máquina.** El criterio del plan era comparar con lo que muestra
   Linux. PowerPlay se comparó con `upp`, un lector independiente. VRAM y conectores se
   compararon con IOKit y con la tarjeta física. Falta cotejar con `amdgpu` en la fase 3.
-- **Módulo de VRAM montado.** No sale de la ROM: el driver lo lee del strap `MC_SEQ_MISC0`.
-  Se lee en la fase 3.
+- **Módulo de VRAM montado.** No sale de la ROM. La VBIOS deja su índice en
+  `BIOS_SCRATCH_4[23:16]` al hacer el POST (`polaris10_get_memory_modile_index` en Linux).
+  `VramInfo::installed` lo usa; el valor del registro se lee en Linux (abajo).
 - **Canales de VRAM.** `ucChannelNum` y `ucChannelWidth` valen 3 y 5. Eso cuadra con
   log2(8 canales) y log2(32 bits), un bus de 256 bits. `atombios.h` no documenta esa
   codificación, así que se guardan como valores crudos.
@@ -63,3 +64,35 @@ Límites:
 
 Las pruebas con la ROM real (`tests/rx580_nitro.rs`) se saltan si no está el volcado o si
 es de otra tarjeta.
+
+## Pruebas en Linux (para cualquier Polaris)
+
+La misma ROM sirve a tarjetas con distinta memoria, y cada modelo (RX 460–590, WX, 540/550)
+trae su propia ROM. Por eso las pruebas en Linux **no traen valores fijos**: cada chequeo
+compara la ROM de esa tarjeta con lo que amdgpu dice de esa misma tarjeta.
+
+1. Arrancar un Linux live (por ejemplo desde el USB Ventoy) con `amdgpu` cargado.
+2. Recoger, como root: `sudo bash tools/linux-collect.sh <dir>`. Crea un directorio por cada
+   Polaris que encuentre (IDs de Polaris10/11/12 y VegaM de `amdgpu_drv.c`). Solo lee; lo
+   único que escribe es el interruptor sysfs `rom`.
+3. En el Mac: `cargo run -p polaris-atombios --example linux-compare -- <dir-tarjeta> [rom-del-mac]`.
+
+| Chequeo | ROM | Linux |
+|---|---|---|
+| Subsistema | cabecera ATOM | PCI |
+| ROM | volcado de IOKit (opcional) | sysfs `rom` |
+| PowerPlay | bytes de la tabla | `pp_table` |
+| Niveles de núcleo y memoria | dependencias SCLK/MCLK | `pp_dpm_sclk`, `pp_dpm_mclk` |
+| Módulo de VRAM | módulo `BIOS_SCRATCH_4[23:16]` | registro leído por debugfs |
+| Tipo de memoria | `ucMemoryType` del módulo | `MC_SEQ_MISC0[31:28]` |
+| Tamaño de VRAM | `usMemorySize` del módulo | `mem_info_vram_total` |
+| Fabricante | `ucMemoryVenderID` | `mem_info_vram_vendor`, si existe |
+| Conectores | `Object_Header` | `/sys/class/drm/cardN-*` |
+
+El comparador ya se probó con datos simulados: sale bien con datos coherentes y falla al
+cambiar un conector. Eso solo prueba el comparador, no la ROM: falta correrlo con datos
+reales de Linux.
+
+Cosas que pueden cambiar entre Polaris y que el lector rechaza con
+`Error::UnsupportedRevision` en vez de adivinar: otra revisión de `VRAM_Info` o de sus
+módulos (2.2/V8 aquí), de PowerPlay (7.x) o de `Object_Header` (1.3).
