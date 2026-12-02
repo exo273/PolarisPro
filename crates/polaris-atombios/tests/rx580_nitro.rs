@@ -108,6 +108,16 @@ fn vram_modules() {
     assert_eq!(parts[1], ("Samsung", "K4G80325FB"));
     assert_eq!(parts[2], ("Hynix", "H5GQ8H24MJR"));
     assert_eq!(parts[0].1, "");
+    // La misma ROM sirve a tarjetas con distinta memoria: elige BIOS_SCRATCH_4[23:16].
+    assert_eq!(
+        vram.installed(0x0001_0000).unwrap().part_number,
+        "K4G80325FB"
+    );
+    assert_eq!(
+        vram.installed(0x0002_0000).unwrap().part_number,
+        "H5GQ8H24MJR"
+    );
+    assert!(vram.installed(0x0003_0000).is_err());
     for m in &modules {
         assert_eq!(m.memory_type, MemoryType::Gddr5);
         // 8192 MB, igual que VRAM,totalMB en IOKit.
