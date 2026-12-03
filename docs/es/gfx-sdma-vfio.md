@@ -95,3 +95,24 @@ no cumplen todavía el criterio 3.6 (fence con interrupción).
 Probado offline con una GPU simulada (`fake_gpu`): orden de mensajes, TOC que lee el
 SMC desde VRAM, ubicación del ucode y de la JT del MEC, tamaño y base de los anillos,
 motores detenidos al terminar y diagnóstico cuando nada responde.
+
+## Resultado en la RX 580 (corrida `20261203-223139`)
+
+Las tres etapas pasaron en la misma sesión VFIO, después del POST real y del MC:
+
+- **A:** el SMC ya corría (modo protegido, clave dura). Con la TOC y las imágenes en
+  VRAM respondió `0x1` a los cinco mensajes y dejó `UcodeLoadStatus` = `0x5fe`: los
+  bits pedidos (`0x47e`) más `MEC_JT1` y `MEC_JT2` (`0x180`). 20,9 ms.
+- **B:** SDMA0 ejecutó `WRITE_LINEAR` desde su anillo en VRAM: `0xDEADBEEF` en VRAM,
+  RPTR = WPTR = `0x40` y RPTR también en el writeback. Sin fallos de VM.
+- **C:** el CP ejecutó `SET_UCONFIG_REG`: `SCRATCH_REG0` = `0xDEADBEEF`,
+  RPTR = WPTR = `0x100`. Sin fallos de VM.
+
+Las dos corridas anteriores (`211903`, `212846`) colgaron la máquina en C. Esta
+versión agregó `GRBM_CNTL.READ_TIMEOUT` y la escritura difundida a `GRBM_GFX_INDEX`
+antes de leer `RLC_SERDES_*`; una de las dos lo arregló, sin saber todavía cuál. El
+writeback de RPTR del CP quedó en 0 (el registro sí avanzó): pendiente de revisar.
+
+Esto prueba que los microcódigos cargados por el SMU corren y que ambos motores leen
+su anillo en VRAM. Siguen pendientes: fence, interrupción (IH), SDMA1 y anillos o
+destinos en memoria del host (GART).
