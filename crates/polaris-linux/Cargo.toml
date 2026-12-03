@@ -36,3 +36,4 @@ polaris-pro-core = { path = "../polaris-pro-core" }
 polaris-regs = { path = "../polaris-regs" }
 polaris-firmware = { path = "../polaris-firmware" }
 polaris-atombios = { path = "../polaris-atombios" }
+polaris-pm4 = { path = "../polaris-pm4" }

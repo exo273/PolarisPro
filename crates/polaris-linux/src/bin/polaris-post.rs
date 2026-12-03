@@ -3,7 +3,7 @@
 //! VFIO (amdgpu fuera).
 //!
 //!     sudo ./polaris-post --ensayo <dir-salida> [--pasos <archivo>]
-//!     sudo ./polaris-post --real <dir-salida> --expect esperados.txt [--mc-fw <dir>] [--pasos <archivo>]
+//!     sudo ./polaris-post --real <dir-salida> --expect esperados.txt [--mc-fw <dir> [--gfx <dir>]] [--pasos <archivo>]
 //!
 //! **Ensayo**: el intérprete lee los registros reales, pero ninguna escritura llega a la
 //! tarjeta (quedan en una capa encima; ver `atom_card`). Lo único que se escribe son los
@@ -25,6 +25,16 @@
 //! nada fuera de los registros del MC), luego de verdad, y espera el entrenamiento de la
 //! memoria. Con el firmware cargado, `MC_SEQ_MISC0` ya debe ser igual al de amdgpu.
 //!
+//! Con `--gfx <dir>` (fase 3.6, requiere `--mc-fw`), si el POST y el MC salieron bien,
+//! sigue en la misma sesión VFIO (al cerrarla vfio-pci resetea la tarjeta):
+//! - A: programa las aperturas del MC y carga los microcódigos GFX/SDMA por el SMU
+//!   desde VRAM (`smu_load`); debe quedar `UcodeLoadStatus` = 0x47e;
+//! - B: anillo SDMA0 en VRAM, escribe 0xDEADBEEF en VRAM (`rings`);
+//! - C: anillo GFX en VRAM, escribe 0xDEADBEEF en `SCRATCH_REG0`.
+//!
+//! B y C solo si A cargó todo. Cada una deja sus registros en `gfx.txt` aunque falle,
+//! y una línea `gfx-X: OK|FALLA|SALTADO` en `gfx-resumen.txt`.
+//!
 //! Guarda en `<dir>/<bdf>/`: `post-resumen.txt`, `post-escrituras.txt` (en ensayo:
 //! registro, valor actual, valor que escribiría), `post-accesos.txt` (los primeros
 //! accesos) y, en real, `post-comprobacion.txt`.
@@ -34,10 +44,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use polaris_atombios::atom::{ExecError, Interpreter};
+use polaris_atombios::atom::{Card, ExecError, Interpreter};
 use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
+use polaris_linux::gfx_sdma_firmware;
 use polaris_linux::mc_fw;
+use polaris_linux::rings::{self, RingLayout};
+use polaris_linux::smu_load;
 use polaris_linux::vfio::{VfioDevice, REGION_ROM};
 use polaris_linux::{
     ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
@@ -310,12 +323,135 @@ fn load_mc<M: Mmio>(
     Ok(r)
 }
 
+/// Firmware del SMC por si hay que arrancarlo (`amdgpu_cgs_get_firmware_info`):
+/// clave dura -> el de `plan` (k_smc en P20), si no `<chip>_smc_sk.bin`.
+fn smc_firmware(dev: &PciDevice, dir: &Path, hard_key: bool) -> Result<Vec<u8>, String> {
+    let p = plan(dev.device, dev.revision).ok_or("sin plan de firmware")?;
+    let r = p
+        .iter()
+        .flatten()
+        .find(|r| r.kind == Kind::Smc)
+        .ok_or("sin firmware de SMC en el plan")?;
+    let name = if hard_key {
+        format!("{}_{}", r.chip, r.suffixes[0])
+    } else {
+        format!("{}_smc_sk.bin", r.chip)
+    };
+    let data = std::fs::read(dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+    let fw = Firmware::parse(Kind::Smc, &data).map_err(|e| format!("{name}: {e:?}"))?;
+    Ok(fw.ucode().to_vec())
+}
+
+/// Dónde van firmware y anillos en VRAM: lejos del inicio (VGA/VBIOS) y del final
+/// (la prueba de VRAM del POST).
+const GFX_FW_VRAM: u64 = 0x400_0000;
+const GFX_RINGS_VRAM: u64 = 0x800_0000;
+const GFX_SCRATCH_VRAM: u64 = 0x7ff_f000;
+
+/// Fase 3.6, etapas A-C. Devuelve las líneas de resumen.
+fn gfx_stages<M: Mmio>(
+    window: &RegisterWindow<'_, M>,
+    bar_len: u32,
+    dev: &PciDevice,
+    fw_dir: &Path,
+    text: &mut String,
+) -> Vec<String> {
+    let mut summary = Vec::new();
+    let mut card = MmioCard::new(window, bar_len, false);
+    card.log_limit = 0;
+    let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
+    paso("GFX A: aperturas del MC");
+    let _ = writeln!(text, "== A: aperturas del MC y microcódigos por el SMU");
+    rings::mc_program(&mut card, memsize, GFX_SCRATCH_VRAM, text);
+    paso("GFX A: preparar imágenes");
+    let images = match gfx_sdma_firmware::prepare(dev.device, dev.revision, fw_dir) {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = writeln!(text, "imágenes: {e:?}");
+            summary.push(format!("gfx-A: FALLA (imágenes {e:?})"));
+            summary.push("gfx-B: SALTADO".into());
+            summary.push("gfx-C: SALTADO".into());
+            return summary;
+        }
+    };
+    for i in &images {
+        let _ = writeln!(
+            text,
+            "imagen {}: {} v{:#x}, {} bytes",
+            i.role,
+            i.file_name,
+            i.version,
+            i.ucode.len()
+        );
+    }
+    paso("GFX A: carga por el SMU");
+    let started = std::time::Instant::now();
+    let a = smu_load::load_ucodes(
+        &mut card,
+        &images,
+        |hard| smc_firmware(dev, fw_dir, hard),
+        GFX_FW_VRAM,
+        text,
+    );
+    let _ = writeln!(
+        text,
+        "A: {:.1} ms, {} escrituras",
+        started.elapsed().as_secs_f32() * 1000.0,
+        card.writes
+    );
+    let loaded = match &a {
+        Ok((r, plan)) => {
+            let _ = writeln!(text, "VRAM usada {:#x}..{:#x}", GFX_FW_VRAM, plan.end);
+            summary.push(if r.loaded {
+                format!("gfx-A: OK (UcodeLoadStatus {:#x})", r.status)
+            } else {
+                format!(
+                    "gfx-A: FALLA (UcodeLoadStatus {:#x}, se espera {:#x})",
+                    r.status,
+                    smu_load::LOAD_MASK
+                )
+            });
+            r.loaded
+        }
+        Err(e) => {
+            let _ = writeln!(text, "ERROR: {e}");
+            summary.push(format!("gfx-A: FALLA ({e})"));
+            false
+        }
+    };
+    if !loaded {
+        summary.push("gfx-B: SALTADO (sin microcódigos)".into());
+        summary.push("gfx-C: SALTADO (sin microcódigos)".into());
+        return summary;
+    }
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
+    paso("GFX B: anillo SDMA0");
+    let _ = writeln!(text, "\n== B: anillo SDMA0 (VRAM, sondeo)");
+    let b = rings::sdma0_ring_test(&mut card, &layout, text);
+    summary.push(if b.passed {
+        "gfx-B: OK".into()
+    } else {
+        format!("gfx-B: FALLA (leído {:#010x})", b.seen)
+    });
+    paso("GFX C: anillo GFX");
+    let _ = writeln!(text, "\n== C: anillo GFX (VRAM, SCRATCH_REG0)");
+    let c = rings::gfx_ring_test(&mut card, &layout, text);
+    summary.push(if c.passed {
+        "gfx-C: OK".into()
+    } else {
+        format!("gfx-C: FALLA (SCRATCH_REG0 {:#010x})", c.seen)
+    });
+    paso("GFX: fin");
+    summary
+}
+
 fn run(
     dev: &PciDevice,
     out: &Path,
     mode: Mode,
     expected: &[(String, u32)],
     mc_dir: Option<&Path>,
+    gfx_dir: Option<&Path>,
 ) -> Result<bool, String> {
     paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}")))
@@ -437,6 +573,18 @@ fn run(
         ok &= failed == 0;
         print!("{verified}");
         std::fs::write(out.join("post-comprobacion.txt"), &verified).map_err(|e| e.to_string())?;
+        if let Some(dir) = gfx_dir {
+            let mut gfx_text = String::new();
+            let lines = if ok && mc_loaded {
+                gfx_stages(&window, bar.len() as u32, dev, dir, &mut gfx_text)
+            } else {
+                vec!["gfx-A: SALTADO (POST o MC no salieron bien)".into()]
+            };
+            let resumen = lines.join("\n") + "\n";
+            print!("{gfx_text}{resumen}");
+            std::fs::write(out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+        }
     }
     let mut summary = String::new();
     let _ = writeln!(
@@ -554,12 +702,14 @@ fn main() {
             continue;
         }
         let mc_dir = arg("--mc-fw").map(PathBuf::from);
+        let gfx_dir = arg("--gfx").map(PathBuf::from);
         match run(
             dev,
             &out,
             mode,
             &parse_expected(&expected_text, &dev.bdf),
             mc_dir.as_deref(),
+            gfx_dir.as_deref(),
         ) {
             Ok(true) => {}
             Ok(false) => failed += 1,

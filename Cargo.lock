@@ -16,6 +16,7 @@ version = "0.1.0"
 dependencies = [
  "polaris-atombios",
  "polaris-firmware",
+ "polaris-pm4",
  "polaris-pro-core",
  "polaris-regs",
 ]

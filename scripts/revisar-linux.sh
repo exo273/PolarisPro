@@ -103,6 +103,17 @@ for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
     cat "$c"
     grep -q "^0 comprobación(es) fallaron" "$c" || fallas=$((fallas + 1))
   fi
+  # Fase 3.6: A microcódigos por el SMU, B anillo SDMA0, C anillo GFX.
+  g="$(dirname "$f")/gfx.txt"
+  if [ -f "$g" ]; then
+    echo "-- GFX/SDMA (3.6)"
+    cat "$g"
+  fi
+  r="$(dirname "$f")/gfx-resumen.txt"
+  if [ -f "$r" ]; then
+    cat "$r"
+    grep -q "FALLA" "$r" && fallas=$((fallas + 1))
+  fi
   echo
 done
 
