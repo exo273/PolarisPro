@@ -24,6 +24,20 @@
 # línea por prueba. Traer esa carpeta al Mac.
 set -uo pipefail
 
+# sudo vacía SSH_CONNECTION del entorno, así que además de la variable se mira la
+# cadena de procesos: si un sshd es ancestro, la sesión es remota.
+en_ssh() {
+  [ -n "${SSH_CONNECTION:-}" ] && return 0
+  local p=$$
+  while [ "$p" -gt 1 ]; do
+    case "$(ps -o comm= -p "$p" 2>/dev/null)" in sshd*) return 0 ;; esac
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -gt 1 ] || return 1
+  done
+  return 1
+}
+
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root (sudo)" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 cmd="${1:-}"
@@ -86,7 +100,7 @@ antes)
   echo "Siguiente: bash $here/linux-ssh.sh (sin sudo) y entrar por SSH."
   ;;
 vfio)
-  [ -n "${SSH_CONNECTION:-}" ] || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
+  en_ssh || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
   if run vfio-bind bash "$here/linux-vfio.sh" bind; then
     run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
     echo

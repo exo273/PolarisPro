@@ -21,6 +21,20 @@
 # unbind: si amdgpu no vuelve a iniciar la tarjeta, reiniciar el live lo arregla todo.
 set -uo pipefail
 
+# sudo vacía SSH_CONNECTION del entorno, así que además de la variable se mira la
+# cadena de procesos: si un sshd es ancestro, la sesión es remota.
+en_ssh() {
+  [ -n "${SSH_CONNECTION:-}" ] && return 0
+  local p=$$
+  while [ "$p" -gt 1 ]; do
+    case "$(ps -o comm= -p "$p" 2>/dev/null)" in sshd*) return 0 ;; esac
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -gt 1 ] || return 1
+  done
+  return 1
+}
+
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root" >&2; exit 1; }
 cmd="${1:-status}"
 
@@ -95,7 +109,7 @@ status) status ;;
 bind)
   # Primero comprueba que VFIO puede funcionar; si no, no apaga nada.
   vfio_ready || exit 1
-  if [ -z "${SSH_CONNECTION:-}" ] && [ "${FORCE:-0}" != 1 ]; then
+  if ! en_ssh && [ "${FORCE:-0}" != 1 ]; then
     echo "Esto apaga la pantalla. Córrelo por SSH (o FORCE=1 si sabes lo que haces)." >&2
     exit 1
   fi
