@@ -180,6 +180,25 @@ El live no tiene IOMMU activo (VT-d apagado en la BIOS), y su kernel no trae
 lo comprueba antes de apagar la pantalla, y la GPU sigue en amdgpu. Para seguir hace falta
 VT-d en la BIOS más `intel_iommu=on`, u otra vía sin VFIO.
 
+### Segundo intento (2026-12-03, VT-d activo): se cuelga al abrir
+
+Con VT-d en la BIOS e `intel_iommu=on`, `polaris-linux.sh` llegó hasta VFIO: IOMMU activo,
+GPU y audio HDMI en vfio-pci (grupo 24). `polaris-vfio` anotó "abrir por VFIO" y no
+volvió: el resumen no tiene su línea final, así que se colgó la máquina entera (el reloj
+general tampoco pudo reiniciar). macOS arranca bien con VT-d activo.
+
+Lo más probable es que fuera la energía. vfio-pci pone en D3 las tarjetas sin uso; al
+abrirla la vuelve a D0 y la habilita. Una Polaris que pasó por D3hot pierde lo que hizo el
+POST, y leerla puede colgar el bus. Cambios para el próximo intento:
+
+| Cambio | Para qué |
+|---|---|
+| `vfio-pci disable_idle_d3=1` | que la tarjeta no pase por D3 |
+| estado de energía de cada función tras el bind (`power_state`, runtime PM) | ver si llegó a D3 |
+| pasos dentro de la apertura de VFIO (contenedor, grupo, IOMMU, `GET_DEVICE_FD`) | saber en qué llamada se cuelga |
+| mensajes del kernel al USB línea a línea durante VFIO | lo último que dijo el kernel |
+| `hardlockup_panic` y NMI watchdog | reiniciar solo si una CPU queda trabada |
+
 ## 3.4 (parte sin hardware): intérprete AtomBIOS
 
 `polaris-atombios::atom` traduce `atom.c` de Linux instrucción por instrucción,
