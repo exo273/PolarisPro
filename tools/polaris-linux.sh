@@ -7,6 +7,7 @@
 #     sudo bash polaris-linux.sh                 # corre todo y reinicia al terminar
 #     sudo bash polaris-linux.sh --sin-reiniciar # igual, pero no reinicia
 #     sudo bash polaris-linux.sh --sin-vfio      # solo las pruebas con amdgpu
+#     sudo bash polaris-linux.sh --sin-post      # todo menos el POST real
 #
 # Qué hace, en orden:
 #
@@ -19,7 +20,12 @@
 # | 4    | polaris-smcdump: tablas del SMC, fusibles y registros | 4    |
 # | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
-# | 7    | guarda el resumen y reinicia                         |      |
+# | 7    | polaris-post --real: el POST de verdad, y comprobar   | 3.4  |
+# | 8    | guarda el resumen y reinicia                         |      |
+#
+# El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
+# resetea al cerrarla) y el ensayo no tuvo errores de acceso. Si se cuelga, el PC se
+# reinicia solo; al reiniciar, la BIOS del PC vuelve a hacer el POST.
 #
 # El paso 5 apaga la pantalla. Por eso el script se relanza como servicio de systemd:
 # sigue corriendo aunque se cierre el escritorio, y no hace falta SSH. Si no hay IOMMU
@@ -40,11 +46,13 @@ self="$here/$(basename "$0")"
 unit=polaris-linux
 reiniciar=1
 vfio=1
+post_real=1
 for a in "$@"; do
   case "$a" in
   --sin-reiniciar) reiniciar=0 ;;
   --sin-vfio) vfio=0 ;;
-  -h | --help) sed -n '4,32p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --sin-post) post_real=0 ;;
+  -h | --help) sed -n '4,41p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
 done
@@ -407,6 +415,18 @@ else
     if run vfio 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" --pasos "$out/vfio-pasos.txt"; then
       # Solo si VFIO leyó bien: el intérprete lee la tarjeta real y no le escribe nada.
       run post 120 "$bin/polaris-post" --ensayo "$out/post" --pasos "$out/post-pasos.txt"
+      ens="$(cat "$out"/post/*/post-resumen.txt 2>/dev/null)"
+      if [ "$post_real" = 0 ]; then
+        nota "post-real: SALTADO (--sin-post)"
+      elif ! grep -q "errores de acceso: 0" <<< "$ens"; then
+        nota "post-real: SALTADO (el ensayo tuvo errores de acceso o no terminó)"
+      elif ! grep -q "sin POST" <<< "$ens"; then
+        nota "post-real: SALTADO (la tarjeta ya tiene POST)"
+      else
+        nota "post-real: escribe en la GPU ahora ($(date +%H:%M:%S))"
+        run post-real 120 "$bin/polaris-post" --real "$out/post-real" \
+          --expect "$out/esperados.txt" --pasos "$out/post-real-pasos.txt"
+      fi
     else
       nota "post: SALTADO (polaris-vfio no terminó bien)"
     fi
