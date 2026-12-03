@@ -26,6 +26,10 @@ de la memoria del SMC se da vuelta cada dword (`smu74::smc_bytes_from_dump`).
 | `MinVoltage` y `MinMvdd` de cada nivel | tablas de dependencia de PowerPlay | `smu74::voltage::min_voltage` |
 | `GraphicsLevel` entero (0x38 bytes) | lo anterior + perfil por defecto | `smu74::levels::graphics_level` |
 | `MemoryLevel` entero (0x18 bytes) | lo anterior + perfil según el bus | `smu74::levels::memory_level` |
+| `LinkLevel` (0x10 bytes cada uno) y `LinkLevelCount` | tabla PCIe de PowerPlay + capacidades PCIe | `smu74::link::link_levels` |
+| `Ulv` (0x10 bytes) | `usUlvVoltageOffset` + regulador SVI2 de VDDC | `smu74::link::ulv` |
+| `ACPILevel` (0x30 bytes) | sclk de arranque de FirmwareInfo | `smu74::acpi::acpi_level` |
+| `MemoryACPILevel` (0x18 bytes) | mclk de arranque de FirmwareInfo | `smu74::acpi::memory_acpi_level` |
 
 En la Nitro+, VDDCI va por GPIO con 4 valores (800, 850, 900 y 950 mV). MVDD no tiene
 control: el cap está apagado, así que cada nivel usa el MVDD de arranque, que es 0.
@@ -66,8 +70,49 @@ cargo run -p polaris-atombios --example sclk-pll -- target/vbios/polaris.rom \
 
 Los offsets de la tabla salen de compilar `smu74.h` y `smu74_discrete.h` (MIT) con clang.
 
+## Enlace PCIe, ULV y ACPI
+
+**PCIe.** La tabla PCIe de PowerPlay trae una entrada por nivel, y la primera es la de
+ULV, no un nivel. Después de los niveles amdgpu agrega uno más, el de arranque (Gen1 con
+el ancho máximo); ese no cuenta en `LinkLevelCount`. La generación y el ancho de cada
+nivel se recortan a lo que soporten la GPU y el puerto donde está conectada. Eso no sale
+de la VBIOS: el ejemplo lo recibe en `PCIE=gen_gpu,ancho_gpu,gen_puerto,ancho_puerto`
+(lo que dice `LnkCap` en `lspci -vv`; ya va en `collect/.../lspci.txt`).
+
+| Nitro+, Gen3 x16 en puerto Gen3 x16 | Generación | Carriles |
+|---|---|---|
+| Nivel 0 | Gen1 | x16 |
+| Nivel 1 | Gen3 | x16 |
+| Arranque | Gen1 | x16 |
+
+Coincide con `pp_dpm_pcie` del live. El "x8" que muestra ahí para Gen1 es un texto
+fijo de amdgpu, no el ancho real.
+
+Cada nivel lleva el divisor DFS del reloj del BIF (`BifSclkDfs`), que se calcula con la
+misma tabla 60 de la VBIOS en otro modo (`smu74::dfs_divider`). Esta ROM no trae reloj
+del BIF (todos en 0), así que el divisor es 127 en todos.
+
+**ULV** (ultra bajo voltaje). La VBIOS pide 25 mV menos que el nivel 0, que son 4 pasos
+de VID de 6,25 mV. `VddcPhase` depende del regulador: en las "kicker" (P20, P21, P30,
+P31 y Polaris12) sale de `usLoadLine_PSI` del objeto SVI2 de VDDC. La RX 580 rev e7 es
+P20 y su regulador da `VddcPhase` 3. En las RX 470/480 originales es 0 (`KICKER=0`).
+
+**ACPI.** Usa los relojes de arranque de FirmwareInfo (300 MHz y 300 MHz), no los
+niveles DPM. El sclk de arranque cae en el nivel 0, que no tiene ID de fuga, así que
+sale todo de la VBIOS: VDDC 750 mV y VDDCI 800 mV. El nivel ACPI de memoria va sin
+actividad ni throttle, con `DownHyst` 100 y la actividad de sclk (30), igual que amdgpu.
+
+```sh
+cargo run -p polaris-atombios --example pp-link -- target/vbios/polaris.rom \
+  /Volumes/Ventoy/polaris/resultados/<fecha>/smc/0000-02-00.0
+PCIE=3,16,2,8 KICKER=0 cargo run -p polaris-atombios --example pp-link   # otra placa
+```
+
+El camino de comparación se probó con un volcado armado a mano desde `smu74_discrete.h`:
+detecta un campo distinto y da igual en el resto.
+
 ## Pendiente
 
 - Correr `polaris-smcdump` en el live y comparar.
 - Voltajes de fuga (EVV) desde Rust: necesita la tarjeta (VFIO).
-- Niveles de enlace PCIe, ACPI, ULV, tabla de ventilador y de temporización de memoria.
+- Tabla de ventilador y de temporización de memoria (`MCArbDramTimingTable`).

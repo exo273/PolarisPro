@@ -21,6 +21,8 @@ pub struct PowerPlay<'a> {
     pub max_od_engine_clock: u32,
     pub max_od_memory_clock: u32,
     pub power_control_limit: u16,
+    /// `usUlvVoltageOffset`, en mV. 0: la tarjeta no usa ULV.
+    pub ulv_voltage_offset: u16,
 }
 
 /// Fila de `ATOM_Tonga_SCLK_Dependency_Record` / `ATOM_Polaris_SCLK_Dependency_Record`.
@@ -61,6 +63,17 @@ pub struct VoltageEntry {
     pub cac_low: u16,
     pub cac_mid: u16,
     pub cac_high: u16,
+}
+
+/// Fila de `ATOM_Tonga_PCIE_Record` / `ATOM_Polaris10_PCIE_Record`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcieLevel {
+    /// 0 = Gen1, 1 = Gen2, 2 = Gen3 (`PP_PCIEGen`).
+    pub gen_speed: u8,
+    /// Número de carriles.
+    pub lane_width: u8,
+    /// Reloj del BIF (10 kHz). Solo en el registro de Polaris (revisión >= 1); si no, 0.
+    pub pcie_sclk: u32,
 }
 
 /// Subtabla `{ ucRevId, ucNumEntries, entries[] }` con registros de tamaño fijo.
@@ -106,9 +119,11 @@ const PLATFORM_CAPS: usize = 19;
 const MAX_OD_ENGINE: usize = 23;
 const MAX_OD_MEMORY: usize = 27;
 const POWER_CONTROL_LIMIT: usize = 31;
+const ULV_VOLTAGE_OFFSET: usize = 33;
 const MCLK_DEP_OFFSET: usize = 43;
 const SCLK_DEP_OFFSET: usize = 45;
 const VDDC_LOOKUP_OFFSET: usize = 47;
+const PCIE_TABLE_OFFSET: usize = 61;
 
 fn read_sclk(rom: Rom<'_>, at: usize, rev: u8) -> Result<SclkLevel, Error> {
     let cks = rom.u8(at + 10)?;
@@ -135,6 +150,14 @@ fn read_mclk(rom: Rom<'_>, at: usize, _rev: u8) -> Result<MclkLevel, Error> {
         vddgfx_offset: rom.u16(at + 3)?,
         mvdd: rom.u16(at + 5)?,
         mclk: rom.u32(at + 7)?,
+    })
+}
+
+fn read_pcie(rom: Rom<'_>, at: usize, rev: u8) -> Result<PcieLevel, Error> {
+    Ok(PcieLevel {
+        gen_speed: rom.u8(at)?,
+        lane_width: rom.u8(at + 1)?,
+        pcie_sclk: if rev < 1 { 0 } else { rom.u32(at + 4)? },
     })
 }
 
@@ -170,6 +193,7 @@ impl<'a> PowerPlay<'a> {
             max_od_engine_clock: rom.u32(base + MAX_OD_ENGINE)?,
             max_od_memory_clock: rom.u32(base + MAX_OD_MEMORY)?,
             power_control_limit: rom.u16(base + POWER_CONTROL_LIMIT)?,
+            ulv_voltage_offset: rom.u16(base + ULV_VOLTAGE_OFFSET)?,
         })
     }
 
@@ -217,5 +241,19 @@ impl<'a> PowerPlay<'a> {
     /// Voltajes VDDC a los que apuntan `vddc_index` (`usVddcLookupTableOffset`).
     pub fn vddc_lookup(&self) -> Result<Records<'a, VoltageEntry>, Error> {
         self.records(VDDC_LOOKUP_OFFSET, |_| 8, read_voltage)
+    }
+
+    /// Niveles de enlace PCIe (`usPCIETableOffset`). `None` si la ROM no la trae: amdgpu
+    /// usa entonces una tabla fija.
+    pub fn pcie_table(&self) -> Result<Option<Records<'a, PcieLevel>>, Error> {
+        if self.rom.u16(self.base + PCIE_TABLE_OFFSET)? == 0 {
+            return Ok(None);
+        }
+        self.records(
+            PCIE_TABLE_OFFSET,
+            |rev| if rev < 1 { 4 } else { 8 },
+            read_pcie,
+        )
+        .map(Some)
     }
 }
