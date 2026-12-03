@@ -224,7 +224,7 @@ fn main() {
         failed += check_card(dev, &parse_expected(&expected_text, &dev.bdf));
     }
     if seen == 0 {
-        eprintln!("Ninguna Polaris está en vfio-pci (usa tools/linux-vfio.sh bind)");
+        eprintln!("Ninguna Polaris está en vfio-pci (tools/polaris-linux.sh la pasa)");
         std::process::exit(2);
     }
     println!("\n{failed} problema(s)");
