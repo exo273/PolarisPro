@@ -209,3 +209,21 @@ fn asic_init_runs_until_it_waits_for_hardware() {
     assert!(card.0 > 0);
     assert_eq!(it.warnings, Default::default());
 }
+
+#[test]
+fn pcie_table_and_ulv() {
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    let pp = PowerPlay::new(&bios).unwrap();
+    // usUlvVoltageOffset = 25 mV.
+    assert_eq!(pp.ulv_voltage_offset, 25);
+    let pcie = pp.pcie_table().unwrap().unwrap();
+    assert_eq!(pcie.revision, 1);
+    let rows: Vec<(u8, u8, u32)> = pcie
+        .iter()
+        .map(|l| l.unwrap())
+        .map(|l| (l.gen_speed, l.lane_width, l.pcie_sclk))
+        .collect();
+    // Entrada 0 = ULV; después Gen1 x16 y Gen3 x16. Esta ROM no trae reloj del BIF.
+    assert_eq!(rows, [(0, 16, 0), (0, 16, 0), (2, 16, 0)]);
+}
