@@ -16,6 +16,10 @@
 # | antes  | polaris-fwcheck: plan de firmware contra amdgpu     | 3.5  |
 # | vfio   | polaris-vfio: config, MMIO, SMC y PCIE desde Rust   | 3.3  |
 #
+# La fase vfio necesita IOMMU (VT-d/AMD-Vi activo en la BIOS) o un kernel con
+# CONFIG_VFIO_NOIOMMU=y. Si no hay ninguno, linux-vfio.sh bind se detiene antes
+# de apagar la pantalla y deja el motivo en resultados.
+#
 # Los resultados quedan en resultados/<fecha>/ junto al script; resumen.txt tiene una
 # línea por prueba. Traer esa carpeta al Mac.
 set -uo pipefail
@@ -53,11 +57,14 @@ run() {
   local rc="${PIPESTATUS[0]}"
   local verdict=OK; [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
   echo "$name: $verdict" | tee -a "$out/resumen.txt"
+  return "$rc"
 }
 
 case "$cmd" in
 antes)
-  lsmod | grep -q '^amdgpu ' || { echo "amdgpu no está cargado" >&2; exit 1; }
+  # /proc/modules en vez de `lsmod | grep -q`: con pipefail, grep -q puede
+  # hacer que lsmod reciba SIGPIPE y la tubería devuelva 141 aunque amdgpu esté.
+  grep -q '^amdgpu ' /proc/modules || { echo "amdgpu no está cargado" >&2; exit 1; }
   mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
   { uname -a; date; } > "$out/sistema.txt"
   run collect bash "$here/linux-collect.sh" "$out/collect"
@@ -80,11 +87,15 @@ antes)
   ;;
 vfio)
   [ -n "${SSH_CONNECTION:-}" ] || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
-  run vfio-bind bash "$here/linux-vfio.sh" bind
-  run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
+  if run vfio-bind bash "$here/linux-vfio.sh" bind; then
+    run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
+    echo
+    echo "La tarjeta queda en vfio-pci. Para volver: sudo bash $0 volver (o reiniciar)."
+  else
+    echo "vfio: NO EJECUTADO (el bind falló; la GPU sigue en su driver)" |
+      tee "$out/vfio.txt" | tee -a "$out/resumen.txt"
+  fi
   dmesg | tail -n 80 > "$out/dmesg-vfio.txt"
-  echo
-  echo "La tarjeta queda en vfio-pci. Para volver: sudo bash $0 volver (o reiniciar)."
   ;;
 volver)
   run vfio-unbind bash "$here/linux-vfio.sh" unbind

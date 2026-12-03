@@ -80,8 +80,15 @@ eso, en este paso:
 `PCIE_LC_LINK_WIDTH_CNTL` (0x100100a2) no se puede leer por debugfs: amdgpu exige
 direcciones múltiplo de 4.
 
-**Estado:** código hecho, prueba en el hardware pendiente. Va en la tanda `antes` de
-`linux-run-all.sh` (ver 3.3).
+### Resultado (CachyOS 7.3.5 live, 2026-12-03): hecho
+
+Temperatura 29 °C por registro y por hwmon. Enlace PCIe 8 GT/s por registro y por sysfs.
+La versión del SMC (0x171100) coincide con `amdgpu_firmware_info`. El registro tiene un
+0x02 en el byte alto (0x02171100) que amdgpu no muestra.
+
+En la misma tanda, `polaris-fwcheck` dio 10 de 10: el archivo, la versión y la "feature"
+de cada motor coinciden con amdgpu (linux-firmware 20261019). La fase 2 (`linux-compare`)
+sigue dando 0 fallos.
 
 ## 3.3: la tarjeta por VFIO, sin amdgpu
 
@@ -124,6 +131,13 @@ de cada cabecera con `amdgpu_firmware_info`.
 
 Los resultados quedan en `polaris/resultados/<fecha>/` del USB, con un `resumen.txt` de
 una línea por prueba.
+
+### Primer intento (2026-12-03): bloqueado
+
+El live no tiene IOMMU activo (VT-d apagado en la BIOS), y su kernel no trae
+`CONFIG_VFIO_NOIOMMU`, así que vfio-pci no puede tomar la tarjeta. `linux-vfio.sh` ahora
+lo comprueba antes de apagar la pantalla, y la GPU sigue en amdgpu. Para seguir hace falta
+VT-d en la BIOS más `intel_iommu=on`, u otra vía sin VFIO.
 
 ## 3.4 (parte sin hardware): intérprete AtomBIOS
 
