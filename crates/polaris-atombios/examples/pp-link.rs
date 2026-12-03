@@ -7,6 +7,7 @@
 //! Lo que no sale de la VBIOS va en variables de entorno:
 //! - `PCIE=gpu_gen,gpu_ancho,puerto_gen,puerto_ancho` (por defecto `3,16,3,16`): lo que
 //!   anuncian la GPU y el puerto en `lspci -vv` (LnkCap). 0 = no se sabe.
+//! - `PCIE_DPM=0` si amdgpu apaga el PCIe DPM: CPU Intel o Ryzen 2000. Por defecto 1.
 //! - `KICKER=1` (por defecto) para Polaris12 y las revisiones P20/P21/P30/P31 (la RX 580
 //!   `67df` rev `e7` es P20); `KICKER=0` para las RX 470/480 originales.
 use polaris_atombios::atom::Interpreter;
@@ -74,7 +75,10 @@ fn main() {
         .map(|v| v.trim().parse().expect("PCIE=gen,ancho,gen,ancho"))
         .collect();
     assert_eq!(pcie.len(), 4, "PCIE=gen,ancho,gen,ancho");
-    let caps = PcieCaps::new(pcie[0], pcie[1], pcie[2], pcie[3]);
+    let mut caps = PcieCaps::new(pcie[0], pcie[1], pcie[2], pcie[3]);
+    if std::env::var("PCIE_DPM").is_ok_and(|v| v == "0") {
+        caps = caps.without_dpm();
+    }
     let kicker = std::env::var("KICKER").map_or(true, |v| v != "0");
 
     let mut scratch = vec![0u32; 5 * 1024];
@@ -89,11 +93,12 @@ fn main() {
         .map(|&c| dfs_divider(&mut it, c).unwrap().0)
         .collect();
     println!(
-        "PCIe: GPU Gen{} x{}, puerto Gen{} x{}; {} niveles + arranque; reloj BIF {:?} -> DFS {:?}",
+        "PCIe: GPU Gen{} x{}, puerto Gen{} x{}, DPM {}; {} niveles + arranque; reloj BIF {:?} -> DFS {:?}",
         pcie[0],
         pcie[1],
         pcie[2],
         pcie[3],
+        if caps.dpm { "sí" } else { "no" },
         speeds.count,
         &speeds.bif_sclk[..speeds.count + 1],
         dfs
