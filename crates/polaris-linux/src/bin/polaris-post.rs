@@ -59,6 +59,11 @@ enum Mode {
     Real,
 }
 
+/// `MC_SEQ_MISC0` bit 6: la VBIOS lo deja puesto y amdgpu lo borra al cargar el
+/// firmware del MC (`gmc_v8_0_polaris_mc_load_microcode`, fase 3.5). Lo esperado viene
+/// de una tarjeta con amdgpu, así que ese bit no cuenta tras un POST solo de la VBIOS.
+const MC_SEQ_MISC0_MC_FW_BIT: u32 = 0x40;
+
 // atombios.h
 const ATOM_S2_VRI_BRIGHT_ENABLE: u32 = 0x2000_0000;
 const ATOM_S2_DEVICE_DPMS_STATE: u32 = 0x0001_0000;
@@ -129,12 +134,26 @@ fn verify<M: Mmio>(
     let want = |name: &str| expected.iter().find(|(n, _)| n == name).map(|e| e.1);
     for r in REGS.iter().filter(|r| r.stable) {
         let ours = w.read(byte_offset(r.dword)).ok();
+        let ignore = if r.name == "MC_SEQ_MISC0" {
+            MC_SEQ_MISC0_MC_FW_BIT
+        } else {
+            0
+        };
         match want(r.name) {
-            Some(t) => check(
-                ours == Some(t),
-                r.name,
-                format!("{ours:x?} (con amdgpu {t:#010x})"),
-            ),
+            Some(t) => {
+                let same = ours.map(|o| o & !ignore) == Some(t & !ignore);
+                let note = match ours {
+                    Some(o) if same && o != t => {
+                        " — solo el bit 0x40, que amdgpu borra al cargar el firmware del MC"
+                    }
+                    _ => "",
+                };
+                check(
+                    same,
+                    r.name,
+                    format!("{ours:x?} (con amdgpu {t:#010x}){note}"),
+                )
+            }
             None => check(true, r.name, format!("{ours:x?} (sin esperado)")),
         }
     }
@@ -339,12 +358,14 @@ fn run(
         card.delay_us,
         elapsed.as_secs_f32()
     );
-    let _ = writeln!(
-        summary,
-        "registros que escribiría: {} MMIO ({changed} cambiarían), {} SMC",
-        card.shadow().len(),
-        card.smc_shadow().len()
-    );
+    if mode == Mode::DryRun {
+        let _ = writeln!(
+            summary,
+            "registros que escribiría: {} MMIO ({changed} cambiarían), {} SMC",
+            card.shadow().len(),
+            card.smc_shadow().len()
+        );
+    }
     let _ = writeln!(summary, "errores de acceso: {}", card.errors);
     let _ = writeln!(summary, "avisos del intérprete: {:?}", it.warnings);
     print!("{summary}");
