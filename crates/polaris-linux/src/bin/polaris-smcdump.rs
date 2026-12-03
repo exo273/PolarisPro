@@ -9,13 +9,16 @@
 //! SoftRegisters, FanTable, mcRegisterTable, mcArbDramTimingTable, PmFuseTable...
 //!
 //! Escribe `<dir>/<bdf>/smc-header.txt` (cada puntero) y `smc-tables.bin` (bytes tal
-//! cual, con la dirección de inicio en `smc-header.txt`). Es lo que amdgpu calculó a
+//! cual, con la dirección de inicio en `smc-header.txt`). Además guarda en
+//! `smc-regs.txt` los fusibles del SMU (`SMU_EFUSE_*`, con los que la VBIOS calcula los
+//! voltajes de fuga) y los registros que amdgpu lee para la tabla del ventilador. Es lo que amdgpu calculó a
 //! partir de la VBIOS: la fase 4 lo arma en Rust y lo compara sin hardware.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use polaris_linux::{find_polaris, DebugfsRegs};
+use polaris_regs::smu_7_1_3;
 
 const HEADER: u32 = 0x2_0000;
 const SMC_RAM_END: u32 = 0x4_0000;
@@ -64,6 +67,34 @@ const TABLES: &[&str] = &[
     "ClockStretcherTable",
     "AvfsTable",
 ];
+
+/// Registros SMC que amdgpu lee para armar tablas, además de las tablas mismas.
+const SMC_REGS: &[(&str, u32)] = &[
+    ("CG_FDO_CTRL1", smu_7_1_3::ix::CG_FDO_CTRL1),
+    ("CG_MULT_THERMAL_CTRL", smu_7_1_3::ix::CG_MULT_THERMAL_CTRL),
+    ("CG_CLKPIN_CNTL", smu_7_1_3::ix::CG_CLKPIN_CNTL),
+    ("CG_CLKPIN_CNTL_2", smu_7_1_3::ix::CG_CLKPIN_CNTL_2),
+];
+/// `SMU_EFUSE_0` y los 128 dwords siguientes (0xc0100000..0xc01001fc).
+const EFUSE_FIRST: u32 = smu_7_1_3::ix::SMU_EFUSE_0;
+const EFUSE_DWORDS: u32 = 128;
+
+/// `smc-regs.txt`: una línea `nombre dirección valor` por registro.
+fn smc_regs(smc: &DebugfsRegs) -> Result<String, String> {
+    let mut text = String::new();
+    for (name, addr) in SMC_REGS {
+        let v = smc.read32(*addr).map_err(|e| format!("{name}: {e}"))?;
+        let _ = writeln!(text, "{name} {addr:#010x} {v:#010x}");
+    }
+    for i in 0..EFUSE_DWORDS {
+        let addr = EFUSE_FIRST + 4 * i;
+        let v = smc
+            .read32(addr)
+            .map_err(|e| format!("efuse {addr:#x}: {e}"))?;
+        let _ = writeln!(text, "efuse {addr:#010x} {v:#010x}");
+    }
+    Ok(text)
+}
 
 fn main() {
     let Some(dir) = std::env::args().nth(1).map(PathBuf::from) else {
@@ -133,10 +164,16 @@ fn main() {
             }
         }
         failed += u32::from(!ok);
+        let regs = smc_regs(&smc).unwrap_or_else(|e| {
+            println!("   registros SMC: {e}");
+            failed += 1;
+            String::new()
+        });
         let out = dir.join(dev.bdf.replace(':', "-"));
         let saved = std::fs::create_dir_all(&out)
             .and_then(|()| std::fs::write(out.join("smc-header.txt"), &text))
-            .and_then(|()| std::fs::write(out.join("smc-tables.bin"), &bytes));
+            .and_then(|()| std::fs::write(out.join("smc-tables.bin"), &bytes))
+            .and_then(|()| std::fs::write(out.join("smc-regs.txt"), &regs));
         match saved {
             Ok(()) => println!(
                 "   {} bytes desde {start:#x} en {}",
