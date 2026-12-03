@@ -82,3 +82,27 @@ direcciones múltiplo de 4.
 
 **Estado:** código hecho, prueba en el hardware pendiente. Las pruebas en Linux se juntan
 y se corren todas juntas cuando haga falta el hardware (paso 3.3 en adelante).
+
+## 3.4 (parte sin hardware): intérprete AtomBIOS
+
+`polaris-atombios::atom` traduce `atom.c` de Linux instrucción por instrucción,
+incluidas sus rarezas (por ejemplo, el índice distinto para leer y escribir por E/S
+indirecta). Es `no_std` y no usa `alloc`, así que sirve en espacio de usuario y en un
+kext. El hardware lo pone quien llama, con el trait `Card`.
+
+Comprobado sin GPU, con la ROM de la Nitro+:
+
+| Prueba | Resultado |
+|---|---|
+| Decodificar las 61 tablas de comandos sin ejecutarlas | todas terminan justo en su final; todos los saltos caen al comienzo de una instrucción |
+| Opcodes no implementados en atom.c (REPEAT, SAVEREG, RESTOREREG) | ninguno aparece |
+| ASIC_Init contra una tarjeta simulada | ~667 000 instrucciones sin avisos; se queda esperando un bit del SMC en la tabla 71 |
+
+La espera del final es lo esperado: sin GPU, ningún bit de estado cambia. Correr
+ASIC_Init en la tarjeta real es la parte con hardware de este paso, y necesita amdgpu
+descargado (3.3).
+
+```sh
+cargo run -p polaris-atombios --example atom-walk
+cargo run --release -p polaris-atombios --example atom-dryrun
+```

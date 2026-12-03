@@ -6,6 +6,7 @@
 //! da un [`Error`], nunca un panic ni una lectura fuera del búfer.
 #![no_std]
 
+pub mod atom;
 pub mod object;
 pub mod powerplay;
 pub mod vram;
@@ -30,6 +31,14 @@ pub enum Error {
 pub struct Rom<'a>(&'a [u8]);
 
 impl<'a> Rom<'a> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn u8(&self, off: usize) -> Result<u8, Error> {
         self.0.get(off).copied().ok_or(Error::OutOfBounds(off))
     }
