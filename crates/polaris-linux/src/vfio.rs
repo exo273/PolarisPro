@@ -115,7 +115,14 @@ pub struct VfioDevice {
 
 impl VfioDevice {
     pub fn open(dev: &PciDevice) -> io::Result<Self> {
+        Self::open_traced(dev, &mut |_| {})
+    }
+
+    /// Como [`VfioDevice::open`], pero avisa antes de cada llamada al kernel. Si la
+    /// máquina se cuelga al abrir, el último aviso dice en cuál.
+    pub fn open_traced(dev: &PciDevice, step: &mut dyn FnMut(&str)) -> io::Result<Self> {
         let rw = |p: &Path| OpenOptions::new().read(true).write(true).open(p);
+        step("abrir /dev/vfio/vfio");
         let container = rw(Path::new("/dev/vfio/vfio"))?;
         let c = container.as_raw_fd();
         // SAFETY: ioctls de VFIO sin argumentos o con un entero, sobre un fd propio.
@@ -127,6 +134,7 @@ impl VfioDevice {
             return Err(io::Error::other(format!("API VFIO {api}, se esperaba 0")));
         }
         let (gpath, noiommu) = group_path(dev)?;
+        step(&format!("abrir {}", gpath.display()));
         let group = rw(&gpath)?;
         let g = group.as_raw_fd();
         let mut st = GroupStatus {
@@ -143,6 +151,7 @@ impl VfioDevice {
                 "grupo no viable: todos sus dispositivos deben estar en vfio-pci (también el audio HDMI)",
             ));
         }
+        step("VFIO_GROUP_SET_CONTAINER");
         // SAFETY: se pasa un puntero al fd del contenedor, como pide la API.
         check(
             unsafe { ioctl(g, VFIO_GROUP_SET_CONTAINER as _, &c as *const i32) },
@@ -155,12 +164,15 @@ impl VfioDevice {
         } else {
             VFIO_TYPE1_IOMMU
         };
+        step("VFIO_SET_IOMMU");
         // SAFETY: entero como argumento.
         check(
             unsafe { ioctl(c, VFIO_SET_IOMMU as _, iommu) },
             "VFIO_SET_IOMMU",
         )?;
         let bdf = CString::new(dev.bdf.as_str()).map_err(io::Error::other)?;
+        // Aquí vfio-pci prende la tarjeta (sale de D3), la habilita e intenta resetearla.
+        step("VFIO_GROUP_GET_DEVICE_FD (vfio-pci habilita la tarjeta)");
         // SAFETY: cadena terminada en cero que vive durante la llamada.
         let fd = check(
             unsafe { ioctl(g, VFIO_GROUP_GET_DEVICE_FD as _, bdf.as_ptr()) },
