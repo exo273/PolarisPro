@@ -9,6 +9,7 @@
 #![no_std]
 
 pub mod gfx;
+pub mod sdma;
 
 /// No queda sitio en el búfer. No se escribe nada del paquete que no cabe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
