@@ -3,16 +3,25 @@
 //! VFIO (amdgpu fuera).
 //!
 //!     sudo ./polaris-post --ensayo <dir-salida> [--pasos <archivo>]
+//!     sudo ./polaris-post --real <dir-salida> --expect esperados.txt [--pasos <archivo>]
 //!
-//! Por ahora solo hay **ensayo**: el intérprete lee los registros reales, pero ninguna
-//! escritura llega a la tarjeta (quedan en una capa encima; ver `atom_card`). Lo único
-//! que se escribe son los índices `SMC_IND_INDEX_11` y `PCIE_INDEX`, como ya hace
-//! `polaris-vfio`. La tarjeta ya está iniciada por el POST del arranque, así que el
-//! ensayo muestra qué haría la VBIOS sobre ese estado: cuántas escrituras dejarían el
-//! registro igual y cuáles lo cambiarían.
+//! **Ensayo**: el intérprete lee los registros reales, pero ninguna escritura llega a la
+//! tarjeta (quedan en una capa encima; ver `atom_card`). Lo único que se escribe son los
+//! índices `SMC_IND_INDEX_11` y `PCIE_INDEX`, como ya hace `polaris-vfio`.
 //!
-//! Guarda en `<dir>/<bdf>/`: `post-resumen.txt`, `post-escrituras.txt` (registro,
-//! valor actual, valor que escribiría) y `post-accesos.txt` (los primeros accesos).
+//! **Real**: el POST de verdad, como `amdgpu_device_asic_init` en una Polaris. Solo
+//! corre si la tarjeta está sin POST (`BIOS_SCRATCH_7` sin `ASIC_INIT_COMPLETE`), que es
+//! como la deja vfio-pci tras su reset de bus. Antes de ASIC_Init deja los scratch de la
+//! VBIOS como `amdgpu_atombios_scratch_regs_init`. Después comprueba:
+//! - que la VBIOS marcó el POST como hecho;
+//! - los registros estables contra lo que leyó amdgpu (`esperados.txt`);
+//! - que la VRAM responde: escribe y relee un patrón por `MM_INDEX`/`MM_DATA` en una
+//!   página al final de la memoria, y la deja como estaba;
+//! - que el SMC volvió a correr (su cabecera y la temperatura).
+//!
+//! Guarda en `<dir>/<bdf>/`: `post-resumen.txt`, `post-escrituras.txt` (en ensayo:
+//! registro, valor actual, valor que escribiría), `post-accesos.txt` (los primeros
+//! accesos) y, en real, `post-comprobacion.txt`.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -22,9 +31,12 @@ use std::sync::OnceLock;
 use polaris_atombios::atom::{ExecError, Interpreter};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
 use polaris_linux::vfio::{VfioDevice, REGION_ROM};
-use polaris_linux::{find_polaris, PciDevice};
-use polaris_pro_core::RegisterWindow;
-use polaris_regs::{bif_5_0, byte_offset};
+use polaris_linux::{
+    ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
+    SMC_FW_HEADER_VERSION, SMC_INDEX, SMC_VERSION_KEY,
+};
+use polaris_pro_core::{Indirect, Mmio, RegisterWindow};
+use polaris_regs::{bif_5_0, byte_offset, smu_7_1_3};
 
 static STEPS: OnceLock<std::fs::File> = OnceLock::new();
 
@@ -41,7 +53,155 @@ fn paso(what: &str) {
 const MAX_OPS: u64 = 5_000_000;
 const LOG_LINES: usize = 4000;
 
-fn run(dev: &PciDevice, out: &Path) -> Result<bool, String> {
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    DryRun,
+    Real,
+}
+
+// atombios.h
+const ATOM_S2_VRI_BRIGHT_ENABLE: u32 = 0x2000_0000;
+const ATOM_S2_DEVICE_DPMS_STATE: u32 = 0x0001_0000;
+const ATOM_S6_ACC_BLOCK_DISPLAY_SWITCH: u32 = 0x2000_0000;
+
+/// `amdgpu_atombios_scratch_regs_init`: la VBIOS no maneja el brillo ni el cambio de
+/// pantalla, y se borra su estado DPMS.
+fn scratch_regs_init<M: Mmio>(w: &RegisterWindow<'_, M>) -> Result<(), String> {
+    let s2 = byte_offset(bif_5_0::mm::BIOS_SCRATCH_0 + 2);
+    let s6 = byte_offset(bif_5_0::mm::BIOS_SCRATCH_0 + 6);
+    let e = |e| format!("scratch: {e:?}");
+    let v2 = w.read(s2).map_err(e)?;
+    let v6 = w.read(s6).map_err(e)?;
+    w.write(
+        s2,
+        v2 & !ATOM_S2_VRI_BRIGHT_ENABLE & !ATOM_S2_DEVICE_DPMS_STATE,
+    )
+    .map_err(e)?;
+    w.write(s6, v6 | ATOM_S6_ACC_BLOCK_DISPLAY_SWITCH)
+        .map_err(e)?;
+    Ok(())
+}
+
+/// `amdgpu_device_mm_access`: un dword de VRAM por `MM_INDEX`/`MM_INDEX_HI`/`MM_DATA`.
+fn vram_access<M: Mmio>(
+    w: &RegisterWindow<'_, M>,
+    pos: u64,
+    write: Option<u32>,
+) -> Result<u32, String> {
+    let e = |e| format!("VRAM {pos:#x}: {e:?}");
+    w.write(
+        byte_offset(bif_5_0::mm::MM_INDEX),
+        (pos as u32) | 0x8000_0000,
+    )
+    .map_err(e)?;
+    w.write(byte_offset(bif_5_0::mm::MM_INDEX_HI), (pos >> 31) as u32)
+        .map_err(e)?;
+    match write {
+        Some(v) => {
+            w.write(byte_offset(bif_5_0::mm::MM_DATA), v).map_err(e)?;
+            Ok(v)
+        }
+        None => w.read(byte_offset(bif_5_0::mm::MM_DATA)).map_err(e),
+    }
+}
+
+/// Después del POST real: ¿la tarjeta quedó como la dejó la BIOS del PC?
+fn verify<M: Mmio>(
+    w: &RegisterWindow<'_, M>,
+    expected: &[(String, u32)],
+    text: &mut String,
+) -> u32 {
+    let mut failed = 0;
+    let mut check = |ok: bool, what: &str, detail: String| {
+        failed += u32::from(!ok);
+        let _ = writeln!(
+            text,
+            "[{}] {what}: {detail}",
+            if ok { " OK " } else { "FALLA" }
+        );
+    };
+    let s7 = w.read(byte_offset(bif_5_0::mm::BIOS_SCRATCH_7));
+    check(
+        s7.is_ok_and(|v| !needs_post(v)),
+        "POST marcado en BIOS_SCRATCH_7",
+        format!("{s7:x?}"),
+    );
+    let want = |name: &str| expected.iter().find(|(n, _)| n == name).map(|e| e.1);
+    for r in REGS.iter().filter(|r| r.stable) {
+        let ours = w.read(byte_offset(r.dword)).ok();
+        match want(r.name) {
+            Some(t) => check(
+                ours == Some(t),
+                r.name,
+                format!("{ours:x?} (con amdgpu {t:#010x})"),
+            ),
+            None => check(true, r.name, format!("{ours:x?} (sin esperado)")),
+        }
+    }
+    // VRAM: una página al final de la memoria (CONFIG_MEMSIZE en MB). Se guarda lo que
+    // había, se escribe un patrón, se relee y se restaura.
+    let memsize = w
+        .read(byte_offset(bif_5_0::mm::CONFIG_MEMSIZE))
+        .unwrap_or(0);
+    if memsize == 0 || memsize == 0xffff_ffff {
+        check(false, "VRAM", format!("CONFIG_MEMSIZE {memsize:#x}"));
+    } else {
+        let base = (u64::from(memsize) << 20) - 0x1000;
+        let mut bad = 0;
+        let mut detail = String::new();
+        for i in 0..64u64 {
+            let pos = base + 4 * i;
+            let pattern = 0xa5a5_0000 | (i as u32) << 8 | 0x5a;
+            let r = vram_access(w, pos, None).and_then(|old| {
+                vram_access(w, pos, Some(pattern))?;
+                let back = vram_access(w, pos, None)?;
+                vram_access(w, pos, Some(old))?;
+                Ok(back)
+            });
+            if r.as_ref().ok() != Some(&pattern) {
+                bad += 1;
+                if detail.is_empty() {
+                    detail = format!("{pos:#x}: escrito {pattern:#010x}, leído {r:x?}");
+                }
+            }
+        }
+        check(
+            bad == 0,
+            "VRAM escribe y relee (64 dwords al final)",
+            if bad == 0 {
+                format!("{} MB", memsize)
+            } else {
+                format!("{bad} distintos; {detail}")
+            },
+        );
+    }
+    let smc = Indirect::new(w, SMC_INDEX, SMC_DATA, false);
+    match (smc.read(SMC_FW_HEADER_VERSION), want(SMC_VERSION_KEY)) {
+        (Ok(v), Some(t)) => check(
+            v == t,
+            "cabecera del SMC",
+            format!("{v:#010x} (con amdgpu {t:#010x})"),
+        ),
+        (v, _) => check(false, "cabecera del SMC", format!("{v:x?}")),
+    }
+    let temp = smc
+        .read(smu_7_1_3::ix::CG_MULT_THERMAL_STATUS)
+        .ok()
+        .and_then(ctf_temp_celsius);
+    check(
+        temp.is_some_and(|t| (10..=100).contains(&t)),
+        "temperatura",
+        format!("{temp:?} °C"),
+    );
+    failed
+}
+
+fn run(
+    dev: &PciDevice,
+    out: &Path,
+    mode: Mode,
+    expected: &[(String, u32)],
+) -> Result<bool, String> {
     paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}")))
         .map_err(|e| format!("VFIO: {e}"))?;
@@ -67,11 +227,28 @@ fn run(dev: &PciDevice, out: &Path) -> Result<bool, String> {
         .read(byte_offset(bif_5_0::mm::BIOS_SCRATCH_7))
         .map_err(|e| format!("{e:?}"))?;
 
-    paso("ASIC_Init en ensayo");
+    if mode == Mode::Real && !needs_post(scratch7) {
+        let msg = format!(
+            "BIOS_SCRATCH_7 {scratch7:#010x}: la tarjeta ya tiene POST; no se corre el real"
+        );
+        std::fs::write(out.join("post-resumen.txt"), &msg).map_err(|e| e.to_string())?;
+        println!("   {msg}");
+        return Ok(false);
+    }
+    if mode == Mode::Real {
+        paso("scratch de la VBIOS como amdgpu");
+        scratch_regs_init(&window)?;
+    }
+
+    paso(if mode == Mode::Real {
+        "ASIC_Init REAL (escribe en la tarjeta)"
+    } else {
+        "ASIC_Init en ensayo"
+    });
     let mut scratch = vec![0u32; 5 * 1024];
     let mut it = Interpreter::new(&image, &mut scratch).map_err(|e| format!("ROM: {e:?}"))?;
     it.max_ops = MAX_OPS;
-    let mut card = MmioCard::new(&window, bar.len() as u32, true);
+    let mut card = MmioCard::new(&window, bar.len() as u32, mode == Mode::DryRun);
     let started = std::time::Instant::now();
     let result = it.asic_init(&mut card);
     let elapsed = started.elapsed();
@@ -110,8 +287,27 @@ fn run(dev: &PciDevice, out: &Path) -> Result<bool, String> {
         };
     }
 
-    let ok = matches!(result, Ok(()));
+    // En ensayo, quedarse esperando al hardware es lo normal (la escritura que lo haría
+    // avanzar no llega a la tarjeta): basta con que no haya errores de acceso ni de ROM.
+    let mut ok = match mode {
+        Mode::Real => matches!(result, Ok(())),
+        Mode::DryRun => matches!(result, Ok(()) | Err(ExecError::TooManyOps(_))),
+    };
+    let mut verified = String::new();
+    if mode == Mode::Real {
+        paso("comprobar después del POST");
+        let failed = verify(&window, expected, &mut verified);
+        let _ = writeln!(verified, "\n{failed} comprobación(es) fallaron");
+        ok &= failed == 0;
+        print!("{verified}");
+        std::fs::write(out.join("post-comprobacion.txt"), &verified).map_err(|e| e.to_string())?;
+    }
     let mut summary = String::new();
+    let _ = writeln!(
+        summary,
+        "modo: {}",
+        if mode == Mode::Real { "REAL" } else { "ensayo" }
+    );
     let _ = writeln!(
         summary,
         "tarjeta {} 1002:{:04x} rev {:02x}",
@@ -136,7 +332,7 @@ fn run(dev: &PciDevice, out: &Path) -> Result<bool, String> {
     }
     let _ = writeln!(
         summary,
-        "instrucciones {}, lecturas {}, escrituras {} (ensayo), esperas pedidas {} us, {:.1} s",
+        "instrucciones {}, lecturas {}, escrituras {}, esperas pedidas {} us, {:.1} s",
         it.ops(),
         card.reads,
         card.writes,
@@ -167,10 +363,27 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let Some(dir) = arg("--ensayo").map(PathBuf::from) else {
-        eprintln!("uso: polaris-post --ensayo <dir-salida> [--pasos <archivo>]");
-        eprintln!("(solo existe el ensayo: no escribe en la tarjeta)");
-        std::process::exit(2);
+    let (mode, dir) = match (arg("--ensayo"), arg("--real")) {
+        (Some(d), None) => (Mode::DryRun, PathBuf::from(d)),
+        (None, Some(d)) => (Mode::Real, PathBuf::from(d)),
+        _ => {
+            eprintln!("uso: polaris-post --ensayo <dir-salida> [--pasos <archivo>]");
+            eprintln!(
+                "     polaris-post --real <dir-salida> --expect esperados.txt [--pasos <archivo>]"
+            );
+            std::process::exit(2);
+        }
+    };
+    let expected_text = match (mode, arg("--expect")) {
+        (_, Some(p)) => std::fs::read_to_string(&p).unwrap_or_else(|e| {
+            eprintln!("no pude leer {p}: {e}");
+            std::process::exit(2);
+        }),
+        (Mode::Real, None) => {
+            eprintln!("--real necesita --expect esperados.txt para comprobar el resultado");
+            std::process::exit(2);
+        }
+        (Mode::DryRun, None) => String::new(),
     };
     if let Some(p) = arg("--pasos") {
         match std::fs::OpenOptions::new()
@@ -202,7 +415,7 @@ fn main() {
             failed += 1;
             continue;
         }
-        match run(dev, &out) {
+        match run(dev, &out, mode, &parse_expected(&expected_text, &dev.bdf)) {
             Ok(true) => {}
             Ok(false) => failed += 1,
             Err(e) => {
@@ -217,4 +430,84 @@ fn main() {
     }
     println!("\n{failed} tarjeta(s) con problemas");
     std::process::exit(i32::from(failed > 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    /// BAR con MM_INDEX/MM_INDEX_HI/MM_DATA sobre una VRAM simulada.
+    #[derive(Default)]
+    struct Fake {
+        regs: RefCell<BTreeMap<u32, u32>>,
+        vram: RefCell<BTreeMap<u64, u32>>,
+    }
+
+    impl Fake {
+        fn pos(&self) -> u64 {
+            let r = self.regs.borrow();
+            let lo = u64::from(
+                r.get(&byte_offset(bif_5_0::mm::MM_INDEX))
+                    .copied()
+                    .unwrap_or(0)
+                    & 0x7fff_ffff,
+            );
+            let hi = u64::from(
+                r.get(&byte_offset(bif_5_0::mm::MM_INDEX_HI))
+                    .copied()
+                    .unwrap_or(0),
+            );
+            lo | (hi << 31)
+        }
+    }
+
+    impl Mmio for Fake {
+        fn read32(&self, off: u32) -> u32 {
+            if off == byte_offset(bif_5_0::mm::MM_DATA) {
+                return self
+                    .vram
+                    .borrow()
+                    .get(&self.pos())
+                    .copied()
+                    .unwrap_or(0x1234);
+            }
+            self.regs.borrow().get(&off).copied().unwrap_or(0)
+        }
+        fn write32(&self, off: u32, v: u32) {
+            if off == byte_offset(bif_5_0::mm::MM_DATA) {
+                let p = self.pos();
+                self.vram.borrow_mut().insert(p, v);
+            } else {
+                self.regs.borrow_mut().insert(off, v);
+            }
+        }
+    }
+
+    #[test]
+    fn vram_by_mm_index_above_4g() {
+        let f = Fake::default();
+        let w = RegisterWindow::new(&f, 0x4_0000);
+        // 8 GB - 4 KiB: hace falta MM_INDEX_HI.
+        let pos = (8192u64 << 20) - 0x1000;
+        assert_eq!(vram_access(&w, pos, None), Ok(0x1234));
+        vram_access(&w, pos, Some(0xa5a5_005a)).unwrap();
+        assert_eq!(vram_access(&w, pos, None), Ok(0xa5a5_005a));
+        assert_eq!(f.vram.borrow().keys().copied().collect::<Vec<_>>(), [pos]);
+        assert_eq!(f.regs.borrow()[&byte_offset(bif_5_0::mm::MM_INDEX_HI)], 3);
+    }
+
+    #[test]
+    fn scratch_init_like_amdgpu() {
+        let f = Fake::default();
+        let w = RegisterWindow::new(&f, 0x4_0000);
+        let s2 = byte_offset(bif_5_0::mm::BIOS_SCRATCH_0 + 2);
+        let s6 = byte_offset(bif_5_0::mm::BIOS_SCRATCH_0 + 6);
+        w.write(s2, 0x2001_0001).unwrap();
+        w.write(s6, 0x1).unwrap();
+        scratch_regs_init(&w).unwrap();
+        assert_eq!(w.read(s2), Ok(0x1));
+        assert_eq!(w.read(s6), Ok(0x2000_0001));
+    }
 }

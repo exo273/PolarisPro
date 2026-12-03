@@ -79,5 +79,18 @@ for card in "$dir"/collect/*/; do
   fi
 done
 
+# Fase 3.4: el ensayo y, si corrió, el POST real.
+for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
+  [ -f "$f" ] || continue
+  echo "---- $(basename "$(dirname "$(dirname "$f")")") ($(basename "$(dirname "$f")"))"
+  cat "$f"
+  c="$(dirname "$f")/post-comprobacion.txt"
+  if [ -f "$c" ]; then
+    cat "$c"
+    grep -q "^0 comprobación(es) fallaron" "$c" || fallas=$((fallas + 1))
+  fi
+  echo
+done
+
 echo "== $fallas comparación(es) con diferencias"
 exit $((fallas > 0))
