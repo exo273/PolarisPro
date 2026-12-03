@@ -2,7 +2,7 @@
 //! Acceso a una Polaris desde espacio de usuario en Linux (fase 3).
 //!
 //! - [`find_polaris`]: tarjetas en `/sys/bus/pci/devices` con IDs de Polaris10/11/12 y
-//!   VegaM (los de `amdgpu_drv.c`, igual que `tools/linux-collect.sh`).
+//!   VegaM (los de `amdgpu_drv.c`, igual que `tools/polaris-linux.sh`).
 //! - [`MmioMap`]: el BAR de registros (`resource5`) mapeado **solo lectura**. Implementa
 //!   [`polaris_pro_core::Mmio`]; una escritura es un error de programa y aborta.
 //! - [`DebugfsRegs`]: los mismos registros leídos por amdgpu (`amdgpu_regs`), para comparar.

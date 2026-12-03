@@ -1,0 +1,75 @@
+#!/bin/bash
+# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Revisa en el Mac los resultados de tools/polaris-linux.sh: corre las comparaciones
+# contra la VBIOS de cada tarjeta y muestra un resumen.
+#
+#     bash scripts/revisar-linux.sh                 # la última corrida del USB
+#     bash scripts/revisar-linux.sh <carpeta>       # una corrida concreta
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+export PATH="$HOME/.cargo/bin:$PATH"
+
+usb=/Volumes/Ventoy/polaris
+dir="${1:-}"
+if [ -z "$dir" ]; then
+  [ -f "$usb/resultados/ultimo.txt" ] || { echo "No encuentro $usb/resultados/ultimo.txt" >&2; exit 1; }
+  # polaris-linux.sh guarda la ruta relativa al USB; los scripts viejos, la absoluta del live.
+  dir="$usb/$(sed 's|.*/polaris/||' "$usb/resultados/ultimo.txt")"
+fi
+[ -d "$dir" ] || { echo "No existe $dir" >&2; exit 1; }
+echo "== $dir"
+echo
+cat "$dir/resumen.txt" 2>/dev/null
+echo
+
+# Revisiones "kicker" (amdgpu.h, ASICID_IS_P2x/P3x) y Polaris12: cambian VddcPhase de ULV.
+kicker() {
+  case "$1:$2" in
+  67df:e3 | 67df:e4 | 67df:e5 | 67df:e7 | 67df:ef | 6fdf:e7 | 6fdf:ef | 6fdf:ff) echo 1 ;;
+  67df:e1 | 67df:f7 | 67ef:e0 | 67ef:e5 | 67ff:cf | 67ff:ef | 67ff:ff | 67ef:e2) echo 1 ;;
+  6980:* | 6981:* | 6985:* | 6986:* | 6987:* | 698f:* | 6995:* | 6997:* | 699f:*) echo 1 ;;
+  *) echo 0 ;;
+  esac
+}
+
+fallas=0
+paso() {
+  local name="$1"; shift
+  echo "---- $name"
+  if "$@"; then
+    echo "  => $name: OK"
+  else
+    echo "  => $name: DIFERENCIAS (código $?)"
+    fallas=$((fallas + 1))
+  fi
+  echo
+}
+
+cargo build -q -p polaris-atombios --examples || exit 1
+ex=target/debug/examples
+for card in "$dir"/collect/*/; do
+  [ -f "$card/facts.txt" ] || continue
+  card="${card%/}"
+  get() { sed -n "s/^$1=//p" "$card/facts.txt" | head -n1; }
+  bdf="$(get bdf)"; dev="$(get device)"; rev="$(get revision)"
+  echo "==== $bdf 1002:$dev rev $rev"
+  rom="$card/vbios.rom"
+  paso "VBIOS y memoria (linux-compare)" "$ex/linux-compare" "$card"
+  smc="$dir/smc/${bdf//:/-}"
+  if [ -f "$smc/smc-tables.bin" ]; then
+    paso "SclkSetting y rangos (sclk-pll)" "$ex/sclk-pll" "$rom" "$smc"
+    paso "niveles de sclk y memoria (pp-levels)" "$ex/pp-levels" "$rom" "$smc"
+    # Capacidades PCIe medidas en el live; si faltan, las de pp-link por defecto.
+    # puerto_amdgpu: lo que usa amdgpu como límite del puerto (en Intel, el enlace actual).
+    gpu="$(get gpu_cap)"; port="$(get puerto_amdgpu)"; port="${port:-$(get puerto_cap)}"
+    pcie="${gpu:-3,16},${port:-3,16}"
+    paso "enlace PCIe, ULV y ACPI (pp-link, PCIE=$pcie)" \
+      env PCIE="$pcie" KICKER="$(kicker "$dev" "$rev")" "$ex/pp-link" "$rom" "$smc"
+  else
+    echo "  (sin volcado del SMC: no comparo la tabla DPM)"
+    echo
+  fi
+done
+
+echo "== $fallas comparación(es) con diferencias"
+exit $((fallas > 0))

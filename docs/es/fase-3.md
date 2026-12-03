@@ -10,20 +10,21 @@ en macOS. Un error ahí cierra un proceso o, en el peor caso, obliga a reiniciar
 |---|---|---|---|---|
 | 3.1 | Rust lee registros reales por el BAR de MMIO, solo lectura | cargado | sigue | casi nulo |
 | 3.2 | Lecturas indirectas (SMC, PCIE), hechas por amdgpu | cargado | sigue | casi nulo |
-| 3.3 | Pasar la GPU a VFIO y leer desde ahí | descargado | **se apaga** | bajo; hace falta SSH |
+| 3.3 | Pasar la GPU a VFIO y leer desde ahí | descargado | **se apaga** | bajo; el script sigue solo |
 | 3.4 | Intérprete AtomBIOS y POST de la tarjeta | descargado | apagada | medio: puede colgar la GPU (se recupera reiniciando) |
 | 3.5 | GMC 8.1, IH, firmware del SMU, CP GFX8, SDMA3 | descargado | apagada | medio |
 | 3.6 | `WRITE_DATA` + fence por GFX y por SDMA, con interrupción | descargado | apagada | medio: criterio de la fase |
 
-Desde el paso 3.3 la pantalla se apaga, porque amdgpu suelta la única GPU. Para seguir
-hace falta entrar por SSH desde otro equipo o desde el teléfono.
+Desde el paso 3.3 la pantalla se apaga, porque amdgpu suelta la única GPU. Por eso las
+pruebas corren como un servicio de systemd que sigue solo, guarda todo en el USB y
+reinicia al terminar. No hace falta SSH.
 
 ## 3.1: lectura MMIO desde Rust
 
 `crates/polaris-linux` compila en el Mac un binario estático para Linux,
 `polaris-mmio`. Ese binario hace esto:
 
-1. Busca las Polaris con los mismos IDs que `tools/linux-collect.sh`.
+1. Busca las Polaris con los mismos IDs que `tools/polaris-linux.sh`.
 2. Mapea `resource5`, el BAR de registros (256 KiB), **solo lectura**.
 3. Lee una lista fija de registros de estado con el `RegisterWindow` de
    `polaris-pro-core` y los offsets de `polaris-regs`.
@@ -99,8 +100,8 @@ no hay DMA, así que sin IOMMU (VT-d apagado) basta el modo sin IOMMU de VFIO.
 
 vfio-pci resetea la tarjeta al abrirla y al cerrarla, si el kernel sabe cómo. Un reset
 borraría el POST, y la prueba compara contra la tarjeta ya iniciada. Por eso
-`linux-vfio.sh bind` vacía `reset_method` en cada función, y `unbind` lo vuelve a poner
-en `default`.
+`polaris-linux.sh` vacía `reset_method` en cada función antes de pasarla a vfio-pci. Al
+reiniciar vuelve a `default`.
 
 `polaris-vfio --expect esperados.txt` compara contra lo guardado con amdgpu cargado:
 
@@ -115,15 +116,55 @@ en `default`.
 
 ### Todas las pruebas de Linux juntas
 
-`scripts/build-linux.sh` compila `polaris-mmio`, `polaris-vfio` y `polaris-fwcheck` y los
-copia al USB con los scripts. En el live, desde la carpeta `polaris` del USB:
+`scripts/build-linux.sh` compila `polaris-mmio`, `polaris-vfio`, `polaris-fwcheck` y
+`polaris-smcdump` y los copia al USB con `tools/polaris-linux.sh`. En el live, en una
+terminal, desde la carpeta `polaris` del USB:
 
 ```sh
-sudo bash linux-run-all.sh antes   # consola, con pantalla: 2, 3.1, 3.2, firmware
-bash linux-ssh.sh                  # consola: contraseña, sshd, muestra la IP
-sudo bash linux-run-all.sh vfio    # por SSH: la pantalla se apaga; 3.3
-sudo bash linux-run-all.sh volver  # por SSH, opcional; si no vuelve, reiniciar
+sudo bash polaris-linux.sh                  # todo, y reinicia al terminar
+sudo bash polaris-linux.sh --sin-reiniciar  # todo, sin reiniciar
+sudo bash polaris-linux.sh --sin-vfio       # solo las pruebas con amdgpu
 ```
+
+| Paso | Prueba | Fase |
+|---|---|---|
+| 0 | instala lo que falte con pacman; anota sistema, IOMMU y línea del kernel | |
+| 1 | collect: VBIOS, PowerPlay, DPM, memoria, PCIe de la GPU y del puerto | 2, 4 |
+| 2 | `polaris-mmio`: registros por Rust contra amdgpu, guarda `esperados.txt` | 3.1, 3.2 |
+| 3 | `polaris-fwcheck`: firmware que elige Rust contra el que cargó amdgpu | 3.5 |
+| 4 | `polaris-smcdump`: tablas que amdgpu dejó en la RAM del SMC | 4 |
+| 5 | VFIO: saca a amdgpu (la pantalla se apaga) y corre `polaris-vfio` | 3.3 |
+| 6 | resumen y reinicio | |
+
+El script se relanza como servicio (`systemd-run`, unidad `polaris-linux`). Así sigue
+aunque se cierre el escritorio, y la terminal solo muestra el avance. Escribe en el USB
+por un montaje propio (`/mnt/polaris-usb`), que no depende de la sesión gráfica.
+
+Si VFIO no está disponible (sin IOMMU y sin `CONFIG_VFIO_NOIOMMU`), el paso 5 se salta
+sin tocar la pantalla. El menú de Ventoy ya arranca con `intel_iommu=on`; falta VT-d en
+la BIOS.
+
+Contra cuelgues:
+
+| Qué | Cómo |
+|---|---|
+| Una prueba que no termina | tiempo límite por prueba (60 a 120 s) |
+| El script entero | reloj general de 15 min (`POLARIS_LIMITE`), luego reinicia |
+| El kernel durante VFIO | `softlockup_panic` y `hung_task_panic`: panic y reinicio a los 10 s |
+| `systemctl reboot` que no responde | a los 60 s, SysRq: sync, solo lectura, reinicio |
+
+Cada paso se anota en `resumen.txt` y se baja al disco antes de darlo; `polaris-vfio`
+anota sus propios pasos en `vfio-pasos.txt`. Tras un cuelgue, la última línea dice dónde.
+
+En el Mac, de vuelta:
+
+```sh
+bash scripts/revisar-linux.sh
+```
+
+Toma la última corrida del USB y compara cada tarjeta contra su propia VBIOS:
+`linux-compare` (fase 2) y, si hay volcado del SMC, `sclk-pll`, `pp-levels` y `pp-link`
+(fase 4). Para `pp-link` usa el PCIe medido en el live y si la revisión es "kicker".
 
 `polaris-fwcheck` elige el firmware de cada motor como amdgpu (con `polaris_firmware::plan`)
 entre los archivos de `/lib/firmware/amdgpu` del live, y compara la versión y la "feature"
@@ -135,7 +176,7 @@ una línea por prueba.
 ### Primer intento (2026-12-03): bloqueado
 
 El live no tiene IOMMU activo (VT-d apagado en la BIOS), y su kernel no trae
-`CONFIG_VFIO_NOIOMMU`, así que vfio-pci no puede tomar la tarjeta. `linux-vfio.sh` ahora
+`CONFIG_VFIO_NOIOMMU`, así que vfio-pci no puede tomar la tarjeta. El script ahora
 lo comprueba antes de apagar la pantalla, y la GPU sigue en amdgpu. Para seguir hace falta
 VT-d en la BIOS más `intel_iommu=on`, u otra vía sin VFIO.
 

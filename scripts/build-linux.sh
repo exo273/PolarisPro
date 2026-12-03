@@ -1,8 +1,8 @@
 #!/bin/bash
 # Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 # Compila en el Mac las herramientas de la fase 3 como binarios estáticos de Linux
-# (musl, sin dependencias) y las copia al USB Ventoy si está montado, junto con los
-# scripts que las corren (tools/linux-*.sh).
+# (musl, sin dependencias) y las copia al USB Ventoy si está montado, junto con el
+# script que las corre (tools/polaris-linux.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -14,6 +14,8 @@ bins=("$rel/polaris-mmio" "$rel/polaris-vfio" "$rel/polaris-fwcheck" "$rel/polar
 file "${bins[@]}"
 if [ -d /Volumes/Ventoy ]; then
   mkdir -p /Volumes/Ventoy/polaris
-  cp "${bins[@]}" tools/linux-*.sh /Volumes/Ventoy/polaris/
+  cp "${bins[@]}" tools/polaris-linux.sh /Volumes/Ventoy/polaris/
+  # Los scripts anteriores quedaron en polaris-linux.sh.
+  rm -f /Volumes/Ventoy/polaris/linux-{collect,run-all,ssh,vfio}.sh
   echo "copiado a /Volumes/Ventoy/polaris/"
 fi

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
-//! Coteja el lector de VBIOS con lo que vio amdgpu en Linux (`tools/linux-collect.sh`).
+//! Coteja el lector de VBIOS con lo que vio amdgpu en Linux (`collect/` de `tools/polaris-linux.sh`).
 //!
 //! ```sh
 //! cargo run -p polaris-atombios --example linux-compare -- <dir-tarjeta> [rom-del-mac]
