@@ -264,6 +264,40 @@ Va en `polaris-linux.sh` después de `polaris-vfio`, solo si este terminó bien.
 Mac sobre un BAR simulado: mismo resultado que `atom-dryrun` y ninguna escritura al BAR.
 El POST real (con escrituras) queda para cuando el ensayo se vea bien.
 
+### Ensayo en la tarjeta (2026-12-03)
+
+`polaris-post --ensayo` corrió sobre la tarjeta real sin errores de acceso ni avisos del
+intérprete: 5 millones de instrucciones en 0,2 s, 1 664 072 lecturas y 1 011 escrituras
+(ensayadas), 241 registros MMIO y 17 direcciones del SMC. La ROM leída por VFIO es igual a
+la del Mac.
+
+Dos cosas que mostró:
+
+1. **La tarjeta estaba sin POST.** `polaris-vfio` cierra la tarjeta al terminar, y
+   vfio-pci entonces resetea el bus (`needs_reset` tras el primer cierre; el log dice
+   "resetting" dos veces). `reset_method` vacío no lo evita, porque es un reset de bus,
+   no de función. Por eso `BIOS_SCRATCH_7` estaba en 0.
+2. **ASIC_Init se queda esperando a la memoria.** En la tabla 31 (`MC_SEQ_Control`) escribe
+   `0xff07` en `MC_SEQ_MISC9` y espera a que el secuenciador de memoria lo cambie. En
+   ensayo la escritura no llega a la tarjeta, así que nunca cambia: es lo esperado. Para
+   pasar de ahí hace falta escribir de verdad.
+
+### POST real
+
+`polaris-post --real` hace el POST como `amdgpu_device_asic_init`: solo si la tarjeta está
+sin POST, deja los scratch de la VBIOS como `amdgpu_atombios_scratch_regs_init` y corre
+ASIC_Init escribiendo. Después comprueba:
+
+| Qué | Criterio |
+|---|---|
+| `BIOS_SCRATCH_7.ASIC_INIT_COMPLETE` | puesto por la VBIOS |
+| 8 registros estables | iguales a los leídos con amdgpu |
+| VRAM | 64 dwords al final de la memoria: escribir, releer y restaurar por `MM_INDEX`/`MM_DATA` |
+| SMC | cabecera igual a la de amdgpu y temperatura razonable |
+
+`polaris-linux.sh` lo corre después del ensayo, solo si el ensayo terminó sin errores de
+acceso y la tarjeta está sin POST. `--sin-post` lo salta.
+
 ## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
 
 ### Firmware (`polaris-firmware`)
