@@ -157,3 +157,25 @@ Corrección: el anillo IH, su WPTR y la página de lecturas ficticias van en 72 
 de memoria del host mapeada por la IOMMU (dirección de bus = IOVA), con bus master
 encendido para F y G. La GPU simulada ahora escribe el IH en un espacio aparte del de
 la VRAM, como el hardware.
+
+## Resultado tras la corrección (corrida `20261203-231226`)
+
+Las siete etapas pasaron, sin fallos de la IOMMU en `dmesg-vfio.txt`:
+
+| Etapa | Resultado |
+|---|---|
+| A | Microcódigos cargados por el SMU. `UcodeLoadStatus` 0x5fe: los bits pedidos (0x47e) más 7 y 8, las tablas de saltos del MEC que van en la TOC |
+| B, D | SDMA0 y SDMA1 escriben `0xDEADBEEF` en VRAM |
+| C | GFX escribe `0xDEADBEEF` en `SCRATCH_REG0` |
+| E | Fences por sondeo: SDMA0 `0x1001`, GFX `0x2001` |
+| F | Con el anillo IH en memoria del host: `WPTR` writeback 0x30, entradas `0xe0` (SDMA_TRAP) y dos `0xb5` (CP_EOP, una por cada `EVENT_WRITE_EOP` del par de amdgpu) |
+| G | Lo mismo con `ENABLE_INTR`: el eventfd contó 2 MSI (el contador junta las que llegan antes de leerlo) |
+
+Con esto se cumple el criterio de la fase 3.6 en su forma mínima. No cubre:
+
+- GART ni tablas de páginas: los anillos y búferes de los motores están en VRAM con
+  VMID 0 y la apertura de sistema del MC. Solo el IH escribe en el host.
+- Doorbells ni sondeo de WPTR en memoria: WPTR se publica por MMIO.
+- Clear state, KIQ, colas de cómputo (MEC) ni VMID distintos de 0.
+- La entrada de IH no trae `ring_id` ni `src_data` útiles (todo 0): basta para
+  distinguir el motor, no para identificar la fence; amdgpu tampoco lo usa en VI.
