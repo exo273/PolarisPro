@@ -14,6 +14,7 @@
 # | antes  | linux-collect.sh (VBIOS, PowerPlay, memoria)        | 2    |
 # | antes  | polaris-mmio: MMIO y SMC/PCIE por amdgpu, guarda    | 3.1, 3.2 |
 # | antes  | polaris-fwcheck: plan de firmware contra amdgpu     | 3.5  |
+# | antes  | polaris-smcdump: tablas de amdgpu en la RAM del SMC | 4    |
 # | vfio   | polaris-vfio: config, MMIO, SMC y PCIE desde Rust   | 3.3  |
 #
 # La fase vfio necesita IOMMU (VT-d/AMD-Vi activo en la BIOS) o un kernel con
@@ -45,7 +46,7 @@ cmd="${1:-}"
 # exFAT no guarda el bit de ejecución: se copian los binarios a /tmp.
 bin=/tmp/polaris-bin
 mkdir -p "$bin"
-for b in polaris-mmio polaris-vfio polaris-fwcheck; do
+for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump; do
   src="$here/$b"
   [ -f "$src" ] || src="$here/../target/x86_64-unknown-linux-musl/release/$b"
   [ -f "$src" ] || { echo "falta $b" >&2; exit 1; }
@@ -106,6 +107,7 @@ antes)
   done
   pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmware.txt"
   run fwcheck "$bin/polaris-fwcheck" "$fw"
+  run smcdump "$bin/polaris-smcdump" "$out/smc"
   echo
   echo "Siguiente: bash $here/linux-ssh.sh (sin sudo) y entrar por SSH."
   ;;

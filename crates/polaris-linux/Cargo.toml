@@ -16,6 +16,10 @@ name = "polaris-vfio"
 path = "src/bin/polaris-vfio.rs"
 
 [[bin]]
+name = "polaris-smcdump"
+path = "src/bin/polaris-smcdump.rs"
+
+[[bin]]
 name = "polaris-fwcheck"
 path = "src/bin/polaris-fwcheck.rs"
 
