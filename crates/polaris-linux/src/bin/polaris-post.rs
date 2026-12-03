@@ -49,7 +49,7 @@ use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
 use polaris_linux::gfx_sdma_firmware;
 use polaris_linux::mc_fw;
-use polaris_linux::rings::{self, RingLayout, SdmaTest};
+use polaris_linux::rings::{self, HostMem, RingLayout, SdmaTest};
 use polaris_linux::smu_load;
 use polaris_linux::vfio::{choose_window, EventFd, VfioDevice, IRQ_MSI, REGION_ROM};
 use polaris_linux::{
@@ -514,28 +514,67 @@ fn gfx_stages<M: Mmio>(
         _ => format!("gfx-E: FALLA (SDMA0 {:#x}, GFX {:#x})", e0.seen, eg.seen),
     });
 
-    // F: interrupciones al anillo IH, sin avisar al host (ENABLE_INTR apagado).
+    // F y G: el IH escribe por el bus PCIe, así que su anillo va en memoria del host
+    // mapeada por la IOMMU y con bus master. Se prepara una vez para las dos.
+    if !(e0.passed && eg.passed) {
+        summary.push("gfx-F: SALTADO (las fences de E no llegaron)".into());
+        summary.push("gfx-G: SALTADO (las fences de E no llegaron)".into());
+        paso("GFX: fin");
+        return summary;
+    }
+    paso("GFX F/G: memoria del host para el IH");
+    let iova = vfio
+        .iommu_info()
+        .ok()
+        .and_then(|i| choose_window(&i, rings::IH_HOST_BYTES))
+        .map(|w| w.start);
+    let ih_mem = match iova.map(|a| vfio.map_dma(a, rings::IH_HOST_BYTES as usize)) {
+        Some(Ok(m)) => m,
+        other => {
+            let why = match other {
+                None => "sin ventana IOVA".to_string(),
+                Some(Err(e)) => format!("MAP_DMA: {e}"),
+                Some(Ok(_)) => unreachable!(),
+            };
+            summary.push(format!("gfx-F: FALLA ({why})"));
+            summary.push("gfx-G: SALTADO".into());
+            paso("GFX: fin");
+            return summary;
+        }
+    };
+    paso("GFX F/G: bus master");
+    let cmd = vfio.set_bus_master(true);
+    let _ = writeln!(
+        text,
+        "\nIH en memoria del host: IOVA {:#x}, {} bytes; PCI COMMAND antes {cmd:?}",
+        ih_mem.iova,
+        ih_mem.len()
+    );
+
+    // F: entradas en el anillo IH, sin avisar al host (ENABLE_INTR apagado).
     mark(&mut summary, text, "F");
     paso("GFX F: interrupciones al anillo IH");
     let _ = writeln!(text, "\n== F: TRAP de SDMA0 y EOP de GFX en el anillo IH");
-    let f_ok = ih_stage(&mut card, &layout, 0, false, 0x3001, text);
+    let f_ok = ih_stage(&mut card, &layout, &ih_mem, false, 0x3001, text);
     summary.push(if f_ok {
         "gfx-F: OK (SDMA_TRAP 0xe0 y CP_EOP 0xb5 en el IH)".into()
     } else {
         "gfx-F: FALLA (ver entradas IV en gfx.txt)".into()
     });
 
-    // G: lo mismo, con MSI hacia VFIO. Necesita bus master y DMA a una página del host
-    // (la dummy page del IH y el propio mensaje MSI). No depende de F: si el IH solo
-    // escribe con ENABLE_INTR encendido, F falla pero G puede pasar.
-    if !(e0.passed && eg.passed) {
-        summary.push("gfx-G: SALTADO (las fences de E no llegaron)".into());
-    } else {
-        mark(&mut summary, text, "G");
-        paso("GFX G: MSI por VFIO");
-        let _ = writeln!(text, "\n== G: interrupción MSI entregada a VFIO");
-        summary.push(msi_stage(vfio, &mut card, &layout, text));
+    // G: lo mismo, con MSI hacia VFIO.
+    mark(&mut summary, text, "G");
+    paso("GFX G: MSI por VFIO");
+    let _ = writeln!(text, "\n== G: interrupción MSI entregada a VFIO");
+    summary.push(msi_stage(vfio, &mut card, &layout, &ih_mem, text));
+
+    paso("GFX F/G: apagar bus master y desmapear");
+    if let Ok(old) = cmd {
+        if old & 4 == 0 {
+            let _ = vfio.set_bus_master(false);
+        }
     }
+    drop(ih_mem);
     paso("GFX: fin");
     summary
 }
@@ -544,12 +583,12 @@ fn gfx_stages<M: Mmio>(
 fn ih_stage(
     card: &mut dyn Card,
     layout: &RingLayout,
-    dummy_page: u64,
+    mem: &dyn HostMem,
     interrupts: bool,
     seq: u32,
     text: &mut String,
 ) -> bool {
-    rings::ih_init(card, layout, dummy_page, interrupts, &mut |s| paso(s));
+    rings::ih_init(card, mem, interrupts, &mut |s| paso(s));
     let s0 = rings::sdma_ring_test(
         card,
         layout,
@@ -561,7 +600,7 @@ fn ih_stage(
     let sg = rings::gfx_ring_test_with(card, layout, Some((seq + 1, true)), text, &mut |s| paso(s));
     paso("IH: leer entradas");
     let mut rptr = 0;
-    let iv = rings::ih_drain(card, layout, &mut rptr, text);
+    let iv = rings::ih_drain(card, mem, &mut rptr, text);
     rings::ih_disable(card);
     let trap = iv.iter().any(|e| e.src_id == rings::SRCID_SDMA_TRAP);
     let eop = iv.iter().any(|e| e.src_id == rings::SRCID_CP_EOP);
@@ -573,11 +612,12 @@ fn ih_stage(
     s0.passed && sg.passed && trap && eop
 }
 
-/// Etapa G. Siempre deja MSI apagado, bus master como estaba y el IH detenido.
+/// Etapa G. Siempre deja MSI apagado y el IH detenido.
 fn msi_stage(
     vfio: &VfioDevice,
     card: &mut dyn Card,
     layout: &RingLayout,
+    mem: &dyn HostMem,
     text: &mut String,
 ) -> String {
     let info = vfio.irq_info(IRQ_MSI);
@@ -588,19 +628,6 @@ fn msi_stage(
     if n == 0 {
         return "gfx-G: FALLA (la tarjeta no ofrece MSI)".into();
     }
-    // Página del host para las lecturas ficticias del IH.
-    let iova = vfio
-        .iommu_info()
-        .ok()
-        .and_then(|i| choose_window(&i, 0x1000))
-        .map(|w| w.start);
-    let Some(iova) = iova else {
-        return "gfx-G: FALLA (sin ventana IOVA)".into();
-    };
-    let dummy = match vfio.map_dma(iova, 0x1000) {
-        Ok(d) => d,
-        Err(e) => return format!("gfx-G: FALLA (MAP_DMA: {e})"),
-    };
     let ev = match EventFd::new() {
         Ok(e) => e,
         Err(e) => return format!("gfx-G: FALLA (eventfd: {e})"),
@@ -609,25 +636,12 @@ fn msi_stage(
     if let Err(e) = vfio.enable_msi(&ev) {
         return format!("gfx-G: FALLA ({e})");
     }
-    paso("G: bus master");
-    let cmd = vfio.set_bus_master(true);
-    let _ = writeln!(
-        text,
-        "PCI COMMAND antes {cmd:?}, dummy page IOVA {:#x}",
-        dummy.iova
-    );
-    let ok = ih_stage(card, layout, dummy.iova, true, 0x4001, text);
+    let ok = ih_stage(card, layout, mem, true, 0x4001, text);
     paso("G: esperar el eventfd");
     let count = ev.wait(200);
     let _ = writeln!(text, "eventfd: {count:?} interrupción(es)");
-    paso("G: apagar MSI y bus master");
+    paso("G: apagar MSI");
     let _ = vfio.disable_msi();
-    if let Ok(old) = cmd {
-        if old & 4 == 0 {
-            let _ = vfio.set_bus_master(false);
-        }
-    }
-    drop(dummy);
     match count {
         Ok(n) if n > 0 && ok => format!("gfx-G: OK ({n} MSI recibida(s))"),
         Ok(n) => format!(

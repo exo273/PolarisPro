@@ -5,7 +5,9 @@
 //! WPTR (escrituras, fences, TRAP/EOP) y un IH que anota las interrupciones.
 #![cfg(test)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use polaris_atombios::atom::Card;
 use polaris_regs::{bif_5_0, gfx_8_0, gmc_8_1, oss_3_0, smu_7_1_3};
@@ -25,6 +27,8 @@ pub struct FakeGpu {
     pub toc_seen: Option<Vec<u8>>,
     /// Si el IH escribe entradas cuando un motor pide interrupción.
     pub ih_works: bool,
+    /// Memoria del host por dirección de bus (lo que el IH escribe por PCIe).
+    pub host: Rc<RefCell<BTreeMap<u64, u32>>>,
     smu_dram: u64,
     drv_dram: u64,
 }
@@ -107,17 +111,19 @@ impl FakeGpu {
         if !self.ih_works || cntl & 1 == 0 {
             return;
         }
-        let base = Self::mc_to_vram(u64::from(self.reg(o::IH_RB_BASE)) << 8);
+        // Como el hardware: el IH escribe por el bus, no por el MC.
+        let base = u64::from(self.reg(o::IH_RB_BASE)) << 8;
         let size = 4u64 << ((cntl >> 1) & 0x1f);
         let wptr = u64::from(self.reg(o::IH_RB_WPTR) & !0xf);
+        let mut host = self.host.borrow_mut();
         for (i, v) in [src_id, 0, ring_id, 0].into_iter().enumerate() {
-            self.vram.insert(base + (wptr + 4 * i as u64) % size, v);
+            host.insert(base + (wptr + 4 * i as u64) % size, v);
         }
         let new = ((wptr + 16) % size) as u32;
         self.regs.insert(o::IH_RB_WPTR, new);
         let wb = (u64::from(self.reg(o::IH_RB_WPTR_ADDR_HI)) << 32)
             | u64::from(self.reg(o::IH_RB_WPTR_ADDR_LO));
-        self.vram.insert(Self::mc_to_vram(wb), new);
+        host.insert(wb, new);
     }
 
     /// SDMA0/1: ejecuta WRITE_LINEAR, FENCE y TRAP entre RPTR y el nuevo WPTR.
@@ -221,6 +227,42 @@ impl FakeGpu {
             };
         }
         self.regs.insert(g::CP_RB0_RPTR, rptr as u32);
+    }
+}
+
+/// Memoria del host simulada, compartida con [`FakeGpu::host`].
+pub struct FakeHost {
+    map: Rc<RefCell<BTreeMap<u64, u32>>>,
+    bus: u64,
+    len: usize,
+}
+
+impl crate::rings::HostMem for FakeHost {
+    fn bus_addr(&self) -> u64 {
+        self.bus
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn read32(&self, off: usize) -> u32 {
+        self.map
+            .borrow()
+            .get(&(self.bus + off as u64))
+            .copied()
+            .unwrap_or(0)
+    }
+    fn write32(&self, off: usize, v: u32) {
+        self.map.borrow_mut().insert(self.bus + off as u64, v);
+    }
+}
+
+impl FakeGpu {
+    pub fn host_mem(&self, bus: u64, len: usize) -> FakeHost {
+        FakeHost {
+            map: self.host.clone(),
+            bus,
+            len,
+        }
     }
 }
 

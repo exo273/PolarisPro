@@ -138,3 +138,22 @@ pasaron las fences de E aunque F falle (puede que el IH solo escriba con
 Probado offline con la GPU simulada: registros y anillo propios de SDMA1, fences de
 los dos motores, entradas IV decodificadas como `tonga_ih_decode_iv`, IH sin
 respuesta reportado sin abortar, y que los rangos de VRAM no se solapan.
+
+## Resultado D-G (corrida `20261203-225845`)
+
+- **D, E:** pasan. SDMA1 escribe desde su anillo; las fences de SDMA0 (`0x1001`) y
+  GFX (`0x2001`) aparecen en VRAM. El writeback de RPTR del CP sí llega (`0x100`); el
+  0 de la corrida anterior era del primer arranque del CP, antes de esa escritura.
+- **F, G:** las fences y el TRAP/EOP funcionan, pero ninguna entrada llegó a leerse
+  del anillo IH. El registro `IH_RB_WPTR` sí avanzó (`0x30`, tres entradas) y la
+  IOMMU registró `DMA Write ... fault addr 0xf408005000 / 0xf408002000, PTE Write
+  access is not set`: el IH escribe **por el bus PCIe, no por el MC**, así que la
+  dirección MC de la VRAM le llegó a la IOMMU como si fuera del host. amdgpu pone el
+  anillo IH en memoria del host (`amdgpu_ih_ring_init(..., use_bus_addr = true)`).
+- **G** igualmente recibió **3 MSI** en el eventfd: las interrupciones sí llegan a
+  VFIO.
+
+Corrección: el anillo IH, su WPTR y la página de lecturas ficticias van en 72 KiB
+de memoria del host mapeada por la IOMMU (dirección de bus = IOVA), con bus master
+encendido para F y G. La GPU simulada ahora escribe el IH en un espacio aparte del de
+la VRAM, como el hardware.
