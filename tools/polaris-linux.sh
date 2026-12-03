@@ -1,0 +1,390 @@
+#!/bin/bash
+# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+#
+# Todas las pruebas de Linux en una sola orden, sin SSH. En el CachyOS live, en una
+# terminal, desde la carpeta polaris del USB:
+#
+#     sudo bash polaris-linux.sh                 # corre todo y reinicia al terminar
+#     sudo bash polaris-linux.sh --sin-reiniciar # igual, pero no reinicia
+#     sudo bash polaris-linux.sh --sin-vfio      # solo las pruebas con amdgpu
+#
+# Qué hace, en orden:
+#
+# | paso | qué                                                  | fase |
+# |------|------------------------------------------------------|------|
+# | 0    | instala lo que falte (pacman), anota el sistema      |      |
+# | 1    | collect: VBIOS, PowerPlay, DPM, memoria, PCIe        | 2, 4 |
+# | 2    | polaris-mmio: registros por Rust contra amdgpu       | 3.1, 3.2 |
+# | 3    | polaris-fwcheck: firmware que elige Rust vs amdgpu   | 3.5  |
+# | 4    | polaris-smcdump: tablas que amdgpu dejó en el SMC    | 4    |
+# | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
+# | 6    | guarda el resumen y reinicia                         |      |
+#
+# El paso 5 apaga la pantalla. Por eso el script se relanza como servicio de systemd:
+# sigue corriendo aunque se cierre el escritorio, y no hace falta SSH. Si no hay IOMMU
+# (VT-d + intel_iommu=on), el paso 5 se salta sin tocar la pantalla.
+#
+# Si algo se cuelga:
+# - cada prueba tiene tiempo límite;
+# - un reloj general reinicia la máquina pasados POLARIS_LIMITE segundos (900);
+# - durante VFIO, un cuelgue del kernel hace panic y reinicio en 10 s.
+# Cada paso se anota en el USB y se baja al disco antes de darlo.
+#
+# Los resultados quedan en resultados/<fecha>/ junto al script (resumen.txt, una
+# línea por prueba). En el Mac: scripts/revisar-linux.sh.
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+self="$here/$(basename "$0")"
+unit=polaris-linux
+reiniciar=1
+vfio=1
+for a in "$@"; do
+  case "$a" in
+  --sin-reiniciar) reiniciar=0 ;;
+  --sin-vfio) vfio=0 ;;
+  -h | --help) sed -n '4,32p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "opción desconocida: $a" >&2; exit 2 ;;
+  esac
+done
+
+[ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
+
+POLARIS_IDS=" 67c0 67c1 67c2 67c4 67c7 67c8 67c9 67ca 67cc 67cf 67d0 67d4 67df 6fdf \
+67e0 67e1 67e3 67e7 67e8 67e9 67eb 67ef 67ff \
+6980 6981 6985 6986 6987 698f 6995 6997 699f 694c 694e 694f "
+
+# Polaris presentes (BDF), con o sin driver.
+polaris_gpus() {
+  local dev id
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor")" = 0x1002 ] || continue
+    id="$(sed 's/^0x//' "$dev/device")"
+    case "$POLARIS_IDS" in *" $id "*) basename "$dev" ;; esac
+  done
+}
+driver_of() { basename "$(readlink -f "/sys/bus/pci/devices/$1/driver" 2>/dev/null)" 2>/dev/null || echo ninguno; }
+# Funciones del mismo slot (GPU .0 y audio HDMI .1).
+funcs_of() { local f; for f in /sys/bus/pci/devices/"${1%.*}".*; do basename "$f"; done; }
+iommu_on() { [ -n "$(ls -A /sys/kernel/iommu_groups 2>/dev/null)" ]; }
+
+# ---------------------------------------------------------------------------
+# Lanzador: comprueba lo básico con el usuario delante y se relanza como servicio.
+# ---------------------------------------------------------------------------
+if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
+  [ -n "$(polaris_gpus)" ] || { echo "No encontré ninguna Polaris" >&2; exit 1; }
+  grep -q '^amdgpu ' /proc/modules || { echo "amdgpu no está cargado: arranca el live normal" >&2; exit 1; }
+  systemctl is-active --quiet "$unit" && { echo "Ya está corriendo ($unit)" >&2; exit 1; }
+  systemctl reset-failed "$unit" 2>/dev/null || true
+  # Un bind del USB que no depende de la sesión gráfica: si al cerrar el escritorio se
+  # desmonta /run/media/..., los resultados se siguen escribiendo.
+  usb=/mnt/polaris-usb
+  if [ "$here" != "$usb" ]; then
+    mkdir -p "$usb"
+    mountpoint -q "$usb" && umount "$usb"
+    mount --bind "$here" "$usb" || { echo "no pude montar $here en $usb" >&2; exit 1; }
+  fi
+  systemd-run --unit="$unit" --collect --quiet \
+    --setenv=POLARIS_INTERNO=1 --setenv=POLARIS_ORIGEN="$here" \
+    --setenv=POLARIS_LIMITE="${POLARIS_LIMITE:-900}" \
+    bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
+  echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
+  [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
+  [ "$reiniciar" = 1 ] && echo "Al terminar, reinicia solo."
+  echo "Ctrl+C solo deja de mostrar el avance; las pruebas siguen."
+  echo
+  exec journalctl -fu "$unit" -o cat
+fi
+
+# ---------------------------------------------------------------------------
+# Servicio.
+# ---------------------------------------------------------------------------
+export LC_ALL=C.UTF-8
+limite="${POLARIS_LIMITE:-900}"
+mkdir -p "$here/resultados"
+out="$here/resultados/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$out"
+# exFAT no tiene symlinks: la última carpeta va por nombre, relativa al USB.
+echo "resultados/$(basename "$out")" > "$here/resultados/ultimo.txt"
+exec > >(tee -a "$out/registro.txt") 2>&1
+resumen="$out/resumen.txt"
+
+nota() { echo "$*" | tee -a "$resumen"; sync; }
+
+# Reinicio con rescate: si systemctl no logra reiniciar en 60 s (un proceso colgado en
+# el driver), SysRq: sync, remontar solo lectura, reinicio inmediato.
+reiniciar_ya() {
+  sync
+  echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+  systemctl reboot --no-block 2>/dev/null || true
+  sleep 60
+  echo s > /proc/sysrq-trigger; sleep 2
+  echo u > /proc/sysrq-trigger; sleep 2
+  echo b > /proc/sysrq-trigger
+}
+
+# Reloj general: pase lo que pase, a los $limite segundos se reinicia (o se avisa).
+(
+  sleep "$limite"
+  echo "LÍMITE TOTAL: pasaron $limite s y el script no terminó" >> "$resumen"
+  sync
+  [ "$reiniciar" = 1 ] && reiniciar_ya
+) &
+reloj=$!
+
+# run <nombre> <segundos> <orden...>: guarda la salida y anota OK/FALLA. Anota el
+# inicio antes de correr, así una prueba colgada deja rastro. La orden puede ser una
+# función de este script: corre en un bash aparte (export -f) para que `timeout` la
+# pueda cortar.
+run() {
+  local name="$1" secs="$2"; shift 2
+  local file="$out/$name.txt"
+  echo "===== $name"
+  echo "$name: empieza $(date +%H:%M:%S)" >> "$resumen"
+  sync
+  timeout -k 5 "$secs" bash -c '"$@"' _ "$@" 2>&1 | tee "$file"
+  local rc="${PIPESTATUS[0]}"
+  local verdict=OK
+  [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then verdict="FALLA (pasó el límite de $secs s)"; fi
+  nota "$name: $verdict"
+  return "$rc"
+}
+
+# ---- 0. Sistema y dependencias -------------------------------------------------
+echo "== Polaris: pruebas de Linux -> $out"
+{
+  uname -a
+  date
+  echo "cmdline: $(cat /proc/cmdline)"
+  grep -m1 'model name' /proc/cpuinfo
+  if iommu_on; then echo "IOMMU: activo"; else echo "IOMMU: apagado"; fi
+  echo "origen: ${POLARIS_ORIGEN:-$here}"
+} > "$out/sistema.txt"
+cat "$out/sistema.txt"
+
+# Orden -> paquete de Arch/CachyOS.
+faltan=()
+for par in lspci:pciutils zstd:zstd xz:xz timeout:coreutils sha256sum:coreutils; do
+  command -v "${par%%:*}" >/dev/null || faltan+=("${par#*:}")
+done
+if [ "${#faltan[@]}" -gt 0 ]; then
+  echo "Instalo: ${faltan[*]}"
+  if pacman -Sy --needed --noconfirm "${faltan[@]}" > "$out/pacman.txt" 2>&1; then
+    nota "dependencias: instaladas (${faltan[*]})"
+  else
+    nota "dependencias: FALLA al instalar ${faltan[*]} (¿sin red?); sigo con lo que hay"
+  fi
+fi
+pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmware.txt"
+
+# exFAT no guarda el bit de ejecución: los binarios van a /tmp.
+bin=/tmp/polaris-bin
+mkdir -p "$bin"
+for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump; do
+  src="$here/$b"
+  # Desde el repo (tools/), los binarios están en target/.
+  [ -f "$src" ] || src="${POLARIS_ORIGEN:-$here}/../target/x86_64-unknown-linux-musl/release/$b"
+  if [ -f "$src" ]; then
+    cp "$src" "$bin/$b" && chmod +x "$bin/$b"
+  else
+    nota "falta $b: no se puede correr su prueba"
+  fi
+done
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+# ---- 1. collect ----------------------------------------------------------------
+# Lo que amdgpu ve de cada Polaris. Solo lee; lo único que escribe es el interruptor
+# sysfs `rom` (1 para leer la ROM, 0 al terminar), como pide el kernel.
+# Registros: offset en dwords (polaris-regs) y nombre.
+REGS="a80:MC_SEQ_MISC0 5cd:BIOS_SCRATCH_4 2004:GRBM_STATUS"
+
+# "Speed 8GT/s, Width x16" -> "3,16" (generación, carriles).
+lnk() {
+  sed -n "s/.*$1:.*Speed \([0-9.]*\)GT\/s.*Width x\([0-9]*\).*/\1 \2/p" | head -n1 |
+    while read -r s w; do
+      case "$s" in 2.5) g=1 ;; 5) g=2 ;; 8) g=3 ;; 16) g=4 ;; 32) g=5 ;; *) g=0 ;; esac
+      echo "$g,$w"
+    done
+}
+
+collect() {
+  local dest="$1" found=0 dev id bdf sub d facts dri n r dword name val c port pa
+  mkdir -p "$dest"
+  for bdf in $(polaris_gpus); do
+    dev="/sys/bus/pci/devices/$bdf"
+    id="$(sed 's/^0x//' "$dev/device")"
+    [ "$(driver_of "$bdf")" = amdgpu ] || { echo "$bdf: no usa amdgpu; salto"; continue; }
+    found=$((found + 1))
+    sub="$(sed 's/^0x//' "$dev/subsystem_vendor"):$(sed 's/^0x//' "$dev/subsystem_device")"
+    d="$dest/${bdf//:/-}_${id}_${sub/:/-}"
+    mkdir -p "$d"
+    echo "== $bdf (1002:$id, subsistema $sub) -> $d"
+    facts="$d/facts.txt"
+    {
+      echo "bdf=$bdf"
+      echo "device=$id"
+      echo "subsystem=$sub"
+      echo "revision=$(sed 's/^0x//' "$dev/revision")"
+      echo "kernel=$(uname -r)"
+    } > "$facts"
+
+    echo 1 > "$dev/rom" && cat "$dev/rom" > "$d/vbios.rom"
+    echo 0 > "$dev/rom"
+
+    for f in pp_table pp_dpm_sclk pp_dpm_mclk pp_dpm_pcie mem_info_vram_total mem_info_vram_vendor; do
+      [ -r "$dev/$f" ] && cat "$dev/$f" > "$d/$f" 2>/dev/null
+    done
+
+    # La carpeta debugfs de esta tarjeta es la que nombra su BDF.
+    dri=""
+    for n in /sys/kernel/debug/dri/*/name; do
+      grep -q "$bdf" "$n" 2>/dev/null && { dri="$(dirname "$n")"; break; }
+    done
+    if [ -n "$dri" ] && [ -r "$dri/amdgpu_regs" ]; then
+      for r in $REGS; do
+        dword="${r%%:*}"; name="${r#*:}"
+        val="$(dd if="$dri/amdgpu_regs" bs=4 skip=$((16#$dword)) count=1 2>/dev/null | od -An -tx4 | tr -d ' ')"
+        echo "reg.$name=0x$val" >> "$facts"
+      done
+    else
+      echo "  (sin debugfs amdgpu_regs; no leo registros)"
+    fi
+
+    for c in "$dev"/drm/card*/card*-*; do
+      [ -e "$c" ] || continue
+      name="$(basename "$c")"
+      echo "connector=${name#card*-} status=$(cat "$c/status")" >> "$facts"
+    done
+
+    dmesg | grep -iE "amdgpu.*($bdf|VRAM|vram|GDDR)" > "$d/dmesg.txt" || true
+    lspci -nn -vvv -s "$bdf" > "$d/lspci.txt" 2>/dev/null || true
+    # El puerto de arriba: amdgpu recorta generación y carriles a lo que este soporta.
+    port="$(basename "$(dirname "$(readlink -f "$dev")")")"
+    lspci -nn -vvv -s "$port" > "$d/lspci-puerto.txt" 2>/dev/null || true
+    # amdgpu_device_partner_bandwidth: en CPU Intel (y Ryzen 2000, familia 0x17
+    # modelo 8) no confía en el cambio dinámico de velocidad y toma el enlace actual
+    # en vez de lo que soporta el puerto.
+    if grep -q GenuineIntel /proc/cpuinfo ||
+      { grep -q AuthenticAMD /proc/cpuinfo &&
+        grep -qx 'cpu family.*: 23' /proc/cpuinfo && grep -qx 'model.*: 8' /proc/cpuinfo; }; then
+      pa="$(lnk LnkSta < "$d/lspci.txt")"
+    else
+      pa="$(lnk LnkCap < "$d/lspci-puerto.txt")"
+    fi
+    {
+      echo "gpu_cap=$(lnk LnkCap < "$d/lspci.txt")"
+      echo "gpu_sta=$(lnk LnkSta < "$d/lspci.txt")"
+      echo "puerto=$port"
+      echo "puerto_cap=$(lnk LnkCap < "$d/lspci-puerto.txt")"
+      echo "puerto_amdgpu=$pa"
+    } > "$d/pcie.txt"
+    cat "$d/pcie.txt" >> "$facts"
+    (cd "$d" && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)
+    cat "$facts"
+  done
+  [ "$found" -gt 0 ] || { echo "No encontré ninguna Polaris con amdgpu" >&2; return 1; }
+  echo "Listo: $found tarjeta(s) en $dest"
+}
+
+export POLARIS_IDS REGS
+export -f polaris_gpus driver_of funcs_of iommu_on lnk collect
+
+if grep -q '^amdgpu ' /proc/modules; then
+  run collect 120 collect "$out/collect"
+  run mmio 60 "$bin/polaris-mmio" --save "$out/esperados.txt"
+  fw=/tmp/polaris-fw
+  rm -rf "$fw" && mkdir -p "$fw"
+  for f in /lib/firmware/amdgpu/polaris* /lib/firmware/amdgpu/vegam*; do
+    [ -e "$f" ] || continue
+    n="$(basename "$f")"
+    case "$n" in
+    *.zst) zstd -qdc "$f" > "$fw/${n%.zst}" ;;
+    *.xz) xz -dc "$f" > "$fw/${n%.xz}" ;;
+    *) cp "$f" "$fw/$n" ;;
+    esac
+  done
+  run fwcheck 60 "$bin/polaris-fwcheck" "$fw"
+  run smcdump 120 "$bin/polaris-smcdump" "$out/smc"
+else
+  nota "amdgpu: NO CARGADO; salto collect, mmio, fwcheck y smcdump"
+fi
+
+# ---- 5. VFIO -------------------------------------------------------------------
+# Deja VFIO listo o dice por qué no se puede. Va antes de tocar la GPU: si falla, la
+# pantalla y amdgpu siguen intactos.
+vfio_param=/sys/module/vfio/parameters/enable_unsafe_noiommu_mode
+vfio_ready() {
+  if iommu_on; then
+    echo "IOMMU activo"
+    modprobe vfio && modprobe vfio_iommu_type1 2>/dev/null
+  else
+    echo "Sin IOMMU (no hay /sys/kernel/iommu_groups)"
+    modprobe vfio enable_unsafe_noiommu_mode=1 2>/dev/null || modprobe vfio 2>/dev/null || true
+    if [ ! -e "$vfio_param" ] || ! echo Y > "$vfio_param" 2>/dev/null; then
+      echo "Este kernel no trae VFIO sin IOMMU (CONFIG_VFIO_NOIOMMU)."
+      echo "Hace falta VT-d en la BIOS y intel_iommu=on (ya está en el menú de Ventoy)."
+      return 1
+    fi
+    echo "VFIO sin IOMMU (solo registros, sin DMA)"
+  fi
+  modprobe vfio-pci
+}
+
+vfio_bind() {
+  local g f p
+  systemctl stop display-manager 2>/dev/null || true
+  for v in /sys/class/vtconsole/vtcon*; do
+    grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+  done
+  for g in $(polaris_gpus); do
+    for f in $(funcs_of "$g"); do
+      p="/sys/bus/pci/devices/$f"
+      [ "$(driver_of "$f")" = vfio-pci ] && { echo "$f -> vfio-pci (ya estaba)"; continue; }
+      # Sin reset: vfio-pci resetea al abrir y cerrar si puede, y eso borraría el POST
+      # contra el que se compara.
+      [ -w "$p/reset_method" ] && echo > "$p/reset_method" 2>/dev/null
+      [ -e "$p/driver" ] && echo "$f" > "$p/driver/unbind" 2>/dev/null
+      echo vfio-pci > "$p/driver_override" 2>/dev/null
+      echo "$f" > /sys/bus/pci/drivers_probe 2>/dev/null
+      [ "$(driver_of "$f")" = vfio-pci ] || { echo "ERROR: $f quedó en $(driver_of "$f")"; return 1; }
+      echo "$f -> vfio-pci (grupo $(basename "$(readlink -f "$p/iommu_group" 2>/dev/null)"))"
+    done
+  done
+}
+
+export vfio_param
+export -f vfio_ready vfio_bind
+
+if [ "$vfio" = 0 ]; then
+  nota "vfio: SALTADO (--sin-vfio)"
+elif [ ! -s "$out/esperados.txt" ]; then
+  nota "vfio: SALTADO (no hay esperados.txt de mmio para comparar)"
+elif ! run vfio-preparar 60 vfio_ready; then
+  nota "vfio: NO EJECUTADO (VFIO no disponible; la pantalla no se tocó)"
+else
+  # Si el kernel se cuelga leyendo la GPU: panic y reinicio a los 10 s.
+  sysctl -q -w kernel.panic=10 kernel.softlockup_panic=1 kernel.hung_task_panic=1 \
+    kernel.hung_task_timeout_secs=120 2>/dev/null || true
+  nota "vfio: la pantalla se apaga ahora ($(date +%H:%M:%S))"
+  if run vfio-bind 60 vfio_bind; then
+    run vfio 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" --pasos "$out/vfio-pasos.txt"
+  else
+    nota "vfio: NO EJECUTADO (el bind falló)"
+  fi
+  dmesg | tail -n 120 > "$out/dmesg-vfio.txt"
+fi
+
+# ---- 6. Fin ----------------------------------------------------------------------
+kill "$reloj" 2>/dev/null
+echo
+echo "== resumen ($out)"
+cat "$resumen"
+sync
+if [ "$reiniciar" = 1 ]; then
+  nota "fin: reinicio $(date +%H:%M:%S)"
+  sleep 5
+  reiniciar_ya
+else
+  nota "fin: sin reiniciar $(date +%H:%M:%S)"
+fi
