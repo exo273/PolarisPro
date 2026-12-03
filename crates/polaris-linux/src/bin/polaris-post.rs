@@ -3,7 +3,7 @@
 //! VFIO (amdgpu fuera).
 //!
 //!     sudo ./polaris-post --ensayo <dir-salida> [--pasos <archivo>]
-//!     sudo ./polaris-post --real <dir-salida> --expect esperados.txt [--pasos <archivo>]
+//!     sudo ./polaris-post --real <dir-salida> --expect esperados.txt [--mc-fw <dir>] [--pasos <archivo>]
 //!
 //! **Ensayo**: el intérprete lee los registros reales, pero ninguna escritura llega a la
 //! tarjeta (quedan en una capa encima; ver `atom_card`). Lo único que se escribe son los
@@ -19,6 +19,12 @@
 //!   página al final de la memoria, y la deja como estaba;
 //! - que el SMC volvió a correr (su cabecera y la temperatura).
 //!
+//! Con `--mc-fw <dir>` (fase 3.5), después del POST real carga el firmware del MC que
+//! elige `polaris_firmware::plan` para esta tarjeta, como
+//! `gmc_v8_0_polaris_mc_load_microcode`: primero en ensayo (debe escribir lo esperado y
+//! nada fuera de los registros del MC), luego de verdad, y espera el entrenamiento de la
+//! memoria. Con el firmware cargado, `MC_SEQ_MISC0` ya debe ser igual al de amdgpu.
+//!
 //! Guarda en `<dir>/<bdf>/`: `post-resumen.txt`, `post-escrituras.txt` (en ensayo:
 //! registro, valor actual, valor que escribiría), `post-accesos.txt` (los primeros
 //! accesos) y, en real, `post-comprobacion.txt`.
@@ -29,7 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use polaris_atombios::atom::{ExecError, Interpreter};
+use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
+use polaris_linux::mc_fw;
 use polaris_linux::vfio::{VfioDevice, REGION_ROM};
 use polaris_linux::{
     ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
@@ -114,6 +122,7 @@ fn vram_access<M: Mmio>(
 fn verify<M: Mmio>(
     w: &RegisterWindow<'_, M>,
     expected: &[(String, u32)],
+    mc_loaded: bool,
     text: &mut String,
 ) -> u32 {
     let mut failed = 0;
@@ -134,7 +143,7 @@ fn verify<M: Mmio>(
     let want = |name: &str| expected.iter().find(|(n, _)| n == name).map(|e| e.1);
     for r in REGS.iter().filter(|r| r.stable) {
         let ours = w.read(byte_offset(r.dword)).ok();
-        let ignore = if r.name == "MC_SEQ_MISC0" {
+        let ignore = if r.name == "MC_SEQ_MISC0" && !mc_loaded {
             MC_SEQ_MISC0_MC_FW_BIT
         } else {
             0
@@ -215,11 +224,98 @@ fn verify<M: Mmio>(
     failed
 }
 
+/// El firmware del MC de esta tarjeta, como lo elige amdgpu (`gmc_v8_0_init_microcode`).
+/// Polaris12 sin kicker necesita leer un registro: no está soportado aquí.
+fn mc_firmware(dev: &PciDevice, dir: &Path) -> Result<(String, Vec<u8>), String> {
+    let p = plan(dev.device, dev.revision).ok_or("sin plan de firmware para esta tarjeta")?;
+    let r = p
+        .iter()
+        .flatten()
+        .find(|r| r.kind == Kind::Mc)
+        .ok_or("esta tarjeta no carga firmware de MC")?;
+    if r.suffixes.len() != 1 {
+        return Err("Polaris12 sin kicker: el MC depende de un registro (no soportado)".into());
+    }
+    let name = format!("{}_{}", r.chip, r.suffixes[0]);
+    let data = std::fs::read(dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+    Ok((name, data))
+}
+
+/// Registros que la carga del MC puede tocar.
+fn mc_register(reg: u32) -> bool {
+    use polaris_regs::gmc_8_1::mm;
+    [
+        mm::MC_SEQ_MISC0,
+        mm::MC_SEQ_IO_DEBUG_INDEX,
+        mm::MC_SEQ_IO_DEBUG_DATA,
+        mm::MC_SEQ_SUP_CNTL,
+        mm::MC_SEQ_SUP_PGM,
+    ]
+    .contains(&reg)
+}
+
+/// Fase 3.5: el firmware del MC, primero en ensayo y luego de verdad.
+fn load_mc<M: Mmio>(
+    w: &RegisterWindow<'_, M>,
+    bar_len: u32,
+    name: &str,
+    data: &[u8],
+    text: &mut String,
+) -> Result<mc_fw::McReport, String> {
+    let fw = Firmware::parse(Kind::Mc, data).map_err(|e| format!("{name}: {e:?}"))?;
+    let _ = writeln!(
+        text,
+        "firmware {name}: versión {:#010x}, {} bytes de microcódigo",
+        fw.common.ucode_version, fw.common.ucode_size_bytes
+    );
+
+    paso("MC: ensayo de la carga");
+    let mut dry = MmioCard::new(w, bar_len, true);
+    dry.log_limit = 0;
+    let r = mc_fw::load(&mut dry, &fw).map_err(|e| format!("{e:?}"))?;
+    let stray: Vec<u32> = dry
+        .shadow()
+        .keys()
+        .copied()
+        .filter(|&r| !mc_register(r))
+        .collect();
+    let _ = writeln!(
+        text,
+        "ensayo: {} pares io_debug, {} dwords, {} escrituras, MC_SEQ_MISC0 {:#010x}",
+        r.io_pairs, r.ucode_dwords, dry.writes, r.misc0_before
+    );
+    if !stray.is_empty() || dry.errors != 0 || !dry.smc_shadow().is_empty() {
+        return Err(format!(
+            "el ensayo tocó registros fuera del MC {stray:x?} o tuvo {} errores",
+            dry.errors
+        ));
+    }
+
+    paso("MC: carga REAL del firmware");
+    let mut card = MmioCard::new(w, bar_len, false);
+    card.log_limit = 0;
+    let started = std::time::Instant::now();
+    let r = mc_fw::load(&mut card, &fw).map_err(|e| format!("{e:?}"))?;
+    let _ = writeln!(
+        text,
+        "real: {} escrituras, {:.1} ms; MC_SEQ_MISC0 {:#010x} -> {:#010x}; entrenamiento {} ({} us)",
+        card.writes,
+        started.elapsed().as_secs_f32() * 1000.0,
+        r.misc0_before,
+        r.misc0_after,
+        if r.trained { "hecho" } else { "NO terminó" },
+        r.waited_us
+    );
+    paso("MC: carga terminada");
+    Ok(r)
+}
+
 fn run(
     dev: &PciDevice,
     out: &Path,
     mode: Mode,
     expected: &[(String, u32)],
+    mc_dir: Option<&Path>,
 ) -> Result<bool, String> {
     paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}")))
@@ -313,9 +409,30 @@ fn run(
         Mode::DryRun => matches!(result, Ok(()) | Err(ExecError::TooManyOps(_))),
     };
     let mut verified = String::new();
+    let mut mc_loaded = false;
+    if mode == Mode::Real && ok {
+        if let Some(dir) = mc_dir {
+            let mut mc_text = String::new();
+            let r = mc_firmware(dev, dir).and_then(|(name, data)| {
+                load_mc(&window, bar.len() as u32, &name, &data, &mut mc_text)
+            });
+            match r {
+                Ok(r) => {
+                    mc_loaded = true;
+                    ok &= r.trained;
+                }
+                Err(e) => {
+                    let _ = writeln!(mc_text, "ERROR: {e}");
+                    ok = false;
+                }
+            }
+            print!("{mc_text}");
+            std::fs::write(out.join("mc-firmware.txt"), &mc_text).map_err(|e| e.to_string())?;
+        }
+    }
     if mode == Mode::Real {
         paso("comprobar después del POST");
-        let failed = verify(&window, expected, &mut verified);
+        let failed = verify(&window, expected, mc_loaded, &mut verified);
         let _ = writeln!(verified, "\n{failed} comprobación(es) fallaron");
         ok &= failed == 0;
         print!("{verified}");
@@ -436,7 +553,14 @@ fn main() {
             failed += 1;
             continue;
         }
-        match run(dev, &out, mode, &parse_expected(&expected_text, &dev.bdf)) {
+        let mc_dir = arg("--mc-fw").map(PathBuf::from);
+        match run(
+            dev,
+            &out,
+            mode,
+            &parse_expected(&expected_text, &dev.bdf),
+            mc_dir.as_deref(),
+        ) {
             Ok(true) => {}
             Ok(false) => failed += 1,
             Err(e) => {
@@ -530,5 +654,38 @@ mod tests {
         scratch_regs_init(&w).unwrap();
         assert_eq!(w.read(s2), Ok(0x1));
         assert_eq!(w.read(s6), Ok(0x2000_0001));
+    }
+
+    #[test]
+    fn mc_firmware_like_amdgpu() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/firmware/amdgpu"
+        ));
+        if !dir.exists() {
+            return;
+        }
+        let dev = |device, revision| PciDevice {
+            path: PathBuf::new(),
+            bdf: "0000:02:00.0".into(),
+            device,
+            revision,
+            driver: None,
+        };
+        // RX 580 rev e7 (P20): polaris10_mc.bin, igual que fwcheck en el live.
+        let (name, data) = mc_firmware(&dev(0x67df, 0xe7), dir).unwrap();
+        assert_eq!(name, "polaris10_mc.bin");
+        let mut text = String::new();
+        // Contra el BAR simulado: el ensayo pasa y la carga real espera los 100 ms.
+        let f = Fake::default();
+        let w = RegisterWindow::new(&f, 0x4_0000);
+        let r = load_mc(&w, 0x4_0000, &name, &data, &mut text).unwrap();
+        assert!(!r.trained);
+        assert!(text.contains("24 pares io_debug, 8071 dwords"), "{text}");
+        // P30 (rev e1) usa k_mc.
+        assert_eq!(
+            mc_firmware(&dev(0x67df, 0xe1), dir).unwrap().0,
+            "polaris10_k_mc.bin"
+        );
     }
 }

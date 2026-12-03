@@ -20,11 +20,12 @@
 # | 4    | polaris-smcdump: tablas del SMC, fusibles y registros | 4    |
 # | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
-# | 7    | polaris-post --real: el POST de verdad, y comprobar   | 3.4  |
+# | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
-# resetea al cerrarla) y el ensayo no tuvo errores de acceso. Si se cuelga, el PC se
+# resetea al cerrarla) y el ensayo no tuvo errores de acceso. Después del POST carga el
+# firmware del MC (el de linux-firmware del live), primero en ensayo y luego real. Si se cuelga, el PC se
 # reinicia solo; al reiniciar, la BIOS del PC vuelve a hacer el POST.
 #
 # El paso 5 apaga la pantalla. Por eso el script se relanza como servicio de systemd:
@@ -424,8 +425,10 @@ else
         nota "post-real: SALTADO (la tarjeta ya tiene POST)"
       else
         nota "post-real: escribe en la GPU ahora ($(date +%H:%M:%S))"
+        mc_fw=()
+        [ -d /tmp/polaris-fw ] && mc_fw=(--mc-fw /tmp/polaris-fw)
         run post-real 120 "$bin/polaris-post" --real "$out/post-real" \
-          --expect "$out/esperados.txt" --pasos "$out/post-real-pasos.txt"
+          --expect "$out/esperados.txt" "${mc_fw[@]}" --pasos "$out/post-real-pasos.txt"
       fi
     else
       nota "post: SALTADO (polaris-vfio no terminó bien)"

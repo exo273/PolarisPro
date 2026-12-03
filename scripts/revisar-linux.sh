@@ -84,6 +84,8 @@ for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
   [ -f "$f" ] || continue
   echo "---- $(basename "$(dirname "$(dirname "$f")")") ($(basename "$(dirname "$f")"))"
   cat "$f"
+  m="$(dirname "$f")/mc-firmware.txt"
+  [ -f "$m" ] && { echo "-- firmware del MC"; cat "$m"; }
   c="$(dirname "$f")/post-comprobacion.txt"
   if [ -f "$c" ]; then
     cat "$c"
