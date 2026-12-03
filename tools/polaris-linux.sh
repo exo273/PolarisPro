@@ -19,6 +19,7 @@
 # | 3    | polaris-fwcheck: firmware que elige Rust vs amdgpu   | 3.5  |
 # | 4    | polaris-smcdump: tablas del SMC, fusibles y registros | 4    |
 # | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
+# | 5b   | polaris-dma: IOMMU, mapear/desmapear 64 KiB (sin GPU) | 3.6 previo |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 8    | guarda el resumen y reinicia                         |      |
@@ -191,7 +192,7 @@ pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmwar
 # exFAT no guarda el bit de ejecución: los binarios van a /tmp.
 bin=/tmp/polaris-bin
 mkdir -p "$bin"
-for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post; do
+for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post polaris-dma; do
   src="$here/$b"
   # Desde el repo (tools/), los binarios están en target/.
   [ -f "$src" ] || src="${POLARIS_ORIGEN:-$here}/../target/x86_64-unknown-linux-musl/release/$b"
@@ -414,6 +415,8 @@ else
   nota "vfio: la pantalla se apaga ahora ($(date +%H:%M:%S))"
   if run vfio-bind 60 vfio_bind; then
     if run vfio 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" --pasos "$out/vfio-pasos.txt"; then
+      # Solo IOMMU y memoria del host: ningún registro ni motor de la GPU.
+      run dma 60 "$bin/polaris-dma" --pasos "$out/dma-pasos.txt"
       # Solo si VFIO leyó bien: el intérprete lee la tarjeta real y no le escribe nada.
       run post 120 "$bin/polaris-post" --ensayo "$out/post" --pasos "$out/post-pasos.txt"
       ens="$(cat "$out"/post/*/post-resumen.txt 2>/dev/null)"

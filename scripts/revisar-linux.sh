@@ -94,5 +94,13 @@ for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
   echo
 done
 
+# Paso previo a 3.6: mapeo DMA por la IOMMU, sin la GPU.
+if [ -f "$dir/dma.txt" ]; then
+  echo "---- DMA host/IOMMU (polaris-dma)"
+  cat "$dir/dma.txt"
+  grep -q "DMA host/IOMMU: OK" "$dir/dma.txt" || fallas=$((fallas + 1))
+  echo
+fi
+
 echo "== $fallas comparación(es) con diferencias"
 exit $((fallas > 0))

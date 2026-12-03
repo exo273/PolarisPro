@@ -74,9 +74,10 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 
 **Primer paso offline:** `polaris_linux::gfx_sdma_firmware::prepare` selecciona y valida
 las ocho imágenes GFX/SDMA de Polaris10, con fallback `_2` cuando corresponde.
-`polaris_linux::dma_layout::DmaLayout` reserva rangos IOVA alineados sin mapearlos
-todavía en VFIO. Se probaron con los archivos reales de `target/firmware/` y casos
-de límites. No se habilita ningún motor ni se envía ningún paquete. El orden y los
+`polaris_linux::dma_layout::DmaLayout` reserva rangos IOVA alineados y `polaris-dma`
+los mapea por la IOMMU (paso 5b del live, todavía sin ejecutar). Las pruebas offline
+usan los archivos reales de `target/firmware/` y casos de límites. No se habilita
+ningún motor ni se envía ningún paquete. El orden y los
 requisitos para el hardware están en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).
 
 Lo siguiente es preparar y probar la inicialización GFX/SDMA y sus firmwares sin el

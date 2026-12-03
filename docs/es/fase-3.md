@@ -398,5 +398,6 @@ Las pruebas comparan contra codificaciones calculadas a mano desde `vid.h` y
 interrupción. Eso necesita los anillos y el firmware cargados, así que va después de 3.3.
 
 El siguiente tramo concreto está desglosado en [GFX/SDMA por VFIO](gfx-sdma-vfio.md):
-`gfx_sdma_firmware::prepare` valida imágenes y `dma_layout::DmaLayout` calcula IOVA
-sin mapear DMA ni habilitar colas. La ejecución en hardware sigue pendiente.
+`gfx_sdma_firmware::prepare` valida imágenes, `dma_layout::DmaLayout` calcula IOVA y
+`polaris-dma` mapea memoria por la IOMMU sin habilitar colas. La ejecución de
+GFX/SDMA en hardware sigue pendiente.

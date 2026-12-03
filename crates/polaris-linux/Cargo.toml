@@ -24,6 +24,10 @@ name = "polaris-post"
 path = "src/bin/polaris-post.rs"
 
 [[bin]]
+name = "polaris-dma"
+path = "src/bin/polaris-dma.rs"
+
+[[bin]]
 name = "polaris-fwcheck"
 path = "src/bin/polaris-fwcheck.rs"
 

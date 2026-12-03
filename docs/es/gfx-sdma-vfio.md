@@ -25,10 +25,23 @@ ningún paquete GFX o SDMA por un anillo Rust.
    con writeback e IH/IRQ entregada a VFIO. Un valor visto por sondeo no satisface
    este criterio.
 
-`polaris_linux::gfx_sdma_firmware::prepare` implementa únicamente la selección y
-validación offline. `polaris_linux::dma_layout::DmaLayout` calcula rangos alineados,
-sin mapearlos todavía a VFIO ni configurar la GART. No hay cambio en el script del
-live para GFX/SDMA hasta tener esas piezas y sus pruebas de simulación.
+## Implementado
+
+- `polaris_linux::gfx_sdma_firmware::prepare`: selección y validación offline de las
+  ocho imágenes GFX/SDMA.
+- `polaris_linux::dma_layout::DmaLayout`: rangos IOVA alineados y sin solaparse.
+- `VfioDevice::iommu_info` y `vfio::choose_window`: leen `VFIO_IOMMU_GET_INFO`
+  (páginas y rangos IOVA) y eligen una ventana entre 1 GiB y 2^40. El parseo tiene
+  pruebas con respuestas truncadas, cíclicas y sin capacidad de rangos.
+- `VfioDevice::map_dma` / `DmaBuffer`: memoria anónima mapeada con lectura y
+  escritura del dispositivo; `Drop` desmapea y solo libera la memoria si el
+  desmapeo se confirmó. Se rechaza en modo sin IOMMU.
+- `polaris-dma` (paso 5b del live, tras `polaris-vfio`): mapea 64 KiB, escribe y
+  relee un patrón desde la CPU, desmapea y vuelve a mapear la misma IOVA. **No toca
+  registros ni motores de la GPU.** Prueba la ruta host/IOMMU, no que la GPU lea esa
+  memoria; eso queda para la GART.
+
+Aún sin probar en el live: `polaris-dma` compila para Linux, pero no se ha ejecutado.
 
 Fuentes consultadas: [vi.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/vi.c),
 [gmc_v8_0.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c),
