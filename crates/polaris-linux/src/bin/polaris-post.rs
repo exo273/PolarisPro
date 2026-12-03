@@ -69,6 +69,14 @@ fn paso(what: &str) {
     }
 }
 
+/// Escribe y baja al disco: si la máquina se cuelga después, el archivo queda entero
+/// (con `std::fs::write`, en exFAT quedaban en 0 bytes tras el cuelgue).
+fn write_synced(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(data.as_ref())?;
+    f.sync_all()
+}
+
 /// Instrucciones como máximo: ASIC_Init en el simulador da ~670 000 antes de quedarse
 /// esperando al hardware. Sobre la tarjeta real debería terminar antes.
 const MAX_OPS: u64 = 5_000_000;
@@ -354,9 +362,15 @@ fn gfx_stages<M: Mmio>(
     bar_len: u32,
     dev: &PciDevice,
     fw_dir: &Path,
+    out: &Path,
     text: &mut String,
 ) -> Vec<String> {
     let mut summary = Vec::new();
+    // Guarda lo que hay hasta ahora: la etapa siguiente puede colgar la máquina.
+    let save = |text: &str, summary: &[String]| {
+        let _ = write_synced(&out.join("gfx.txt"), text);
+        let _ = write_synced(&out.join("gfx-resumen.txt"), summary.join("\n") + "\n");
+    };
     let mut card = MmioCard::new(window, bar_len, false);
     card.log_limit = 0;
     let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
@@ -419,6 +433,7 @@ fn gfx_stages<M: Mmio>(
             false
         }
     };
+    save(text, &summary);
     if !loaded {
         summary.push("gfx-B: SALTADO (sin microcódigos)".into());
         summary.push("gfx-C: SALTADO (sin microcódigos)".into());
@@ -427,15 +442,20 @@ fn gfx_stages<M: Mmio>(
     let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
     paso("GFX B: anillo SDMA0");
     let _ = writeln!(text, "\n== B: anillo SDMA0 (VRAM, sondeo)");
-    let b = rings::sdma0_ring_test(&mut card, &layout, text);
+    let b = rings::sdma0_ring_test(&mut card, &layout, text, &mut |s| paso(s));
     summary.push(if b.passed {
         "gfx-B: OK".into()
     } else {
         format!("gfx-B: FALLA (leído {:#010x})", b.seen)
     });
+    summary.push(
+        "gfx-C: EMPEZADA (si queda así, la máquina se colgó: ver post-real-pasos.txt)".into(),
+    );
+    save(text, &summary);
+    summary.pop();
     paso("GFX C: anillo GFX");
     let _ = writeln!(text, "\n== C: anillo GFX (VRAM, SCRATCH_REG0)");
-    let c = rings::gfx_ring_test(&mut card, &layout, text);
+    let c = rings::gfx_ring_test(&mut card, &layout, text, &mut |s| paso(s));
     summary.push(if c.passed {
         "gfx-C: OK".into()
     } else {
@@ -469,7 +489,7 @@ fn run(
             image.truncate(len);
         }
     }
-    std::fs::write(out.join("vbios-vfio.rom"), &image).map_err(|e| e.to_string())?;
+    write_synced(&out.join("vbios-vfio.rom"), &image).map_err(|e| e.to_string())?;
 
     paso("mapear BAR5");
     let bar = vfio.map_bar5().map_err(|e| format!("BAR5: {e}"))?;
@@ -482,7 +502,7 @@ fn run(
         let msg = format!(
             "BIOS_SCRATCH_7 {scratch7:#010x}: la tarjeta ya tiene POST; no se corre el real"
         );
-        std::fs::write(out.join("post-resumen.txt"), &msg).map_err(|e| e.to_string())?;
+        write_synced(&out.join("post-resumen.txt"), &msg).map_err(|e| e.to_string())?;
         println!("   {msg}");
         return Ok(false);
     }
@@ -563,7 +583,7 @@ fn run(
                 }
             }
             print!("{mc_text}");
-            std::fs::write(out.join("mc-firmware.txt"), &mc_text).map_err(|e| e.to_string())?;
+            write_synced(&out.join("mc-firmware.txt"), &mc_text).map_err(|e| e.to_string())?;
         }
     }
     if mode == Mode::Real {
@@ -572,18 +592,18 @@ fn run(
         let _ = writeln!(verified, "\n{failed} comprobación(es) fallaron");
         ok &= failed == 0;
         print!("{verified}");
-        std::fs::write(out.join("post-comprobacion.txt"), &verified).map_err(|e| e.to_string())?;
+        write_synced(&out.join("post-comprobacion.txt"), &verified).map_err(|e| e.to_string())?;
         if let Some(dir) = gfx_dir {
             let mut gfx_text = String::new();
             let lines = if ok && mc_loaded {
-                gfx_stages(&window, bar.len() as u32, dev, dir, &mut gfx_text)
+                gfx_stages(&window, bar.len() as u32, dev, dir, out, &mut gfx_text)
             } else {
                 vec!["gfx-A: SALTADO (POST o MC no salieron bien)".into()]
             };
             let resumen = lines.join("\n") + "\n";
             print!("{gfx_text}{resumen}");
-            std::fs::write(out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
-            std::fs::write(out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+            write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
+            write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
         }
     }
     let mut summary = String::new();
@@ -634,9 +654,9 @@ fn run(
     let _ = writeln!(summary, "errores de acceso: {}", card.errors);
     let _ = writeln!(summary, "avisos del intérprete: {:?}", it.warnings);
     print!("{summary}");
-    std::fs::write(out.join("post-resumen.txt"), &summary).map_err(|e| e.to_string())?;
-    std::fs::write(out.join("post-escrituras.txt"), &writes).map_err(|e| e.to_string())?;
-    std::fs::write(out.join("post-accesos.txt"), &log).map_err(|e| e.to_string())?;
+    write_synced(&out.join("post-resumen.txt"), &summary).map_err(|e| e.to_string())?;
+    write_synced(&out.join("post-escrituras.txt"), &writes).map_err(|e| e.to_string())?;
+    write_synced(&out.join("post-accesos.txt"), &log).map_err(|e| e.to_string())?;
     paso("fin de la tarjeta");
     Ok(ok && card.errors == 0)
 }
