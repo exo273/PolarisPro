@@ -209,7 +209,7 @@ lnk() {
 }
 
 collect() {
-  local dest="$1" found=0 dev id bdf sub d facts dri n r dword name val c port pa
+  local dest="$1" found=0 dev id bdf sub d facts dri n r dword name val c port pa pdpm
   mkdir -p "$dest"
   for bdf in $(polaris_gpus); do
     dev="/sys/bus/pci/devices/$bdf"
@@ -265,12 +265,15 @@ collect() {
     # amdgpu_device_partner_bandwidth: en CPU Intel (y Ryzen 2000, familia 0x17
     # modelo 8) no confía en el cambio dinámico de velocidad y toma el enlace actual
     # en vez de lo que soporta el puerto.
+    # Además apaga ahí el PCIe DPM (PP_PCIE_DPM_MASK), que cambia el nivel de arranque.
     if grep -q GenuineIntel /proc/cpuinfo ||
       { grep -q AuthenticAMD /proc/cpuinfo &&
         grep -qx 'cpu family.*: 23' /proc/cpuinfo && grep -qx 'model.*: 8' /proc/cpuinfo; }; then
       pa="$(lnk LnkSta < "$d/lspci.txt")"
+      pdpm=0
     else
       pa="$(lnk LnkCap < "$d/lspci-puerto.txt")"
+      pdpm=1
     fi
     {
       echo "gpu_cap=$(lnk LnkCap < "$d/lspci.txt")"
@@ -278,6 +281,7 @@ collect() {
       echo "puerto=$port"
       echo "puerto_cap=$(lnk LnkCap < "$d/lspci-puerto.txt")"
       echo "puerto_amdgpu=$pa"
+      echo "pcie_dpm=$pdpm"
     } > "$d/pcie.txt"
     cat "$d/pcie.txt" >> "$facts"
     (cd "$d" && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)
@@ -328,7 +332,14 @@ vfio_ready() {
     fi
     echo "VFIO sin IOMMU (solo registros, sin DMA)"
   fi
-  modprobe vfio-pci
+  # vfio-pci pone en D3 (bajo consumo) las tarjetas que nadie usa, y al abrirlas las
+  # vuelve a D0. Una Polaris que pasó por D3hot pierde lo que hizo el POST, y leerla
+  # puede colgar el bus. disable_idle_d3 lo evita.
+  modprobe vfio-pci disable_idle_d3=1 || return 1
+  if [ -w /sys/module/vfio_pci/parameters/disable_idle_d3 ]; then
+    echo Y > /sys/module/vfio_pci/parameters/disable_idle_d3
+  fi
+  echo "vfio-pci disable_idle_d3=$(cat /sys/module/vfio_pci/parameters/disable_idle_d3 2>/dev/null)"
 }
 
 vfio_bind() {
@@ -351,10 +362,22 @@ vfio_bind() {
       echo "$f -> vfio-pci (grupo $(basename "$(readlink -f "$p/iommu_group" 2>/dev/null)"))"
     done
   done
+  pci_estado
+}
+
+# Estado de energía y de runtime PM de cada función (D0 = encendida).
+pci_estado() {
+  local g f p
+  for g in $(polaris_gpus); do
+    for f in $(funcs_of "$g"); do
+      p="/sys/bus/pci/devices/$f"
+      echo "$f power_state=$(cat "$p/power_state" 2>/dev/null) runtime=$(cat "$p/power/runtime_status" 2>/dev/null) control=$(cat "$p/power/control" 2>/dev/null) driver=$(driver_of "$f")"
+    done
+  done
 }
 
 export vfio_param
-export -f vfio_ready vfio_bind
+export -f vfio_ready vfio_bind pci_estado
 
 if [ "$vfio" = 0 ]; then
   nota "vfio: SALTADO (--sin-vfio)"
@@ -363,16 +386,31 @@ elif [ ! -s "$out/esperados.txt" ]; then
 elif ! run vfio-preparar 60 vfio_ready; then
   nota "vfio: NO EJECUTADO (VFIO no disponible; la pantalla no se tocó)"
 else
-  # Si el kernel se cuelga leyendo la GPU: panic y reinicio a los 10 s.
+  # Si el kernel se cuelga leyendo la GPU: panic y reinicio a los 10 s. hardlockup
+  # (NMI) cubre una CPU trabada con las interrupciones apagadas, que es lo que deja
+  # una lectura PCIe sin respuesta; ahí el reloj general tampoco puede correr.
   sysctl -q -w kernel.panic=10 kernel.softlockup_panic=1 kernel.hung_task_panic=1 \
-    kernel.hung_task_timeout_secs=120 2>/dev/null || true
+    kernel.hung_task_timeout_secs=120 kernel.nmi_watchdog=1 kernel.hardlockup_panic=1 \
+    kernel.unknown_nmi_panic=1 kernel.panic_on_io_nmi=1 2>/dev/null || true
+  sysctl kernel.nmi_watchdog kernel.hardlockup_panic kernel.softlockup_panic \
+    kernel.panic > "$out/vfio-watchdog.txt" 2>&1
+  (
+    dmesg -w --time-format iso 2>/dev/null | while IFS= read -r l; do
+      printf '%s\n' "$l" >> "$out/dmesg-vfio.txt"
+      sync "$out/dmesg-vfio.txt" 2>/dev/null
+    done
+  ) &
+  kmsg=$!
   nota "vfio: la pantalla se apaga ahora ($(date +%H:%M:%S))"
   if run vfio-bind 60 vfio_bind; then
     run vfio 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" --pasos "$out/vfio-pasos.txt"
   else
     nota "vfio: NO EJECUTADO (el bind falló)"
   fi
-  dmesg | tail -n 120 > "$out/dmesg-vfio.txt"
+  pci_estado > "$out/vfio-estado-final.txt" 2>&1
+  sleep 1
+  kill "$kmsg" 2>/dev/null
+  pkill -f "dmesg -w --time-format iso" 2>/dev/null
 fi
 
 # ---- 6. Fin ----------------------------------------------------------------------
