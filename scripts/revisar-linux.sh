@@ -91,28 +91,38 @@ for card in "$dir"/collect/*/; do
   fi
 done
 
-# Fase 3.4: el ensayo y, si corrió, el POST real.
-for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
-  [ -f "$f" ] || continue
-  echo "---- $(basename "$(dirname "$(dirname "$f")")") ($(basename "$(dirname "$f")"))"
-  cat "$f"
-  m="$(dirname "$f")/mc-firmware.txt"
-  [ -f "$m" ] && { echo "-- firmware del MC"; cat "$m"; }
-  c="$(dirname "$f")/post-comprobacion.txt"
-  if [ -f "$c" ]; then
+# Fase 3.4: el ensayo y, si corrió, el POST real. Se recorre cada carpeta de tarjeta,
+# no los resúmenes: si la máquina se colgó, post-resumen.txt no llega a existir.
+for t in "$dir"/post/*/ "$dir"/post-real/*/; do
+  [ -d "$t" ] || continue
+  t="${t%/}"
+  f="$t/post-resumen.txt"
+  echo "---- $(basename "$(dirname "$t")") ($(basename "$t"))"
+  if [ -s "$f" ]; then
+    cat "$f"
+  else
+    echo "!! sin post-resumen.txt: el proceso no terminó"
+    fallas=$((fallas + 1))
+    p="$dir/$(basename "$(dirname "$t")")-pasos.txt"
+    [ -f "$p" ] && { echo "-- últimos pasos ($(basename "$p"))"; tail -n 12 "$p"; }
+  fi
+  m="$t/mc-firmware.txt"
+  [ -s "$m" ] && { echo "-- firmware del MC"; cat "$m"; }
+  c="$t/post-comprobacion.txt"
+  if [ -s "$c" ]; then
     cat "$c"
     grep -q "^0 comprobación(es) fallaron" "$c" || fallas=$((fallas + 1))
   fi
   # Fase 3.6: A microcódigos por el SMU, B anillo SDMA0, C anillo GFX.
-  g="$(dirname "$f")/gfx.txt"
-  if [ -f "$g" ]; then
+  g="$t/gfx.txt"
+  if [ -s "$g" ]; then
     echo "-- GFX/SDMA (3.6)"
     cat "$g"
   fi
-  r="$(dirname "$f")/gfx-resumen.txt"
-  if [ -f "$r" ]; then
+  r="$t/gfx-resumen.txt"
+  if [ -s "$r" ]; then
     cat "$r"
-    grep -q "FALLA" "$r" && fallas=$((fallas + 1))
+    grep -qE "FALLA|EMPEZADA" "$r" && fallas=$((fallas + 1))
   fi
   echo
 done

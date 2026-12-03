@@ -192,7 +192,12 @@ pub fn sdma_halt(c: &mut dyn Card) {
 }
 
 /// Etapa B: SDMA0 escribe `0xDEADBEEF` en VRAM.
-pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> RingResult {
+pub fn sdma0_ring_test(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
     use oss_3_0::{fields as f, mm as o};
     let mut vram = Vram::new();
     // Memoria: anillo de NOP, writeback y el dword de prueba.
@@ -204,6 +209,7 @@ pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ri
     }
     vram.write32(c, l.wb + WB_SDMA_TEST, 0xCAFE_DEAD);
 
+    step("B: golden y motor detenido");
     // sdma_v3_0_hw_init: golden, luego start (ctx switch off, halt).
     for &(reg, and, or) in SDMA_GOLDEN {
         rmw(c, reg, |v| (v & !and) | or);
@@ -214,6 +220,7 @@ pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ri
     });
     sdma_halt(c);
 
+    step("B: registros del anillo");
     // sdma_v3_0_gfx_resume, solo instancia 0.
     for vmid in 0..16 {
         c.reg_write(
@@ -265,10 +272,12 @@ pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ri
     let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
     vram.write_bytes(c, l.sdma_ring, &pkt);
     flush_hdp(c);
+    step("B: arrancar SDMA0 y publicar WPTR");
     // Deshaltar SDMA0 y publicar WPTR (bytes).
     rmw(c, o::SDMA0_F32_CNTL, |v| f::SDMA0_F32_CNTL::HALT.set(v, 0));
     c.reg_write(o::SDMA0_GFX_RB_WPTR, (buf.len() * 4) as u32);
 
+    step("B: sondear el resultado");
     let mut seen = 0;
     let waited = wait_for(c, TIMEOUT_US, |c| {
         invalidate_hdp(c);
@@ -286,6 +295,7 @@ pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ri
             ("SDMA0_GFX_CONTEXT_STATUS", o::SDMA0_GFX_CONTEXT_STATUS),
         ],
     );
+    step("B: leer estado");
     regs.push(("WB SDMA0 RPTR", vram.read32(c, l.wb + WB_SDMA_RPTR)));
     regs.extend(dump(c, VM_REGS));
     // Siempre se deja SDMA detenido al terminar: la tarjeta se resetea al cerrar VFIO.
@@ -312,13 +322,19 @@ pub fn sdma0_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ri
 }
 
 /// `gfx_v8_0_rlc_stop` + `_reset` + `_start` (sin `init_pg`: PG queda apagado).
-fn rlc_resume(c: &mut dyn Card) {
+fn rlc_resume(c: &mut dyn Card, step: &mut dyn FnMut(&str)) {
     use gfx_8_0::{fields as f, mm as g};
+    step("C: RLC_CNTL.RLC_ENABLE_F32 = 0");
     rmw(c, g::RLC_CNTL, |v| f::RLC_CNTL::RLC_ENABLE_F32.set(v, 0));
-    gui_idle_interrupt(c, false);
+    step("C: esperar RLC_SERDES (escritura difundida a todos los SE/SH)");
+    c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
     wait_for(c, TIMEOUT_US, |c| {
         c.reg_read(g::RLC_SERDES_CU_MASTER_BUSY) == 0
     });
+    wait_for(c, TIMEOUT_US, |c| {
+        c.reg_read(g::RLC_SERDES_NONCU_MASTER_BUSY) & NONCU_BUSY == 0
+    });
+    step("C: GRBM_SOFT_RESET.SOFT_RESET_RLC");
     rmw(c, g::GRBM_SOFT_RESET, |v| {
         f::GRBM_SOFT_RESET::SOFT_RESET_RLC.set(v, 1)
     });
@@ -327,9 +343,15 @@ fn rlc_resume(c: &mut dyn Card) {
         f::GRBM_SOFT_RESET::SOFT_RESET_RLC.set(v, 0)
     });
     c.delay_us(50);
+    step("C: RLC_CNTL.RLC_ENABLE_F32 = 1");
     rmw(c, g::RLC_CNTL, |v| f::RLC_CNTL::RLC_ENABLE_F32.set(v, 1));
     c.delay_us(50);
 }
+
+/// `GRBM_GFX_INDEX` con escritura difundida a todas las instancias, SH y SE.
+const GRBM_GFX_INDEX_BROADCAST: u32 = 0xe000_0000;
+/// SE, GC, TC0 y TC1 de `RLC_SERDES_NONCU_MASTER_BUSY` (`gfx_v8_0_wait_for_rlc_serdes`).
+const NONCU_BUSY: u32 = 0xffff | 0x1_0000 | 0x4_0000 | 0x8_0000;
 
 fn gui_idle_interrupt(c: &mut dyn Card, on: bool) {
     use gfx_8_0::{fields::CP_INT_CNTL_RING0 as f, mm as g};
@@ -355,7 +377,12 @@ pub fn cp_gfx_enable(c: &mut dyn Card, on: bool) {
 }
 
 /// Etapa C: el CP escribe `0xDEADBEEF` en `SCRATCH_REG0`.
-pub fn gfx_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> RingResult {
+pub fn gfx_ring_test(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
     use gfx_8_0::{fields as f, mm as g};
     let mut vram = Vram::new();
     let nops = vec![gfx::RING_NOP; RING_DW];
@@ -363,10 +390,25 @@ pub fn gfx_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ring
     vram.write_bytes(c, l.gfx_ring, &bytes);
     vram.write32(c, l.wb + WB_GFX_RPTR, 0);
 
+    // gfx_v8_0_constants_init empieza así: una lectura GRBM sin respuesta devuelve
+    // error en vez de esperar para siempre.
+    step("C: GRBM_CNTL.READ_TIMEOUT = 0xff");
+    rmw(c, g::GRBM_CNTL, |v| f::GRBM_CNTL::READ_TIMEOUT.set(v, 0xff));
+    for (n, r) in [
+        ("GRBM_STATUS (antes)", g::GRBM_STATUS),
+        ("CP_ME_CNTL (antes)", g::CP_ME_CNTL),
+        ("RLC_CNTL (antes)", g::RLC_CNTL),
+        ("RLC_STAT (antes)", g::RLC_STAT),
+    ] {
+        let v = c.reg_read(r);
+        let _ = writeln!(log, "  {n:<36} {v:#010x}");
+    }
+    step("C: interrupciones GUI idle apagadas, CP detenido");
     gui_idle_interrupt(c, false);
     cp_gfx_enable(c, false);
-    rlc_resume(c);
+    rlc_resume(c, step);
 
+    step("C: registros del anillo CP");
     // gfx_v8_0_cp_gfx_resume, sin doorbell.
     c.reg_write(g::CP_RB_WPTR_DELAY, 0);
     c.reg_write(g::CP_RB_VMID, 0);
@@ -405,10 +447,13 @@ pub fn gfx_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ring
     let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
     vram.write_bytes(c, l.gfx_ring, &pkt);
     flush_hdp(c);
+    step("C: arrancar el CP");
     cp_gfx_enable(c, true);
+    step("C: publicar WPTR");
     c.reg_write(g::CP_RB0_WPTR, buf.len() as u32);
     c.reg_read(g::CP_RB0_WPTR);
 
+    step("C: sondear SCRATCH_REG0");
     let mut seen = 0;
     let waited = wait_for(c, TIMEOUT_US, |c| {
         seen = c.reg_read(g::SCRATCH_REG0);
@@ -428,8 +473,10 @@ pub fn gfx_ring_test(c: &mut dyn Card, l: &RingLayout, log: &mut String) -> Ring
             ("RLC_STAT", g::RLC_STAT),
         ],
     );
+    step("C: leer estado");
     regs.push(("WB GFX RPTR", vram.read32(c, l.wb + WB_GFX_RPTR)));
     regs.extend(dump(c, VM_REGS));
+    step("C: detener el CP");
     cp_gfx_enable(c, false);
     let r = RingResult {
         passed: waited.is_some(),
@@ -462,7 +509,7 @@ mod tests {
         let mut g = FakeGpu::new();
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let mut log = String::new();
-        let r = sdma0_ring_test(&mut g, &l, &mut log);
+        let r = sdma0_ring_test(&mut g, &l, &mut log, &mut |_| {});
         assert!(r.passed, "{log}");
         assert_eq!(
             g.reg(oss_3_0::mm::SDMA0_F32_CNTL) & 1,
@@ -483,7 +530,7 @@ mod tests {
         g.engines_run = false;
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let mut log = String::new();
-        let r = sdma0_ring_test(&mut g, &l, &mut log);
+        let r = sdma0_ring_test(&mut g, &l, &mut log, &mut |_| {});
         assert!(!r.passed);
         assert_eq!(r.seen, 0xCAFE_DEAD);
         assert!(log.contains("NO escribió") && log.contains("VM_CONTEXT0_PROTECTION_FAULT_STATUS"));
@@ -507,7 +554,9 @@ mod tests {
         let mut g = FakeGpu::new();
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let mut log = String::new();
-        let r = gfx_ring_test(&mut g, &l, &mut log);
+        let mut steps = Vec::new();
+        let r = gfx_ring_test(&mut g, &l, &mut log, &mut |s| steps.push(s.to_string()));
+        assert!(steps[0].contains("READ_TIMEOUT") && steps.last().unwrap().contains("detener"));
         assert!(r.passed, "{log}");
         // Tamaño como gfx_v8_0_cp_gfx_resume con 4 KiB: RB_BUFSZ 9, RB_BLKSZ 7.
         assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_CNTL) & 0x3f3f, 0x0709);
