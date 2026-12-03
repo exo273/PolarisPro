@@ -1,0 +1,96 @@
+// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+//! Paquetes del SDMA v3 (`tonga_sdma_pkt_open.h`, `sdma_v3_0.c`).
+
+use crate::{hi, lo, Full, Stream};
+
+pub const OP_NOP: u32 = 0;
+pub const OP_COPY: u32 = 1;
+pub const OP_WRITE: u32 = 2;
+pub const OP_FENCE: u32 = 5;
+pub const OP_TRAP: u32 = 6;
+pub const OP_POLL_REGMEM: u32 = 8;
+pub const OP_CONST_FILL: u32 = 11;
+pub const OP_SRBM_WRITE: u32 = 14;
+pub const SUBOP_COPY_LINEAR: u32 = 0;
+pub const SUBOP_WRITE_LINEAR: u32 = 0;
+
+pub const fn header(op: u32, sub_op: u32) -> u32 {
+    (op & 0xff) | ((sub_op & 0xff) << 8)
+}
+
+/// Relleno del anillo (`.nop` en `sdma_v3_0.c`).
+pub const RING_NOP: u32 = header(OP_NOP, 0);
+
+/// Escribe `data` en memoria lineal (`sdma_v3_0_ring_test_ring` con un solo dword).
+/// En SDMA v3 `COUNT` es el número de dwords (como en `sdma_v3_0_vm_write_pte`); en
+/// SDMA v4 pasa a ser n-1.
+pub fn write_linear(s: &mut Stream, addr: u64, data: &[u32]) -> Result<(), Full> {
+    debug_assert!(addr & 3 == 0 && !data.is_empty() && data.len() <= 0x3f_ffff);
+    let head = [
+        header(OP_WRITE, SUBOP_WRITE_LINEAR),
+        lo(addr),
+        hi(addr),
+        data.len() as u32 & 0x3f_ffff,
+    ];
+    // Todo o nada: comprobar sitio antes de escribir la cabecera.
+    if s.len() + head.len() + data.len() > s.capacity() {
+        return Err(Full);
+    }
+    s.emit(&head)?;
+    s.emit(data)
+}
+
+/// Fence (`sdma_v3_0_ring_emit_fence`): NOP de arreglo de amdgpu, FENCE con los 32 bits
+/// bajos, opcionalmente otro par para los altos en `addr + 4`, y TRAP.
+pub fn fence(s: &mut Stream, addr: u64, seq: u64, write64: bool) -> Result<(), Full> {
+    let mut p = [0u32; 12];
+    let mut n = 0;
+    let mut put = |v: &[u32]| {
+        p[n..n + v.len()].copy_from_slice(v);
+        n += v.len();
+    };
+    put(&[RING_NOP, header(OP_FENCE, 0), lo(addr), hi(addr), lo(seq)]);
+    if write64 {
+        let a = addr + 4;
+        put(&[RING_NOP, header(OP_FENCE, 0), lo(a), hi(a), hi(seq)]);
+    }
+    put(&[header(OP_TRAP, 0), 0]); // INT_CONTEXT 0
+    s.emit(&p[..n])
+}
+
+/// Escribe un registro (`sdma_v3_0_ring_emit_wreg`), con los cuatro bytes habilitados.
+pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
+    s.emit(&[header(OP_SRBM_WRITE, 0) | (0xf << 28), reg, value])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_test_write() {
+        let mut b = [0u32; 5];
+        let mut s = Stream::new(&mut b);
+        write_linear(&mut s, 0x1_0000_2000, &[0xdead_beef]).unwrap();
+        assert_eq!(s.as_slice(), &[2, 0x2000, 1, 1, 0xdead_beef]);
+        assert_eq!(write_linear(&mut s, 0, &[1]), Err(Full));
+        assert_eq!(s.len(), 5);
+    }
+
+    #[test]
+    fn fences_and_wreg() {
+        let mut b = [0u32; 20];
+        let mut s = Stream::new(&mut b);
+        fence(&mut s, 0x3000, 0x2_0000_0005, false).unwrap();
+        assert_eq!(s.as_slice(), &[0, 5, 0x3000, 0, 5, 6, 0]);
+        let mut s = Stream::new(&mut b);
+        fence(&mut s, 0x3000, 0x2_0000_0005, true).unwrap();
+        assert_eq!(
+            s.as_slice(),
+            &[0, 5, 0x3000, 0, 5, 0, 5, 0x3004, 0, 2, 6, 0]
+        );
+        let mut s = Stream::new(&mut b);
+        srbm_write(&mut s, 0x3400, 7).unwrap();
+        assert_eq!(s.as_slice(), &[0xf000_000e, 0x3400, 7]);
+    }
+}
