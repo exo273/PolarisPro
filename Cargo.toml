@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/polaris-mps", "crates/polaris-pro-core", "crates/polaris-atombios", "crates/polaris-firmware", "crates/polaris-linux", "crates/polaris-regs", "crates/regs-gen"]
+members = ["crates/polaris-mps", "crates/polaris-pro-core", "crates/polaris-atombios", "crates/polaris-firmware", "crates/polaris-linux", "crates/polaris-pm4", "crates/polaris-regs", "crates/regs-gen"]
 resolver = "2"
 
 [workspace.package]
