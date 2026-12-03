@@ -162,3 +162,50 @@ fn display_paths() {
         paths.iter().fold(0, |acc, p| acc | p.device_tag)
     );
 }
+
+#[test]
+fn every_command_table_decodes() {
+    use polaris_atombios::atom::{decode, Interpreter, COMMAND_TABLES};
+    let Some(image) = rom() else { return };
+    let mut scratch = vec![0u32; 5 * 1024];
+    let it = Interpreter::new(&image, &mut scratch).unwrap();
+    let mut tables = 0;
+    for idx in 0..COMMAND_TABLES {
+        let base = it.table_offset(idx).unwrap();
+        if base == 0 {
+            continue;
+        }
+        tables += 1;
+        // Cada instrucción termina justo al final de la tabla, y todo salto cae al
+        // comienzo de una instrucción: las longitudes del decodificador son correctas.
+        let w = decode::walk(it.rom(), base).unwrap_or_else(|e| panic!("tabla {idx}: {e:?}"));
+        assert_eq!(w.bad_jumps, 0, "tabla {idx}");
+        assert_eq!(w.unimplemented, 0, "tabla {idx}");
+    }
+    assert_eq!(tables, 61);
+}
+
+#[test]
+fn asic_init_runs_until_it_waits_for_hardware() {
+    use polaris_atombios::atom::{Card, ExecError, Interpreter};
+    let Some(image) = rom() else { return };
+    // Sin GPU nada cambia solo: ASIC_Init termina esperando un bit de estado.
+    struct Zeros(u64);
+    impl Card for Zeros {
+        fn reg_read(&mut self, _: u32) -> u32 {
+            0
+        }
+        fn reg_write(&mut self, _: u32, _: u32) {
+            self.0 += 1;
+        }
+        fn delay_us(&mut self, _: u32) {}
+    }
+    let mut scratch = vec![0u32; 5 * 1024];
+    let mut it = Interpreter::new(&image, &mut scratch).unwrap();
+    it.max_ops = 200_000;
+    let mut card = Zeros(0);
+    let r = it.asic_init(&mut card);
+    assert!(matches!(r, Err(ExecError::TooManyOps(_))), "{r:?}");
+    assert!(card.0 > 0);
+    assert_eq!(it.warnings, Default::default());
+}
