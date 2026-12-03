@@ -79,3 +79,6 @@ eso, en este paso:
 
 `PCIE_LC_LINK_WIDTH_CNTL` (0x100100a2) no se puede leer por debugfs: amdgpu exige
 direcciones múltiplo de 4.
+
+**Estado:** código hecho, prueba en el hardware pendiente. Las pruebas en Linux se juntan
+y se corren todas juntas cuando haga falta el hardware (paso 3.3 en adelante).
