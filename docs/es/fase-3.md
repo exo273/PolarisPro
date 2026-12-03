@@ -298,6 +298,25 @@ ASIC_Init escribiendo. Después comprueba:
 `polaris-linux.sh` lo corre después del ensayo, solo si el ensayo terminó sin errores de
 acceso y la tarjeta está sin POST. `--sin-post` lo salta.
 
+### POST real (2026-12-03): hecho
+
+Con la tarjeta sin POST tras el reset de vfio-pci, `polaris-post --real` corrió ASIC_Init
+escribiendo: terminó en 0,1 s (50 498 instrucciones, 16 734 lecturas, 1 233 escrituras,
+2,5 ms de esperas), sin errores de acceso ni avisos del intérprete.
+
+| Comprobación | Resultado |
+|---|---|
+| `BIOS_SCRATCH_7.ASIC_INIT_COMPLETE` | puesto (0x200) |
+| 8 registros estables | 7 iguales; `MC_SEQ_MISC0` difiere solo en el bit 0x40 |
+| VRAM, 64 dwords al final de los 8 GB | escribe y relee bien |
+| Cabecera del SMC | 0x02171100, igual |
+| Temperatura | 35 °C |
+
+El bit 0x40 de `MC_SEQ_MISC0` lo deja la VBIOS y lo borra amdgpu al cargar el firmware
+del MC (`gmc_v8_0_polaris_mc_load_microcode`). Lo esperado se tomó con amdgpu cargado, así
+que la diferencia es lo correcto para un POST hecho solo por la VBIOS. La comprobación
+ahora ignora ese bit y lo anota. Ese firmware es el paso siguiente (3.5).
+
 ## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
 
 ### Firmware (`polaris-firmware`)
