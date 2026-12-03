@@ -64,13 +64,23 @@ else
 fi
 
 # run <nombre> <orden...>: guarda la salida y anota OK/FALLA en el resumen.
+# Si ya hay una salida con ese nombre, la nueva lleva la hora: nunca se pisa una
+# salida vieja. El resumen anota la hora de inicio antes de correr, así una prueba
+# que se cuelga deja rastro.
 run() {
   local name="$1"; shift
-  echo "===== $name"
-  "$@" 2>&1 | tee "$out/$name.txt"
+  local file="$out/$name.txt"
+  [ -e "$file" ] && file="$out/$name-$(date +%H%M%S).txt"
+  echo "===== $name -> $(basename "$file")"
+  echo "$name: empieza $(date +%H:%M:%S)" >> "$out/resumen.txt"
+  sync
+  "$@" 2>&1 | tee "$file"
   local rc="${PIPESTATUS[0]}"
-  local verdict=OK; [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  local verdict=OK
+  [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  [ "$rc" -eq 124 ] && verdict="FALLA (pasó el tiempo límite)"
   echo "$name: $verdict" | tee -a "$out/resumen.txt"
+  sync
   return "$rc"
 }
 
@@ -102,7 +112,9 @@ antes)
 vfio)
   en_ssh || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
   if run vfio-bind bash "$here/linux-vfio.sh" bind; then
-    run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
+    # Límite de 60 s: si la GPU no responde, el proceso se corta y queda el último paso.
+    run vfio timeout -k 5 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" \
+      --pasos "$out/vfio-pasos.txt"
     echo
     echo "La tarjeta queda en vfio-pci. Para volver: sudo bash $0 volver (o reiniciar)."
   else
