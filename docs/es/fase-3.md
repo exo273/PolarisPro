@@ -199,6 +199,24 @@ POST, y leerla puede colgar el bus. Cambios para el próximo intento:
 | mensajes del kernel al USB línea a línea durante VFIO | lo último que dijo el kernel |
 | `hardlockup_panic` y NMI watchdog | reiniciar solo si una CPU queda trabada |
 
+### Tercer intento (2026-12-03): hecho
+
+Con `vfio-pci disable_idle_d3=1` la tarjeta quedó en D0 todo el tiempo y `polaris-vfio`
+terminó sin problemas. La corrida entera (collect, mmio, fwcheck, smcdump, VFIO) tardó
+4 s y el live se reinició solo.
+
+| Qué | Resultado |
+|---|---|
+| Abrir por VFIO (con IOMMU, grupo 24) | bien; cada llamada anotada |
+| Espacio de configuración | 1002:67df, igual que sysfs |
+| ROM por VFIO | 128 KiB, firma 55 AA |
+| 8 registros estables por BAR 5 | iguales a los leídos con amdgpu |
+| `SMU7_Firmware_Header.Version` desde Rust | 0x02171100, igual |
+| Temperatura desde Rust | 34 °C |
+| Enlace PCIe desde Rust | 8 GT/s, igual que sysfs |
+
+El cuelgue del segundo intento venía de D3: con la tarjeta siempre en D0 no se repitió.
+
 ## 3.4 (parte sin hardware): intérprete AtomBIOS
 
 `polaris-atombios::atom` traduce `atom.c` de Linux instrucción por instrucción,
