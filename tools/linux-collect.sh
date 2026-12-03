@@ -7,16 +7,20 @@
 #     cargo run -p polaris-atombios --example linux-compare -- <dir-de-la-tarjeta>
 #
 # Uso (como root):  sudo bash tools/linux-collect.sh [dir-salida]
+# Sin argumento guarda en resultados/collect-<fecha>/ junto a este script.
 #
 # Solo lee. Lo único que escribe en el sistema es el interruptor sysfs `rom`
 # (1 para poder leer la ROM, 0 al terminar), como pide el kernel.
 set -uo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root" >&2; exit 1; }
-lsmod | grep -q '^amdgpu ' || { echo "amdgpu no está cargado" >&2; exit 1; }
+# /proc/modules en vez de `lsmod | grep -q`: con pipefail, grep -q puede
+# hacer que lsmod reciba SIGPIPE y la tubería devuelva 141 aunque amdgpu esté.
+grep -q '^amdgpu ' /proc/modules || { echo "amdgpu no está cargado" >&2; exit 1; }
 mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
 
-out="${1:-$(dirname "$0")/../target/linux}"
+here="$(cd "$(dirname "$0")" && pwd)"
+out="${1:-$here/resultados/collect-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$out"
 
 # IDs de Polaris10/11/12 y VegaM, tomados de amdgpu_drv.c (linux 0810bd27d7bb).
