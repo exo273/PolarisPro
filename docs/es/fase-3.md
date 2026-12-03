@@ -396,3 +396,7 @@ Las pruebas comparan contra codificaciones calculadas a mano desde `vid.h` y
 `tonga_sdma_pkt_open.h`. La prueba de 3.6 en la tarjeta será la de amdgpu: escribir
 `0xDEADBEEF` en `SCRATCH_REG0` por GFX y en memoria por SDMA, y luego una fence con
 interrupción. Eso necesita los anillos y el firmware cargados, así que va después de 3.3.
+
+El siguiente tramo concreto está desglosado en [GFX/SDMA por VFIO](gfx-sdma-vfio.md):
+`gfx_sdma_firmware::prepare` valida imágenes y `dma_layout::DmaLayout` calcula IOVA
+sin mapear DMA ni habilitar colas. La ejecución en hardware sigue pendiente.

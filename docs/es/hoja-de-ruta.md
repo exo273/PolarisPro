@@ -72,6 +72,13 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 
 ### Bloque D: GFX y SDMA por VFIO (fase 3 abierta)
 
+**Primer paso offline:** `polaris_linux::gfx_sdma_firmware::prepare` selecciona y valida
+las ocho imágenes GFX/SDMA de Polaris10, con fallback `_2` cuando corresponde.
+`polaris_linux::dma_layout::DmaLayout` reserva rangos IOVA alineados sin mapearlos
+todavía en VFIO. Se probaron con los archivos reales de `target/firmware/` y casos
+de límites. No se habilita ningún motor ni se envía ningún paquete. El orden y los
+requisitos para el hardware están en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).
+
 Lo siguiente es preparar y probar la inicialización GFX/SDMA y sus firmwares sin el
 driver de macOS. La meta de 3.6 sigue pendiente: enviar `WRITE_DATA` por GFX y SDMA,
 observar las fences y comprobar interrupciones en la RX 580. Los paquetes PM4/SDMA
