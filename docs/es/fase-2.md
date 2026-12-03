@@ -72,7 +72,7 @@ trae su propia ROM. Por eso las pruebas en Linux **no traen valores fijos**: cad
 compara la ROM de esa tarjeta con lo que amdgpu dice de esa misma tarjeta.
 
 1. Arrancar un Linux live (por ejemplo desde el USB Ventoy) con `amdgpu` cargado.
-2. Recoger, como root: `sudo bash tools/linux-collect.sh <dir>`. Crea un directorio por cada
+2. Recoger, como root: `sudo bash polaris-linux.sh` (ver [fase 3](fase-3.md)). En `collect/` crea un directorio por cada
    Polaris que encuentre (IDs de Polaris10/11/12 y VegaM de `amdgpu_drv.c`). Solo lee; lo
    único que escribe es el interruptor sysfs `rom`.
 3. En el Mac: `cargo run -p polaris-atombios --example linux-compare -- <dir-tarjeta> [rom-del-mac]`.

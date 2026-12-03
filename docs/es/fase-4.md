@@ -10,7 +10,7 @@ Para comprobarla no hace falta VFIO: basta con leer la tabla que dejó amdgpu.
 
 1. En el live, con amdgpu cargado, `polaris-smcdump` lee la cabecera del firmware del SMC
    (0x20000) y copia la zona de tablas hasta `SMC_RAM_END` (0x40000). No copia el código
-   del firmware. Va en la tanda `antes` de `tools/linux-run-all.sh`.
+   del firmware. Va en `tools/polaris-linux.sh`.
 2. En el Mac, cada parte de la tabla hecha en Rust se compara con esos bytes.
 
 El SMC es big-endian. `amdgpu_regs_smc` devuelve cada dword tal cual; para volver al orden
