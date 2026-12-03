@@ -49,9 +49,9 @@ use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
 use polaris_linux::gfx_sdma_firmware;
 use polaris_linux::mc_fw;
-use polaris_linux::rings::{self, RingLayout};
+use polaris_linux::rings::{self, RingLayout, SdmaTest};
 use polaris_linux::smu_load;
-use polaris_linux::vfio::{VfioDevice, REGION_ROM};
+use polaris_linux::vfio::{choose_window, EventFd, VfioDevice, IRQ_MSI, REGION_ROM};
 use polaris_linux::{
     ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
     SMC_FW_HEADER_VERSION, SMC_INDEX, SMC_VERSION_KEY,
@@ -356,8 +356,9 @@ const GFX_FW_VRAM: u64 = 0x400_0000;
 const GFX_RINGS_VRAM: u64 = 0x800_0000;
 const GFX_SCRATCH_VRAM: u64 = 0x7ff_f000;
 
-/// Fase 3.6, etapas A-C. Devuelve las líneas de resumen.
+/// Fase 3.6, etapas A-G. Devuelve las líneas de resumen.
 fn gfx_stages<M: Mmio>(
+    vfio: &VfioDevice,
     window: &RegisterWindow<'_, M>,
     bar_len: u32,
     dev: &PciDevice,
@@ -461,8 +462,180 @@ fn gfx_stages<M: Mmio>(
     } else {
         format!("gfx-C: FALLA (SCRATCH_REG0 {:#010x})", c.seen)
     });
+    if !c.passed {
+        for e in ["D", "E", "F", "G"] {
+            summary.push(format!("gfx-{e}: SALTADO (C no pasó)"));
+        }
+        paso("GFX: fin");
+        return summary;
+    }
+
+    let mark = |summary: &mut Vec<String>, text: &str, stage: &str| {
+        summary.push(format!(
+            "gfx-{stage}: EMPEZADA (si queda así, la máquina se colgó: ver post-real-pasos.txt)"
+        ));
+        save(text, summary);
+        summary.pop();
+    };
+
+    // D: SDMA1, igual que B.
+    mark(&mut summary, text, "D");
+    paso("GFX D: anillo SDMA1");
+    let _ = writeln!(text, "\n== D: anillo SDMA1 (VRAM, sondeo)");
+    let d = rings::sdma_ring_test(&mut card, &layout, 1, SdmaTest::Write, text, &mut |s| {
+        paso(s)
+    });
+    summary.push(if d.passed {
+        "gfx-D: OK".into()
+    } else {
+        format!("gfx-D: FALLA (leído {:#010x})", d.seen)
+    });
+
+    // E: fences por sondeo, sin interrupción.
+    mark(&mut summary, text, "E");
+    paso("GFX E: fences por sondeo");
+    let _ = writeln!(text, "\n== E: fences por sondeo (sin interrupción)");
+    let e0 = rings::sdma_ring_test(
+        &mut card,
+        &layout,
+        0,
+        SdmaTest::Fence {
+            seq: 0x1001,
+            trap: false,
+        },
+        text,
+        &mut |s| paso(s),
+    );
+    let eg = rings::gfx_ring_test_with(&mut card, &layout, Some((0x2001, false)), text, &mut |s| {
+        paso(s)
+    });
+    summary.push(match (e0.passed, eg.passed) {
+        (true, true) => "gfx-E: OK (fence SDMA0 0x1001, GFX 0x2001)".into(),
+        _ => format!("gfx-E: FALLA (SDMA0 {:#x}, GFX {:#x})", e0.seen, eg.seen),
+    });
+
+    // F: interrupciones al anillo IH, sin avisar al host (ENABLE_INTR apagado).
+    mark(&mut summary, text, "F");
+    paso("GFX F: interrupciones al anillo IH");
+    let _ = writeln!(text, "\n== F: TRAP de SDMA0 y EOP de GFX en el anillo IH");
+    let f_ok = ih_stage(&mut card, &layout, 0, false, 0x3001, text);
+    summary.push(if f_ok {
+        "gfx-F: OK (SDMA_TRAP 0xe0 y CP_EOP 0xb5 en el IH)".into()
+    } else {
+        "gfx-F: FALLA (ver entradas IV en gfx.txt)".into()
+    });
+
+    // G: lo mismo, con MSI hacia VFIO. Necesita bus master y DMA a una página del host
+    // (la dummy page del IH y el propio mensaje MSI). No depende de F: si el IH solo
+    // escribe con ENABLE_INTR encendido, F falla pero G puede pasar.
+    if !(e0.passed && eg.passed) {
+        summary.push("gfx-G: SALTADO (las fences de E no llegaron)".into());
+    } else {
+        mark(&mut summary, text, "G");
+        paso("GFX G: MSI por VFIO");
+        let _ = writeln!(text, "\n== G: interrupción MSI entregada a VFIO");
+        summary.push(msi_stage(vfio, &mut card, &layout, text));
+    }
     paso("GFX: fin");
     summary
+}
+
+/// TRAP de SDMA0 y EOP de GFX con el IH encendido; `true` si ambas entradas llegan.
+fn ih_stage(
+    card: &mut dyn Card,
+    layout: &RingLayout,
+    dummy_page: u64,
+    interrupts: bool,
+    seq: u32,
+    text: &mut String,
+) -> bool {
+    rings::ih_init(card, layout, dummy_page, interrupts, &mut |s| paso(s));
+    let s0 = rings::sdma_ring_test(
+        card,
+        layout,
+        0,
+        SdmaTest::Fence { seq, trap: true },
+        text,
+        &mut |s| paso(s),
+    );
+    let sg = rings::gfx_ring_test_with(card, layout, Some((seq + 1, true)), text, &mut |s| paso(s));
+    paso("IH: leer entradas");
+    let mut rptr = 0;
+    let iv = rings::ih_drain(card, layout, &mut rptr, text);
+    rings::ih_disable(card);
+    let trap = iv.iter().any(|e| e.src_id == rings::SRCID_SDMA_TRAP);
+    let eop = iv.iter().any(|e| e.src_id == rings::SRCID_CP_EOP);
+    let _ = writeln!(
+        text,
+        "fences: SDMA0 {}, GFX {}; IH: SDMA_TRAP {}, CP_EOP {}",
+        s0.passed, sg.passed, trap, eop
+    );
+    s0.passed && sg.passed && trap && eop
+}
+
+/// Etapa G. Siempre deja MSI apagado, bus master como estaba y el IH detenido.
+fn msi_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    layout: &RingLayout,
+    text: &mut String,
+) -> String {
+    let info = vfio.irq_info(IRQ_MSI);
+    let _ = writeln!(text, "MSI: {info:?} (flags, vectores)");
+    let Ok((_, n)) = info else {
+        return "gfx-G: FALLA (VFIO_DEVICE_GET_IRQ_INFO)".into();
+    };
+    if n == 0 {
+        return "gfx-G: FALLA (la tarjeta no ofrece MSI)".into();
+    }
+    // Página del host para las lecturas ficticias del IH.
+    let iova = vfio
+        .iommu_info()
+        .ok()
+        .and_then(|i| choose_window(&i, 0x1000))
+        .map(|w| w.start);
+    let Some(iova) = iova else {
+        return "gfx-G: FALLA (sin ventana IOVA)".into();
+    };
+    let dummy = match vfio.map_dma(iova, 0x1000) {
+        Ok(d) => d,
+        Err(e) => return format!("gfx-G: FALLA (MAP_DMA: {e})"),
+    };
+    let ev = match EventFd::new() {
+        Ok(e) => e,
+        Err(e) => return format!("gfx-G: FALLA (eventfd: {e})"),
+    };
+    paso("G: VFIO_DEVICE_SET_IRQS (MSI)");
+    if let Err(e) = vfio.enable_msi(&ev) {
+        return format!("gfx-G: FALLA ({e})");
+    }
+    paso("G: bus master");
+    let cmd = vfio.set_bus_master(true);
+    let _ = writeln!(
+        text,
+        "PCI COMMAND antes {cmd:?}, dummy page IOVA {:#x}",
+        dummy.iova
+    );
+    let ok = ih_stage(card, layout, dummy.iova, true, 0x4001, text);
+    paso("G: esperar el eventfd");
+    let count = ev.wait(200);
+    let _ = writeln!(text, "eventfd: {count:?} interrupción(es)");
+    paso("G: apagar MSI y bus master");
+    let _ = vfio.disable_msi();
+    if let Ok(old) = cmd {
+        if old & 4 == 0 {
+            let _ = vfio.set_bus_master(false);
+        }
+    }
+    drop(dummy);
+    match count {
+        Ok(n) if n > 0 && ok => format!("gfx-G: OK ({n} MSI recibida(s))"),
+        Ok(n) => format!(
+            "gfx-G: FALLA ({n} MSI, IH {})",
+            if ok { "bien" } else { "mal" }
+        ),
+        Err(e) => format!("gfx-G: FALLA (eventfd: {e})"),
+    }
 }
 
 fn run(
@@ -596,7 +769,15 @@ fn run(
         if let Some(dir) = gfx_dir {
             let mut gfx_text = String::new();
             let lines = if ok && mc_loaded {
-                gfx_stages(&window, bar.len() as u32, dev, dir, out, &mut gfx_text)
+                gfx_stages(
+                    &vfio,
+                    &window,
+                    bar.len() as u32,
+                    dev,
+                    dir,
+                    out,
+                    &mut gfx_text,
+                )
             } else {
                 vec!["gfx-A: SALTADO (POST o MC no salieron bien)".into()]
             };

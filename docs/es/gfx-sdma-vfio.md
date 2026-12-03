@@ -116,3 +116,25 @@ writeback de RPTR del CP quedó en 0 (el registro sí avanzó): pendiente de rev
 Esto prueba que los microcódigos cargados por el SMU corren y que ambos motores leen
 su anillo en VRAM. Siguen pendientes: fence, interrupción (IH), SDMA1 y anillos o
 destinos en memoria del host (GART).
+
+## Etapas D-G (siguiente corrida)
+
+Van detrás de A-C, en la misma sesión VFIO. Cada una guarda `gfx.txt` y marca
+`EMPEZADA` en `gfx-resumen.txt` antes de empezar, por si cuelga la máquina.
+
+| Etapa | Qué hace | Pasa si |
+|---|---|---|
+| D | SDMA1 con el mismo código que B (registros `+0x200`, `SDMA1_REGISTER_OFFSET`) | `0xDEADBEEF` en VRAM |
+| E | Fence por sondeo: SDMA0 `FENCE` (`sdma_v3_0_ring_emit_fence`, sin TRAP habilitado) y GFX `EVENT_WRITE_EOP` doble (`gfx_v8_0_ring_emit_fence_gfx`) | la secuencia aparece en VRAM |
+| F | IH como `tonga_ih_irq_init` con anillo de 64 KiB y WPTR writeback en VRAM, `ENABLE_INTR` apagado; fence de SDMA0 con `TRAP_ENABLE` y de GFX con `INT_SEL 2` y `TIME_STAMP_INT_ENABLE` | entradas `SDMA_TRAP` (0xe0) y `CP_EOP` (0xb5) en el anillo IH |
+| G | Lo mismo con `ENABLE_INTR`, MSI por `VFIO_DEVICE_SET_IRQS` hacia un eventfd, bus master y una página del host mapeada por la IOMMU (lecturas ficticias del IH) | el eventfd cuenta al menos una MSI y F vuelve a pasar |
+
+G es la primera etapa que deja a la GPU escribir fuera de la VRAM (el mensaje MSI);
+la página del host está mapeada solo para eso. Al terminar apaga MSI, devuelve el
+bus master a como estaba, apaga el IH y deja los motores detenidos. G corre si
+pasaron las fences de E aunque F falle (puede que el IH solo escriba con
+`ENABLE_INTR`).
+
+Probado offline con la GPU simulada: registros y anillo propios de SDMA1, fences de
+los dos motores, entradas IV decodificadas como `tonga_ih_decode_iv`, IH sin
+respuesta reportado sin abortar, y que los rangos de VRAM no se solapan.
