@@ -336,6 +336,11 @@ impl<'a> Interpreter<'a> {
         self.rom
     }
 
+    /// Instrucciones ejecutadas en la última llamada a [`Interpreter::execute_table`].
+    pub fn ops(&self) -> u64 {
+        self.ops
+    }
+
     /// Offset en la ROM de la tabla de comandos `index`, o 0 si no existe.
     pub fn table_offset(&self, index: u8) -> Result<usize, Error> {
         Ok(usize::from(
