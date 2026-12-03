@@ -30,6 +30,9 @@ de la memoria del SMC se da vuelta cada dword (`smu74::smc_bytes_from_dump`).
 | `Ulv` (0x10 bytes) | `usUlvVoltageOffset` + regulador SVI2 de VDDC | `smu74::link::ulv` |
 | `ACPILevel` (0x30 bytes) | sclk de arranque de FirmwareInfo | `smu74::acpi::acpi_level` |
 | `MemoryACPILevel` (0x18 bytes) | mclk de arranque de FirmwareInfo | `smu74::acpi::memory_acpi_level` |
+| `MCArbDramTimingTable` (8 × 4 entradas) | tabla de comandos DynamicMemorySettings (63) | `smu74::arb::arb_entry` |
+| `FanTable` (36 bytes) | tabla de ventilador de PowerPlay + 3 registros | `smu74::fan::fan_table` |
+| voltajes de fuga (EVV) | tabla de comandos GetVoltageInfo (80) + fusibles | `smu74::evv::evv_voltages` |
 
 En la Nitro+, VDDCI va por GPIO con 4 valores (800, 850, 900 y 950 mV). MVDD no tiene
 control: el cap está apagado, así que cada nivel usa el MVDD de arranque, que es 0.
@@ -138,7 +141,36 @@ Los voltajes de fuga que puso amdgpu para este chip (EVV):
 Los campos de estado que difieren son los esperados: amdgpu ya activó todos los niveles,
 el deep sleep (divisores 3 y 4 en los niveles 0 y 1) y el stutter de memoria.
 
+## Tiempos de memoria, ventilador y EVV
+
+**Tiempos de memoria.** amdgpu no los calcula: corre la tabla 63 de la VBIOS para cada par
+(nivel de sclk, nivel de mclk) y lee lo que dejó en `MC_ARB_DRAM_TIMING`,
+`MC_ARB_DRAM_TIMING2` y `MC_ARB_BURST_TIME`. En la Nitro+ esa tabla solo toca esos tres
+registros y lee `BIOS_SCRATCH_4`, así que corre contra una tarjeta simulada. Los tiempos
+dependen de la memoria montada: con Samsung (módulo 1) salen otros que con Hynix
+(módulo 2). La tabla del SMC reserva 4 columnas de mclk aunque haya 3 niveles.
+
+| Contra el SMC del 2026-12-03 | Resultado |
+|---|---|
+| 24 entradas (8 sclk × 3 mclk), Hynix | iguales |
+
+**Ventilador.** Sale de la tabla de ventilador de PowerPlay (revisión 9, la de Polaris) y de
+tres valores del hardware: `FMAX_DUTY100` (135), el sensor y el reloj de referencia (25 MHz:
+100 MHz con `XTALIN_DIVIDE`). Con esos valores la tabla es igual a la del SMC: 40/65/109 °C,
+pendientes 17 y 22, PWM mínimo 27, período 156250. `polaris-smcdump` ahora guarda esos
+registros en `smc-regs.txt`; hasta tenerlos, la comparación los toma de la propia tabla.
+
+**EVV.** Los IDs `0xff02..0xff08` se resuelven con la tabla 80 de la VBIOS, que en esta ROM
+solo lee dos fusibles del SMU (`0xc0100038` y `0xc010010c`). Con fusibles en 0 da el valor por
+defecto, 1150 mV. `polaris-smcdump` ahora guarda los 128 dwords de `SMU_EFUSE_*`; con ellos
+`pp-tables` calcula los voltajes y los compara con los del SMC (775, 975, 1081, 1175, 1150,
+1150 y 1150 mV). Falta esa lectura del live.
+
+```sh
+cargo run -p polaris-atombios --example pp-tables -- <rom> <dir-smc> <facts.txt>
+```
+
 ## Pendiente
 
-- Voltajes de fuga (EVV) desde Rust: necesita la tarjeta (VFIO).
-- Tabla de ventilador y de temporización de memoria (`MCArbDramTimingTable`).
+- EVV: comparar con fusibles reales (`smc-regs.txt` del próximo arranque de Linux).
+- Ventilador: confirmar `FMAX_DUTY100`, sensor y reloj con `smc-regs.txt`.

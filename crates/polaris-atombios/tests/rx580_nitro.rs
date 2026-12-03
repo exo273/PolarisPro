@@ -227,3 +227,25 @@ fn pcie_table_and_ulv() {
     // Entrada 0 = ULV; después Gen1 x16 y Gen3 x16. Esta ROM no trae reloj del BIF.
     assert_eq!(rows, [(0, 16, 0), (0, 16, 0), (2, 16, 0)]);
 }
+
+#[test]
+fn fan_thermal_and_powertune() {
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    let pp = PowerPlay::new(&bios).unwrap();
+    let f = pp.fan_table().unwrap().unwrap();
+    // Revisión 9: ATOM_Polaris_Fan_Table.
+    assert_eq!((f.revision, f.t_hyst), (9, 3));
+    assert_eq!(
+        (f.t_min, f.t_med, f.t_high, f.t_max),
+        (4000, 6500, 8500, 10900)
+    );
+    assert_eq!((f.pwm_min, f.pwm_med, f.pwm_high), (2000, 4000, 6000));
+    assert_eq!(
+        (f.minimum_pwm_limit, f.min_fan_sclk_acoustic_limit),
+        (18, 141_100)
+    );
+    let t = pp.thermal_controller().unwrap().unwrap();
+    assert!(!t.no_fan());
+    assert_eq!(pp.clock_stretch_amount().unwrap(), 2);
+}

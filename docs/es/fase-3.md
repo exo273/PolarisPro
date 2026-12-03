@@ -241,6 +241,29 @@ cargo run -p polaris-atombios --example atom-walk
 cargo run --release -p polaris-atombios --example atom-dryrun
 ```
 
+### Preparado para el live: ASIC_Init en ensayo
+
+`polaris-post --ensayo` corre ASIC_Init de la VBIOS con el intérprete de Rust sobre la
+tarjeta real, por VFIO. En ensayo el intérprete **lee** los registros de verdad, pero sus
+escrituras no llegan a la tarjeta: quedan en una capa encima (`polaris_linux::atom_card`), y
+las lecturas siguientes de esos registros devuelven lo escrito. Los pares índice/dato del
+SMC que usa la VBIOS también se simulan; para leer la SRAM del SMC se usa el par 11, igual
+que `polaris-vfio`.
+
+La tarjeta ya viene con POST (lo hizo la BIOS del PC al arrancar), así que el ensayo dice
+qué haría la VBIOS sobre ese estado:
+
+| Archivo | Qué trae |
+|---|---|
+| `post-resumen.txt` | resultado, instrucciones, lecturas, escrituras, dónde se quedó esperando |
+| `post-escrituras.txt` | cada registro que escribiría: valor actual, valor nuevo, igual o CAMBIA |
+| `post-accesos.txt` | los primeros 4000 accesos |
+| `vbios-vfio.rom` | la ROM leída por VFIO, que es la que usa el intérprete |
+
+Va en `polaris-linux.sh` después de `polaris-vfio`, solo si este terminó bien. Probado en el
+Mac sobre un BAR simulado: mismo resultado que `atom-dryrun` y ninguna escritura al BAR.
+El POST real (con escrituras) queda para cuando el ensayo se vea bien.
+
 ## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
 
 ### Firmware (`polaris-firmware`)

@@ -12,6 +12,9 @@
 //! Los offsets salen de compilar `smu74.h`/`smu74_discrete.h` (MIT) con clang.
 
 pub mod acpi;
+pub mod arb;
+pub mod evv;
+pub mod fan;
 pub mod levels;
 pub mod link;
 pub mod voltage;

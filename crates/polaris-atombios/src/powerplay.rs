@@ -76,6 +76,44 @@ pub struct PcieLevel {
     pub pcie_sclk: u32,
 }
 
+/// Lo que usa amdgpu de `ATOM_Tonga_Fan_Table` / `ATOM_Fiji_Fan_Table` /
+/// `ATOM_Polaris_Fan_Table` (`init_thermal_controller`). Las tres empiezan igual.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FanTable {
+    pub revision: u8,
+    /// Histéresis de temperatura, en °C.
+    pub t_hyst: u8,
+    /// Temperaturas en centésimas de °C.
+    pub t_min: u16,
+    pub t_med: u16,
+    pub t_high: u16,
+    /// PWM en centésimas de %.
+    pub pwm_min: u16,
+    pub pwm_med: u16,
+    pub pwm_high: u16,
+    pub t_max: u16,
+    pub control_mode: u8,
+    pub pwm_max: u16,
+    /// `ulMinFanSCLKAcousticLimit`, en 10 kHz (amdgpu lo divide por 100 para el SMC).
+    pub min_fan_sclk_acoustic_limit: u32,
+    pub target_temperature: u8,
+    pub minimum_pwm_limit: u8,
+}
+
+/// Lo que usa amdgpu de `ATOM_Tonga_Thermal_Controller`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThermalController {
+    pub kind: u8,
+    pub fan_parameters: u8,
+}
+
+impl ThermalController {
+    /// `ATOM_TONGA_PP_FANPARAMETERS_NOFAN`.
+    pub fn no_fan(&self) -> bool {
+        self.fan_parameters & 0x80 != 0
+    }
+}
+
 /// Subtabla `{ ucRevId, ucNumEntries, entries[] }` con registros de tamaño fijo.
 #[derive(Clone, Copy)]
 pub struct Records<'a, T> {
@@ -124,6 +162,11 @@ const MCLK_DEP_OFFSET: usize = 43;
 const SCLK_DEP_OFFSET: usize = 45;
 const VDDC_LOOKUP_OFFSET: usize = 47;
 const PCIE_TABLE_OFFSET: usize = 61;
+const FAN_TABLE_OFFSET: usize = 37;
+const THERMAL_CONTROLLER_OFFSET: usize = 39;
+const POWERTUNE_TABLE_OFFSET: usize = 57;
+/// `usClockStretchAmount` en `ATOM_Tonga/Fiji/Polaris_PowerTune_Table`.
+const POWERTUNE_CLOCK_STRETCH: usize = 0x19;
 
 fn read_sclk(rom: Rom<'_>, at: usize, rev: u8) -> Result<SclkLevel, Error> {
     let cks = rom.u8(at + 10)?;
@@ -255,5 +298,55 @@ impl<'a> PowerPlay<'a> {
             read_pcie,
         )
         .map(Some)
+    }
+
+    fn subtable(&self, pointer: usize) -> Result<Option<usize>, Error> {
+        match self.rom.u16(self.base + pointer)? {
+            0 => Ok(None),
+            off => Ok(Some(self.base + usize::from(off))),
+        }
+    }
+
+    /// `usFanTableOffset`. `None` si no hay: amdgpu deja el ventilador al hardware.
+    pub fn fan_table(&self) -> Result<Option<FanTable>, Error> {
+        let Some(at) = self.subtable(FAN_TABLE_OFFSET)? else {
+            return Ok(None);
+        };
+        let r = self.rom;
+        Ok(Some(FanTable {
+            revision: r.u8(at)?,
+            t_hyst: r.u8(at + 1)?,
+            t_min: r.u16(at + 2)?,
+            t_med: r.u16(at + 4)?,
+            t_high: r.u16(at + 6)?,
+            pwm_min: r.u16(at + 8)?,
+            pwm_med: r.u16(at + 10)?,
+            pwm_high: r.u16(at + 12)?,
+            t_max: r.u16(at + 14)?,
+            control_mode: r.u8(at + 16)?,
+            pwm_max: r.u16(at + 17)?,
+            min_fan_sclk_acoustic_limit: r.u32(at + 23)?,
+            target_temperature: r.u8(at + 27)?,
+            minimum_pwm_limit: r.u8(at + 28)?,
+        }))
+    }
+
+    /// `usThermalControllerOffset`.
+    pub fn thermal_controller(&self) -> Result<Option<ThermalController>, Error> {
+        let Some(at) = self.subtable(THERMAL_CONTROLLER_OFFSET)? else {
+            return Ok(None);
+        };
+        Ok(Some(ThermalController {
+            kind: self.rom.u8(at + 1)?,
+            fan_parameters: self.rom.u8(at + 4)?,
+        }))
+    }
+
+    /// `usClockStretchAmount` de la tabla PowerTune (0 si no hay tabla).
+    pub fn clock_stretch_amount(&self) -> Result<u16, Error> {
+        match self.subtable(POWERTUNE_TABLE_OFFSET)? {
+            Some(at) => self.rom.u16(at + POWERTUNE_CLOCK_STRETCH),
+            None => Ok(0),
+        }
     }
 }

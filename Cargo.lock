@@ -14,6 +14,7 @@ version = "0.1.0"
 name = "polaris-linux"
 version = "0.1.0"
 dependencies = [
+ "polaris-atombios",
  "polaris-firmware",
  "polaris-pro-core",
  "polaris-regs",

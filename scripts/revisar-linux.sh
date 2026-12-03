@@ -71,6 +71,8 @@ for card in "$dir"/collect/*/; do
     fi
     paso "enlace PCIe, ULV y ACPI (pp-link, PCIE=$pcie PCIE_DPM=$pdpm)" \
       env PCIE="$pcie" PCIE_DPM="$pdpm" KICKER="$(kicker "$dev" "$rev")" "$ex/pp-link" "$rom" "$smc"
+    paso "tiempos de memoria, ventilador y EVV (pp-tables)" \
+      "$ex/pp-tables" "$rom" "$smc" "$card/facts.txt"
   else
     echo "  (sin volcado del SMC: no comparo la tabla DPM)"
     echo
