@@ -353,11 +353,19 @@ vfio_ready() {
   echo "vfio-pci disable_idle_d3=$(cat /sys/module/vfio_pci/parameters/disable_idle_d3 2>/dev/null)"
 }
 
+# Anota un subpaso del bind en el USB y lo baja al disco antes de darlo. Si la máquina
+# se cuelga (p. ej. al soltar amdgpu), la última línea dice dónde.
+bind_paso() {
+  echo "$(date +%H:%M:%S.%N | cut -c1-12) $*" >> "$out/vfio-bind-pasos.txt"
+  sync "$out/vfio-bind-pasos.txt" 2>/dev/null || sync
+}
+
 vfio_bind() {
   local g f p
+  bind_paso "detener display-manager"
   systemctl stop display-manager 2>/dev/null || true
   for v in /sys/class/vtconsole/vtcon*; do
-    grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+    grep -q "frame buffer" "$v/name" 2>/dev/null && { bind_paso "soltar consola $v"; echo 0 > "$v/bind"; }
   done
   for g in $(polaris_gpus); do
     for f in $(funcs_of "$g"); do
@@ -365,10 +373,14 @@ vfio_bind() {
       [ "$(driver_of "$f")" = vfio-pci ] && { echo "$f -> vfio-pci (ya estaba)"; continue; }
       # Sin reset: vfio-pci resetea al abrir y cerrar si puede, y eso borraría el POST
       # contra el que se compara.
+      bind_paso "$f: reset_method vacío"
       [ -w "$p/reset_method" ] && echo > "$p/reset_method" 2>/dev/null
+      bind_paso "$f: unbind de $(driver_of "$f") ($(cat "$p/power_state" 2>/dev/null), runtime $(cat "$p/power/runtime_status" 2>/dev/null))"
       [ -e "$p/driver" ] && echo "$f" > "$p/driver/unbind" 2>/dev/null
+      bind_paso "$f: unbind hecho, enlazar vfio-pci"
       echo vfio-pci > "$p/driver_override" 2>/dev/null
       echo "$f" > /sys/bus/pci/drivers_probe 2>/dev/null
+      bind_paso "$f: ahora en $(driver_of "$f")"
       [ "$(driver_of "$f")" = vfio-pci ] || { echo "ERROR: $f quedó en $(driver_of "$f")"; return 1; }
       echo "$f -> vfio-pci (grupo $(basename "$(readlink -f "$p/iommu_group" 2>/dev/null)"))"
     done
@@ -388,7 +400,8 @@ pci_estado() {
 }
 
 export vfio_param
-export -f vfio_ready vfio_bind pci_estado
+export out
+export -f vfio_ready vfio_bind bind_paso pci_estado
 
 if [ "$vfio" = 0 ]; then
   nota "vfio: SALTADO (--sin-vfio)"
