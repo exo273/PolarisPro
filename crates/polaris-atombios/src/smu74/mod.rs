@@ -13,6 +13,7 @@
 
 pub mod acpi;
 pub mod arb;
+pub mod fan;
 pub mod levels;
 pub mod link;
 pub mod voltage;
