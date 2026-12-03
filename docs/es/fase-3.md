@@ -9,7 +9,7 @@ en macOS. Un error ahí cierra un proceso o, en el peor caso, obliga a reiniciar
 | Paso | Qué hace | amdgpu | Pantalla | Riesgo |
 |---|---|---|---|---|
 | 3.1 | Rust lee registros reales por el BAR de MMIO, solo lectura | cargado | sigue | casi nulo |
-| 3.2 | Lecturas indirectas (SMC, PCIE) | cargado | sigue | bajo: escribe un registro índice que amdgpu también usa |
+| 3.2 | Lecturas indirectas (SMC, PCIE), hechas por amdgpu | cargado | sigue | casi nulo |
 | 3.3 | Pasar la GPU a VFIO y leer desde ahí | descargado | **se apaga** | bajo; hace falta SSH |
 | 3.4 | Intérprete AtomBIOS y POST de la tarjeta | descargado | apagada | medio: puede colgar la GPU (se recupera reiniciando) |
 | 3.5 | GMC 8.1, IH, firmware del SMU, CP GFX8, SDMA3 | descargado | apagada | medio |
@@ -54,3 +54,31 @@ De los 8 de estado, 7 dieron igual. `SRBM_STATUS` cambió entre las dos lecturas
 (`0x20000a40` contra `0x20000040`), cosa normal mientras amdgpu trabaja.
 
 Con esto, Rust lee registros reales de la GPU con los offsets generados de Linux.
+
+## 3.2: registros indirectos (SMC y PCIE)
+
+Los registros del SMC y del puerto PCIe se leen de forma indirecta: se escribe la
+dirección en un registro índice y se lee el dato. amdgpu usa los mismos pares
+(`SMC_IND_INDEX_11`/`DATA_11`, `PCIE_INDEX`/`PCIE_DATA`) y los protege con un bloqueo.
+
+Si Rust escribiera el índice con amdgpu cargado, los dos se pisarían sin coordinarse. Por
+eso, en este paso:
+
+- `polaris-pro-core` trae el acceso indirecto (`Indirect`), probado con un MMIO de
+  prueba. Se usa en el hardware en la fase 3.3, cuando amdgpu ya no esté.
+- `polaris-mmio` lee los registros por `amdgpu_regs_smc` y `amdgpu_regs_pcie`: amdgpu
+  hace el acceso con su bloqueo. Rust los decodifica con `polaris-regs` y los compara con
+  otras vías del kernel.
+
+| Registro | Se compara con | Criterio |
+|---|---|---|
+| `CG_MULT_THERMAL_STATUS.CTF_TEMP` | `hwmon/temp1_input` | ±3 °C (cambia) |
+| `PCIE_LC_SPEED_CNTL.LC_CURRENT_DATA_RATE` | `current_link_speed` | igual |
+| SMC 0x20014 (`SMU7_Firmware_Header.Version`) | `amdgpu_firmware_info` | informativo |
+| `SMC_PC_C` | — | informativo (cambia) |
+
+`PCIE_LC_LINK_WIDTH_CNTL` (0x100100a2) no se puede leer por debugfs: amdgpu exige
+direcciones múltiplo de 4.
+
+**Estado:** código hecho, prueba en el hardware pendiente. Las pruebas en Linux se juntan
+y se corren todas juntas cuando haga falta el hardware (paso 3.3 en adelante).

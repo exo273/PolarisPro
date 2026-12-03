@@ -151,23 +151,35 @@ impl polaris_pro_core::Mmio for MmioMap {
     }
 }
 
-/// `debugfs/dri/N/amdgpu_regs` de la tarjeta (lecturas hechas por amdgpu).
+/// Un archivo de registros de amdgpu en `debugfs/dri/N/` (lecturas hechas por amdgpu,
+/// con sus propios bloqueos): `amdgpu_regs` (MMIO), `amdgpu_regs_smc`, `amdgpu_regs_pcie`.
 pub struct DebugfsRegs(File);
 
-impl DebugfsRegs {
-    /// Busca la carpeta `dri/N` cuyo `name` menciona el BDF de la tarjeta.
-    pub fn open(debugfs: &Path, dev: &PciDevice) -> io::Result<Self> {
-        for entry in fs::read_dir(debugfs.join("dri"))? {
-            let dir = entry?.path();
-            let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
-            if name.contains(&dev.bdf) {
-                return Ok(Self(File::open(dir.join("amdgpu_regs"))?));
-            }
+/// Carpeta `dri/N` de la tarjeta: la que nombra su BDF.
+pub fn dri_dir(debugfs: &Path, dev: &PciDevice) -> io::Result<PathBuf> {
+    for entry in fs::read_dir(debugfs.join("dri"))? {
+        let dir = entry?.path();
+        let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
+        if name.contains(&dev.bdf) {
+            return Ok(dir);
         }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "sin dri/N para esta tarjeta",
-        ))
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "sin dri/N para esta tarjeta",
+    ))
+}
+
+impl DebugfsRegs {
+    /// `amdgpu_regs`: registros MMIO; el offset es en bytes.
+    pub fn open(debugfs: &Path, dev: &PciDevice) -> io::Result<Self> {
+        Self::open_named(debugfs, dev, "amdgpu_regs")
+    }
+
+    /// Otro espacio de registros. En `amdgpu_regs_smc` y `amdgpu_regs_pcie` el offset es
+    /// la dirección del registro indirecto, y amdgpu exige que sea múltiplo de 4.
+    pub fn open_named(debugfs: &Path, dev: &PciDevice, file: &str) -> io::Result<Self> {
+        Ok(Self(File::open(dri_dir(debugfs, dev)?.join(file))?))
     }
 
     pub fn read32(&self, byte_offset: u32) -> io::Result<u32> {
@@ -176,6 +188,35 @@ impl DebugfsRegs {
         Ok(u32::from_le_bytes(b))
     }
 }
+
+/// Temperatura del núcleo en °C a partir de `CG_MULT_THERMAL_STATUS` (SMC), como
+/// `smu7_thermal_get_temperature`. Linux también mira el bit 9 de `CTF_TEMP`, pero el
+/// campo mide 9 bits (máscara `0x3fe00`), así que ese caso no ocurre.
+pub fn ctf_temp_celsius(cg_mult_thermal_status: u32) -> Option<u32> {
+    use polaris_regs::smu_7_1_3::fields::CG_MULT_THERMAL_STATUS::CTF_TEMP;
+    let t = CTF_TEMP.get(cg_mult_thermal_status);
+    (t & 0x200 == 0).then_some(t & 0x1ff)
+}
+
+/// Velocidad del enlace PCIe en GT/s a partir de `PCIE_LC_SPEED_CNTL.LC_CURRENT_DATA_RATE`.
+pub fn pcie_rate_gts(pcie_lc_speed_cntl: u32) -> Option<f32> {
+    use polaris_regs::bif_5_0::fields::PCIE_LC_SPEED_CNTL::LC_CURRENT_DATA_RATE;
+    match LC_CURRENT_DATA_RATE.get(pcie_lc_speed_cntl) {
+        0 => Some(2.5),
+        1 => Some(5.0),
+        2 => Some(8.0),
+        _ => None,
+    }
+}
+
+/// `current_link_speed` de sysfs ("8.0 GT/s PCIe") en GT/s.
+pub fn parse_link_speed(text: &str) -> Option<f32> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// Dirección en SRAM del SMC de `SMU7_Firmware_Header.Version` (smu7.h: cabecera en
+/// 0x20000, `Version` tras `Digest[5]`).
+pub const SMC_FW_HEADER_VERSION: u32 = 0x2_0000 + 5 * 4;
 
 #[cfg(test)]
 mod tests {
@@ -186,6 +227,16 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("vendor"), format!("{vendor}\n")).unwrap();
         fs::write(d.join("device"), format!("{device}\n")).unwrap();
+    }
+
+    #[test]
+    fn decoders() {
+        assert_eq!(ctf_temp_celsius(45 << 9), Some(45));
+        assert_eq!(ctf_temp_celsius((45 << 9) | 0x1ff), Some(45)); // ASIC_MAX_TEMP no cuenta
+        assert_eq!(pcie_rate_gts(2 << 13), Some(8.0));
+        assert_eq!(pcie_rate_gts(3 << 13), None);
+        assert_eq!(parse_link_speed("8.0 GT/s PCIe\n"), Some(8.0));
+        assert_eq!(parse_link_speed("Unknown"), None);
     }
 
     #[test]
