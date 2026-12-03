@@ -80,8 +80,50 @@ eso, en este paso:
 `PCIE_LC_LINK_WIDTH_CNTL` (0x100100a2) no se puede leer por debugfs: amdgpu exige
 direcciones múltiplo de 4.
 
-**Estado:** código hecho, prueba en el hardware pendiente. Las pruebas en Linux se juntan
-y se corren todas juntas cuando haga falta el hardware (paso 3.3 en adelante).
+**Estado:** código hecho, prueba en el hardware pendiente. Va en la tanda `antes` de
+`linux-run-all.sh` (ver 3.3).
+
+## 3.3: la tarjeta por VFIO, sin amdgpu
+
+`polaris-linux::vfio` abre la tarjeta como pide `include/uapi/linux/vfio.h`: contenedor,
+grupo y dispositivo. Usa el espacio de configuración y el BAR 5 mapeado, ahora con
+escritura, porque los pares índice/dato del SMC y del PCIE ya son solo de Rust. Todavía
+no hay DMA, así que sin IOMMU (VT-d apagado) basta el modo sin IOMMU de VFIO.
+
+vfio-pci resetea la tarjeta al abrirla y al cerrarla, si el kernel sabe cómo. Un reset
+borraría el POST, y la prueba compara contra la tarjeta ya iniciada. Por eso
+`linux-vfio.sh bind` vacía `reset_method` en cada función, y `unbind` lo vuelve a poner
+en `default`.
+
+`polaris-vfio --expect esperados.txt` compara contra lo guardado con amdgpu cargado:
+
+| Qué | Cómo | Criterio |
+|---|---|---|
+| vendor/device | región de configuración | igual que sysfs |
+| 8 registros estables | BAR 5 | igual que con amdgpu |
+| `SMU7_Firmware_Header.Version` | `SMC_IND_INDEX_11` desde Rust | igual que con amdgpu |
+| temperatura | `CG_MULT_THERMAL_STATUS` desde Rust | entre 10 y 100 °C |
+| enlace PCIe | `PCIE_INDEX` desde Rust | igual que `current_link_speed` |
+| ROM | región ROM | informativo (firma 55 AA) |
+
+### Todas las pruebas de Linux juntas
+
+`scripts/build-linux.sh` compila `polaris-mmio`, `polaris-vfio` y `polaris-fwcheck` y los
+copia al USB con los scripts. En el live, desde la carpeta `polaris` del USB:
+
+```sh
+sudo bash linux-run-all.sh antes   # consola, con pantalla: 2, 3.1, 3.2, firmware
+bash linux-ssh.sh                  # consola: contraseña, sshd, muestra la IP
+sudo bash linux-run-all.sh vfio    # por SSH: la pantalla se apaga; 3.3
+sudo bash linux-run-all.sh volver  # por SSH, opcional; si no vuelve, reiniciar
+```
+
+`polaris-fwcheck` elige el firmware de cada motor como amdgpu (con `polaris_firmware::plan`)
+entre los archivos de `/lib/firmware/amdgpu` del live, y compara la versión y la "feature"
+de cada cabecera con `amdgpu_firmware_info`.
+
+Los resultados quedan en `polaris/resultados/<fecha>/` del USB, con un `resumen.txt` de
+una línea por prueba.
 
 ## 3.4 (parte sin hardware): intérprete AtomBIOS
 
