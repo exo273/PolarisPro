@@ -22,6 +22,7 @@
 # | 5b   | polaris-dma: IOMMU, mapear/desmapear 64 KiB (sin GPU) | 3.6 previo |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
+# | 7b   | (mismo proceso) microcódigos GFX/SDMA por el SMU, anillos SDMA0 y GFX | 3.6 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -442,7 +443,9 @@ else
       else
         nota "post-real: escribe en la GPU ahora ($(date +%H:%M:%S))"
         mc_fw=()
-        [ -d /tmp/polaris-fw ] && mc_fw=(--mc-fw /tmp/polaris-fw)
+        # Con el firmware del live: MC (3.5) y, en la misma sesión VFIO, microcódigos
+        # GFX/SDMA por el SMU y pruebas de anillo SDMA0/GFX (3.6, etapas A-C).
+        [ -d /tmp/polaris-fw ] && mc_fw=(--mc-fw /tmp/polaris-fw --gfx /tmp/polaris-fw)
         run post-real 120 "$bin/polaris-post" --real "$out/post-real" \
           --expect "$out/esperados.txt" "${mc_fw[@]}" --pasos "$out/post-real-pasos.txt"
       fi

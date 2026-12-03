@@ -73,3 +73,25 @@ Fuentes consultadas: [vi.c](https://github.com/torvalds/linux/blob/v6.12/drivers
 y [amdgpu_ring.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c).
 Antes de programar el hardware, contrastar el flujo con el kernel CachyOS live
 (7.3.5-2-cachyos): esta referencia es Linux v6.12.
+
+## Etapas de la próxima corrida (acumuladas)
+
+Cambiar entre macOS y el live cuesta unos 10 minutos para un script de 30 segundos,
+así que la próxima corrida lleva tres etapas encadenadas. Corren en el mismo proceso
+que el POST real (`polaris-post --real --mc-fw --gfx`), porque al cerrar VFIO la
+tarjeta se resetea. Cada etapa guarda sus registros en `gfx.txt` aunque falle, y una
+línea en `gfx-resumen.txt`; la siguiente solo corre si la anterior salió bien.
+
+| Etapa | Qué hace | Pasa si |
+|---|---|---|
+| A | Aperturas del MC como `gmc_v8_0_mc_program` (sin GART). Copia a VRAM las imágenes GFX/SDMA (con la JT del MEC) y la TOC; `SMU_DRAM_ADDR`, `DRV_DRAM_ADDR`, `LoadUcodes(0x47e)`. Si el SMC no corre, lo arranca con su firmware como `polaris10_start_smu`. | `UcodeLoadStatus` = `0x47e` |
+| B | SDMA0 como `sdma_v3_0_gfx_resume` con anillo, RPTR y destino en VRAM, sin doorbell; `WRITE_LINEAR` de `0xDEADBEEF`. Deja SDMA en HALT al terminar. | se lee `0xDEADBEEF` en VRAM |
+| C | RLC reiniciado y CP como `gfx_v8_0_cp_gfx_resume`, anillo en VRAM, sin clear state ni KIQ; `SET_UCONFIG_REG` a `SCRATCH_REG0`. Deja el CP detenido. | `SCRATCH_REG0` = `0xDEADBEEF` |
+
+Todo usa direcciones MC dentro de la VRAM (`0xF4_0000_0000` + desplazamiento), así
+que ninguna etapa hace DMA hacia el host ni necesita GART. Son pruebas por sondeo:
+no cumplen todavía el criterio 3.6 (fence con interrupción).
+
+Probado offline con una GPU simulada (`fake_gpu`): orden de mensajes, TOC que lee el
+SMC desde VRAM, ubicación del ucode y de la JT del MEC, tamaño y base de los anillos,
+motores detenidos al terminar y diagnóstico cuando nada responde.
