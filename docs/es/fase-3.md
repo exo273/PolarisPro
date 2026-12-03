@@ -337,6 +337,17 @@ Probado en el Mac sobre un BAR simulado: el orden de escrituras es el de amdgpu,
 termina con el bit 0x80 y, sin él, a los 100 ms. `polaris-linux.sh` le pasa el firmware del
 live (`/tmp/polaris-fw`, el mismo que revisa `polaris-fwcheck`).
 
+### Resultado en la tarjeta (CachyOS live, 2026-12-03): carga MC hecha
+
+En `resultados/20261203-181949`, `post-real` terminó OK. `mc-firmware.txt` confirma
+`polaris10_mc.bin` versión `0x03b4dc40`: ensayo de 24 pares `io_debug`, 8071 dwords y
+8125 escrituras; carga real de 8125 escrituras en 0,8 ms. El entrenamiento señaló
+terminado tras 1 µs; `MC_SEQ_MISC0` pasó de `0x506076f2` a `0x506076b2`, idéntico a
+amdgpu, incluido el bit 0x40. El POST quedó marcado, los ocho registros estables
+coincidieron, la prueba de 64 dwords de VRAM pasó, y la cabecera del SMC y la
+temperatura (36 °C) fueron correctas. Son comprobaciones de inicialización, no una
+prueba de estabilidad o rendimiento de toda la VRAM bajo carga.
+
 ## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
 
 ### Firmware (`polaris-firmware`)
