@@ -2,82 +2,24 @@
 //! Fase 3.1: lee registros de estado de cada Polaris por el BAR de MMIO (solo lectura)
 //! y los compara con lo que lee amdgpu por debugfs.
 //!
-//!     sudo ./polaris-mmio            # en el Linux live, con amdgpu cargado
+//!     sudo ./polaris-mmio                      # en el Linux live, con amdgpu cargado
+//!     sudo ./polaris-mmio --save esperados.txt # además guarda los valores estables
 //!
+//! El archivo de `--save` lo usa `polaris-vfio` (fase 3.3), sin amdgpu.
 //! Sale con 1 si un registro estable difiere entre Rust y amdgpu.
 
 use std::path::Path;
 
-use polaris_linux::{find_polaris, DebugfsRegs, MmioMap};
+use polaris_linux::{find_polaris, format_expected, DebugfsRegs, MmioMap, REGS, SMC_VERSION_KEY};
 use polaris_pro_core::RegisterWindow;
-use polaris_regs::{bif_5_0, byte_offset, gfx_8_0, gmc_8_1, oss_3_0};
-
-/// (bloque, nombre, offset en dwords, estable). Los "estables" no cambian mientras la
-/// tarjeta funciona (memoria, straps, configuración): deben dar igual por las dos vías.
-const REGS: &[(&str, &str, u32, bool)] = &[
-    ("gmc_8_1", "MC_SEQ_MISC0", gmc_8_1::mm::MC_SEQ_MISC0, true),
-    ("gmc_8_1", "MC_ARB_RAMCFG", gmc_8_1::mm::MC_ARB_RAMCFG, true),
-    (
-        "gmc_8_1",
-        "MC_SHARED_CHMAP",
-        gmc_8_1::mm::MC_SHARED_CHMAP,
-        true,
-    ),
-    (
-        "gmc_8_1",
-        "MC_VM_FB_LOCATION",
-        gmc_8_1::mm::MC_VM_FB_LOCATION,
-        true,
-    ),
-    (
-        "bif_5_0",
-        "CONFIG_MEMSIZE",
-        bif_5_0::mm::CONFIG_MEMSIZE,
-        true,
-    ),
-    (
-        "bif_5_0",
-        "BIOS_SCRATCH_4",
-        bif_5_0::mm::BIOS_SCRATCH_4,
-        true,
-    ),
-    (
-        "gfx_8_0",
-        "GB_ADDR_CONFIG",
-        gfx_8_0::mm::GB_ADDR_CONFIG,
-        true,
-    ),
-    (
-        "oss_3_0",
-        "CC_DRM_ID_STRAPS",
-        oss_3_0::mm::CC_DRM_ID_STRAPS,
-        true,
-    ),
-    ("gfx_8_0", "GRBM_STATUS", gfx_8_0::mm::GRBM_STATUS, false),
-    ("gfx_8_0", "GRBM_STATUS2", gfx_8_0::mm::GRBM_STATUS2, false),
-    ("gfx_8_0", "CP_STAT", gfx_8_0::mm::CP_STAT, false),
-    ("gfx_8_0", "RLC_STAT", gfx_8_0::mm::RLC_STAT, false),
-    ("oss_3_0", "SRBM_STATUS", oss_3_0::mm::SRBM_STATUS, false),
-    ("oss_3_0", "SRBM_STATUS2", oss_3_0::mm::SRBM_STATUS2, false),
-    (
-        "oss_3_0",
-        "SDMA0_STATUS_REG",
-        oss_3_0::mm::SDMA0_STATUS_REG,
-        false,
-    ),
-    (
-        "oss_3_0",
-        "SDMA1_STATUS_REG",
-        oss_3_0::mm::SDMA1_STATUS_REG,
-        false,
-    ),
-];
+use polaris_regs::byte_offset;
 
 /// Fase 3.2: registros indirectos (SMC y PCIE) leídos por amdgpu, que hace el acceso
 /// índice/dato con su propio bloqueo. Se decodifican con polaris-regs y se comparan con
 /// otras vías del kernel (hwmon, sysfs). Rust no escribe el índice mientras amdgpu está
 /// cargado: los dos usarían el mismo par sin coordinarse. Eso llega en la fase 3.3.
-fn indirect(dev: &polaris_linux::PciDevice) -> u32 {
+/// Devuelve los problemas y la versión de la cabecera del SMC.
+fn indirect(dev: &polaris_linux::PciDevice) -> (u32, Option<u32>) {
     use polaris_linux::{ctf_temp_celsius, parse_link_speed, pcie_rate_gts, SMC_FW_HEADER_VERSION};
     use polaris_regs::{bif_5_0, smu_7_1_3};
     let debugfs = Path::new("/sys/kernel/debug");
@@ -89,7 +31,7 @@ fn indirect(dev: &polaris_linux::PciDevice) -> u32 {
         (Ok(s), Ok(p)) => (s, p),
         (s, p) => {
             println!("   sin debugfs SMC/PCIE: {:?} {:?}", s.err(), p.err());
-            return 1;
+            return (1, None);
         }
     };
     let mut failed = 0;
@@ -172,10 +114,16 @@ fn indirect(dev: &polaris_linux::PciDevice) -> u32 {
         smu_7_1_3::ix::SMC_PC_C,
         smc.read32(smu_7_1_3::ix::SMC_PC_C),
     );
-    failed
+    (failed, fw)
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let save = args
+        .iter()
+        .position(|a| a == "--save")
+        .and_then(|i| args.get(i + 1).cloned());
+    let mut saved = String::new();
     let devices = match find_polaris(Path::new("/sys/bus/pci/devices")) {
         Ok(d) if !d.is_empty() => d,
         Ok(_) => {
@@ -213,7 +161,9 @@ fn main() {
             "   {:<18} {:>8} {:>12} {:>12}",
             "registro", "offset", "Rust", "amdgpu"
         );
-        for &(block, name, dword, stable) in REGS {
+        let mut stable_values = Vec::new();
+        for r in REGS {
+            let (block, name, dword, stable) = (r.block, r.name, r.dword, r.stable);
             let ours = match window.read(byte_offset(dword)) {
                 Ok(v) => v,
                 Err(e) => {
@@ -224,6 +174,9 @@ fn main() {
                     continue;
                 }
             };
+            if stable {
+                stable_values.push((name, ours));
+            }
             let theirs = debugfs
                 .as_ref()
                 .ok()
@@ -245,7 +198,21 @@ fn main() {
                 format!("{ours:#010x}")
             );
         }
-        failed += indirect(dev);
+        let (f, fw) = indirect(dev);
+        failed += f;
+        if let Some(v) = fw {
+            stable_values.push((SMC_VERSION_KEY, v));
+        }
+        saved += &format_expected(&dev.bdf, &stable_values);
+    }
+    if let Some(path) = save {
+        match std::fs::write(&path, &saved) {
+            Ok(()) => println!("\nesperados guardados en {path}"),
+            Err(e) => {
+                eprintln!("no pude escribir {path}: {e}");
+                failed += 1;
+            }
+        }
     }
     println!("\n{failed} problema(s)");
     std::process::exit(i32::from(failed > 0));

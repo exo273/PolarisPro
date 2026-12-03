@@ -11,6 +11,15 @@ description = "Herramientas de la fase 3 para Linux: acceso a la Polaris desde e
 name = "polaris-mmio"
 path = "src/bin/polaris-mmio.rs"
 
+[[bin]]
+name = "polaris-vfio"
+path = "src/bin/polaris-vfio.rs"
+
+[[bin]]
+name = "polaris-fwcheck"
+path = "src/bin/polaris-fwcheck.rs"
+
 [dependencies]
 polaris-pro-core = { path = "../polaris-pro-core" }
 polaris-regs = { path = "../polaris-regs" }
+polaris-firmware = { path = "../polaris-firmware" }
