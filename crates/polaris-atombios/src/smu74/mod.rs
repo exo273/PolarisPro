@@ -11,6 +11,9 @@
 //! antes de copiar la tabla. Los `to_smc` de aquí dan esos mismos bytes.
 //! Los offsets salen de compilar `smu74.h`/`smu74_discrete.h` (MIT) con clang.
 
+pub mod levels;
+pub mod voltage;
+
 use crate::atom::{Card, ExecError, Interpreter};
 use crate::{AtomBios, DataTable, Error};
 
@@ -18,6 +21,9 @@ use crate::{AtomBios, DataTable, Error};
 pub mod dpm_table {
     pub const SIZE: usize = 0x75c;
     pub const GRAPHICS_DPM_LEVEL_COUNT: usize = 0xd0;
+    pub const MEMORY_DPM_LEVEL_COUNT: usize = 0xd1;
+    pub const MEMORY_LEVEL_SIZE: usize = 0x18;
+    pub const MAX_MEMORY_LEVELS: usize = 4;
     pub const SHARED_RAILS: usize = 0xde;
     pub const GRAPHICS_LEVEL: usize = 0xec;
     pub const MEMORY_ACPI_LEVEL: usize = 0x2ac;
