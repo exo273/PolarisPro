@@ -26,7 +26,8 @@ un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se 
 - **Fase 2 (bloque B) — hecha y cotejada con amdgpu en Linux** ([fase-2.md](fase-2.md)). Registros de los 5 bloques generados; PowerPlay, VRAM y conectores leídos de la ROM real.
 - **Fase 1 (bloque C) — hecha**: familias Metal 3/4, objetos MTL4 falsos y traza de MPS, en un proceso de prueba.
 - **Fase 3** ([fase-3.md](fase-3.md)): 3.1 hecho en hardware; 3.2 hecho en código; intérprete AtomBIOS (3.4) hecho sin hardware; plan y cabeceras de firmware y paquetes PM4/SDMA (3.5/3.6) hechos sin hardware. 3.3 (VFIO) listo para probar: todas las pruebas de Linux van juntas en `tools/linux-run-all.sh`.
-- Fases 4-10: no empezadas (ver plan.md §7).
+- **Fase 4** ([fase-4.md](fase-4.md)): empezada sin hardware. Rangos de sclk y `SclkSetting` salen de la VBIOS; se comparan con la tabla que amdgpu deja en el SMC (`polaris-smcdump`, sin VFIO).
+- Fases 5-10: no empezadas (ver plan.md §7).
 
 ## Orden de ejecución
 
