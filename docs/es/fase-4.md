@@ -16,7 +16,13 @@ Para comprobarla no hace falta VFIO: basta con leer la tabla que dejó amdgpu.
 El SMC es big-endian. `amdgpu_regs_smc` devuelve cada dword tal cual; para volver al orden
 de la memoria del SMC se da vuelta cada dword (`smu74::smc_bytes_from_dump`).
 
-## Hecho sin hardware
+## Lectura de la VBIOS y comparación con hardware
+
+Las tablas PowerPlay se calculan desde la VBIOS. Los campos que dependen de la tarjeta
+(voltage EVV, registros del ventilador, tipo de memoria) se obtienen del volcado Linux.
+En la RX 580 Nitro+, `scripts/revisar-linux.sh` comparó `sclk-pll`, `pp-levels`,
+`pp-link` y `pp-tables` contra amdgpu sin diferencias en los campos calculados.
+Los campos de estado que Linux cambia en ejecución se anotan por separado.
 
 | Parte de la tabla | Viene de | Código |
 |---|---|---|
@@ -43,10 +49,11 @@ control: el cap está apagado, así que cada nivel usa el MVDD de arranque, que 
 | 1000 MHz | 800 mV | 850 mV |
 | 2000 MHz | 950 mV | 950 mV |
 
-Los niveles de sclk 1 a 7 usan IDs de fuga (0xff02 a 0xff08). amdgpu los cambia por el
-voltaje que mide en cada chip con sus fusibles (EVV). Sin hardware no se puede. El ejemplo
-`pp-levels` los toma del volcado del SMC y los muestra. Calcularlos desde Rust queda para
-cuando haya acceso a la tarjeta por VFIO.
+Los niveles de sclk 1 a 7 usan IDs de fuga (0xff02 a 0xff08). amdgpu los resuelve
+con los fusibles de cada chip (EVV). Rust hace el mismo cálculo con los fusibles
+recogidos por `polaris-smcdump`; la corrida `20261203-181949` coincidió en los siete
+voltajes. `pp-levels` también lee esos voltajes de la tabla del SMC para comparar los
+niveles de frecuencia y memoria.
 
 Algunos campos dependen del estado del sistema y no de la VBIOS: qué niveles están
 activos, el deep sleep, el stutter y la histéresis del perfil de energía. `pp-levels` los
@@ -158,13 +165,14 @@ dependen de la memoria montada: con Samsung (módulo 1) salen otros que con Hyni
 tres valores del hardware: `FMAX_DUTY100` (135), el sensor y el reloj de referencia (25 MHz:
 100 MHz con `XTALIN_DIVIDE`). Con esos valores la tabla es igual a la del SMC: 40/65/109 °C,
 pendientes 17 y 22, PWM mínimo 27, período 156250. `polaris-smcdump` ahora guarda esos
-registros en `smc-regs.txt`; hasta tenerlos, la comparación los toma de la propia tabla.
+registros en `smc-regs.txt`. La corrida `20261203-181949` los leyó del hardware y la
+tabla calculada por Rust coincidió con el SMC.
 
 **EVV.** Los IDs `0xff02..0xff08` se resuelven con la tabla 80 de la VBIOS, que en esta ROM
 solo lee dos fusibles del SMU (`0xc0100038` y `0xc010010c`). Con fusibles en 0 da el valor por
 defecto, 1150 mV. `polaris-smcdump` ahora guarda los 128 dwords de `SMU_EFUSE_*`; con ellos
 `pp-tables` calcula los voltajes y los compara con los del SMC (775, 975, 1081, 1175, 1150,
-1150 y 1150 mV). Falta esa lectura del live.
+1150 y 1150 mV). La corrida `20261203-181949` coincidió en los siete IDs.
 
 ```sh
 cargo run -p polaris-atombios --example pp-tables -- <rom> <dir-smc> <facts.txt>
@@ -172,5 +180,6 @@ cargo run -p polaris-atombios --example pp-tables -- <rom> <dir-smc> <facts.txt>
 
 ## Pendiente
 
-- EVV: comparar con fusibles reales (`smc-regs.txt` del próximo arranque de Linux).
-- Ventilador: confirmar `FMAX_DUTY100`, sensor y reloj con `smc-regs.txt`.
+Integrar el control de potencia en un driver que pueda cambiar estados en hardware.
+Las comparaciones actuales verifican tablas y voltajes; no prueban transiciones DPM,
+protecciones térmicas ni estabilidad bajo carga.
