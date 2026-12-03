@@ -12,6 +12,7 @@
 //! Los offsets salen de compilar `smu74.h`/`smu74_discrete.h` (MIT) con clang.
 
 pub mod levels;
+pub mod link;
 pub mod voltage;
 
 use crate::atom::{Card, ExecError, Interpreter};
@@ -22,6 +23,7 @@ pub mod dpm_table {
     pub const SIZE: usize = 0x75c;
     pub const GRAPHICS_DPM_LEVEL_COUNT: usize = 0xd0;
     pub const MEMORY_DPM_LEVEL_COUNT: usize = 0xd1;
+    pub const LINK_LEVEL_COUNT: usize = 0xd2;
     pub const MEMORY_LEVEL_SIZE: usize = 0x18;
     pub const MAX_MEMORY_LEVELS: usize = 4;
     pub const SHARED_RAILS: usize = 0xde;
@@ -29,8 +31,11 @@ pub mod dpm_table {
     pub const MEMORY_ACPI_LEVEL: usize = 0x2ac;
     pub const MEMORY_LEVEL: usize = 0x2c4;
     pub const LINK_LEVEL: usize = 0x324;
+    pub const LINK_LEVEL_SIZE: usize = 0x10;
+    pub const MAX_LINK_LEVELS: usize = 8;
     pub const ACPI_LEVEL: usize = 0x3a4;
     pub const ULV: usize = 0x574;
+    pub const PCIE_BOOT_LINK_LEVEL: usize = 0x640;
     pub const SCLK_FCW_RANGE_TABLE: usize = 0x6e4;
     pub const GRAPHICS_LEVEL_SIZE: usize = 0x38;
     pub const MAX_GRAPHICS_LEVELS: usize = 8;
@@ -223,6 +228,21 @@ pub fn sclk_setting(it: &mut Interpreter<'_>, clock: u32) -> Result<SclkSetting,
     })
 }
 
+/// `atomctrl_get_dfs_pll_dividers_vi`: el divisor DFS (`ucPostDiv`) para `clock`
+/// (10 kHz), y el reloj que resulta. Es la misma tabla 60 con el tipo de reloj por defecto.
+pub fn dfs_divider(it: &mut Interpreter<'_>, clock: u32) -> Result<(u8, u32), SclkError> {
+    // COMPUTE_GPU_CLOCK_OUTPUT_PARAMETERS_V1_6: ulClock:24 | ucPostDiv:8 (entrada 0).
+    let mut ps = [0u32; 16];
+    ps[0] = clock & 0x00ff_ffff;
+    let mut card = NoHardware { touched: None };
+    it.execute_table(&mut card, COMPUTE_MEMORY_ENGINE_PLL, &mut ps)
+        .map_err(SclkError::Exec)?;
+    if let Some(reg) = card.touched {
+        return Err(SclkError::TouchedHardware(reg));
+    }
+    Ok(((ps[0] >> 24) as u8, ps[0] & 0x00ff_ffff))
+}
+
 /// Bytes del SMC tal como quedan en el archivo de `polaris-smcdump` (dwords leídos por
 /// `amdgpu_regs_smc`, guardados little-endian): se da vuelta cada dword para recuperar
 /// el orden de la memoria del SMC.
@@ -295,5 +315,8 @@ mod tests {
         assert_eq!((s.fcw_int, s.fcw_frac, s.pll_range), (0x38, 0x70a3, 2));
         let r = info.ranges[usize::from(s.pll_range)];
         assert_eq!(r.postdiv, 2);
+        // DFS: 300 MHz sale exacto con divisor 48; 0 (tabla de BIF sin reloj) da 127.
+        assert_eq!(dfs_divider(&mut it, 30000), Ok((48, 30000)));
+        assert_eq!(dfs_divider(&mut it, 0).unwrap().0, 127);
     }
 }
