@@ -11,6 +11,7 @@
 //! antes de copiar la tabla. Los `to_smc` de aquí dan esos mismos bytes.
 //! Los offsets salen de compilar `smu74.h`/`smu74_discrete.h` (MIT) con clang.
 
+pub mod acpi;
 pub mod levels;
 pub mod link;
 pub mod voltage;
