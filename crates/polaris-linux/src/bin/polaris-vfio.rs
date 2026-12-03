@@ -8,8 +8,24 @@
 //! nadie más usa los pares índice/dato, el SMC y el PCIE directamente desde Rust.
 //! Solo escribe los registros índice (`SMC_IND_INDEX_11`, `PCIE_INDEX`).
 //! Sale con 1 si algo difiere.
+//!
+//! Con `--pasos <archivo>` anota cada paso antes de darlo y lo baja al disco (fsync).
+//! Si la máquina entera se cuelga, la última línea dice dónde.
 
+use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
+
+static STEPS: OnceLock<std::fs::File> = OnceLock::new();
+
+/// Anota un paso en pantalla y, si hay `--pasos`, en el archivo ya sincronizado.
+fn paso(what: &str) {
+    println!("   [paso] {what}");
+    if let Some(mut f) = STEPS.get() {
+        let _ = writeln!(f, "{what}");
+        let _ = f.sync_all();
+    }
+}
 
 use polaris_linux::vfio::{VfioDevice, REGION_CONFIG, REGION_ROM};
 use polaris_linux::{
@@ -21,6 +37,7 @@ use polaris_regs::{bif_5_0, byte_offset, smu_7_1_3};
 
 fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
     let mut failed = 0;
+    paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = match VfioDevice::open(dev) {
         Ok(v) => v,
         Err(e) => {
@@ -38,6 +55,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
     );
 
     // Espacio de configuración: vendor/device deben ser los de sysfs.
+    paso("leer espacio de configuración");
     match vfio.region(REGION_CONFIG).and_then(|r| vfio.read32(&r, 0)) {
         Ok(id) => {
             let ok = id == (u32::from(dev.device) << 16 | 0x1002);
@@ -55,6 +73,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
         }
     }
     // ROM: solo se mira la firma 55 AA (informativo; puede no estar expuesta).
+    paso("leer firma de la ROM");
     match vfio.region(REGION_ROM) {
         Ok(r) if r.size > 0 => {
             let mut sig = [0u8; 2];
@@ -73,6 +92,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
         _ => println!("   ROM: no expuesta (informativo)"),
     }
 
+    paso("mapear BAR5");
     let bar = match vfio.map_bar5() {
         Ok(b) => b,
         Err(e) => {
@@ -87,6 +107,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
         println!("   (sin valores esperados para {}; solo muestro)", dev.bdf);
     }
     println!("   {:<20} {:>12} {:>12}", "registro", "VFIO", "con amdgpu");
+    paso("leer registros estables por BAR5");
     for r in REGS.iter().filter(|r| r.stable) {
         let ours = window.read(byte_offset(r.dword));
         let w = want(r.name);
@@ -105,6 +126,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
 
     // Indirectos, ahora desde Rust: amdgpu ya no usa los pares índice/dato.
     println!("\n   -- indirectos desde Rust (SMC_IND_INDEX_11, PCIE_INDEX)");
+    paso("leer SMC y PCIE por índice/dato");
     let smc = Indirect::new(&window, SMC_INDEX, SMC_DATA, false);
     let pcie = Indirect::new(&window, PCIE_INDEX, PCIE_DATA, true);
     match (smc.read(SMC_FW_HEADER_VERSION), want(SMC_VERSION_KEY)) {
@@ -153,6 +175,7 @@ fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
         }
         (o, t) => println!("   enlace PCIe          registro {o:?}, sysfs {t:?}"),
     }
+    paso("fin de la tarjeta");
     failed
 }
 
@@ -164,6 +187,22 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("no pude leer {p}: {e}")))
         .unwrap_or_default();
+    if let Some(p) = args
+        .iter()
+        .position(|a| a == "--pasos")
+        .and_then(|i| args.get(i + 1))
+    {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
+            Ok(f) => {
+                let _ = STEPS.set(f);
+            }
+            Err(e) => eprintln!("no pude abrir {p}: {e}"),
+        }
+    }
     let devices = match find_polaris(Path::new("/sys/bus/pci/devices")) {
         Ok(d) => d,
         Err(e) => {

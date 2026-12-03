@@ -24,6 +24,20 @@
 # línea por prueba. Traer esa carpeta al Mac.
 set -uo pipefail
 
+# sudo vacía SSH_CONNECTION del entorno, así que además de la variable se mira la
+# cadena de procesos: si un sshd es ancestro, la sesión es remota.
+en_ssh() {
+  [ -n "${SSH_CONNECTION:-}" ] && return 0
+  local p=$$
+  while [ "$p" -gt 1 ]; do
+    case "$(ps -o comm= -p "$p" 2>/dev/null)" in sshd*) return 0 ;; esac
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -gt 1 ] || return 1
+  done
+  return 1
+}
+
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root (sudo)" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 cmd="${1:-}"
@@ -50,13 +64,23 @@ else
 fi
 
 # run <nombre> <orden...>: guarda la salida y anota OK/FALLA en el resumen.
+# Si ya hay una salida con ese nombre, la nueva lleva la hora: nunca se pisa una
+# salida vieja. El resumen anota la hora de inicio antes de correr, así una prueba
+# que se cuelga deja rastro.
 run() {
   local name="$1"; shift
-  echo "===== $name"
-  "$@" 2>&1 | tee "$out/$name.txt"
+  local file="$out/$name.txt"
+  [ -e "$file" ] && file="$out/$name-$(date +%H%M%S).txt"
+  echo "===== $name -> $(basename "$file")"
+  echo "$name: empieza $(date +%H:%M:%S)" >> "$out/resumen.txt"
+  sync
+  "$@" 2>&1 | tee "$file"
   local rc="${PIPESTATUS[0]}"
-  local verdict=OK; [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  local verdict=OK
+  [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  [ "$rc" -eq 124 ] && verdict="FALLA (pasó el tiempo límite)"
   echo "$name: $verdict" | tee -a "$out/resumen.txt"
+  sync
   return "$rc"
 }
 
@@ -86,9 +110,11 @@ antes)
   echo "Siguiente: bash $here/linux-ssh.sh (sin sudo) y entrar por SSH."
   ;;
 vfio)
-  [ -n "${SSH_CONNECTION:-}" ] || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
+  en_ssh || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
   if run vfio-bind bash "$here/linux-vfio.sh" bind; then
-    run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
+    # Límite de 60 s: si la GPU no responde, el proceso se corta y queda el último paso.
+    run vfio timeout -k 5 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" \
+      --pasos "$out/vfio-pasos.txt"
     echo
     echo "La tarjeta queda en vfio-pci. Para volver: sudo bash $0 volver (o reiniciar)."
   else
