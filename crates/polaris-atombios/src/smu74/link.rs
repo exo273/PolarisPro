@@ -33,11 +33,16 @@ const SYS_GEN3: u32 = 0x4_0000;
 /// Anchos en el orden de los bits de `CAIL_*_LINK_WIDTH_SUPPORT_X*`.
 const LANES: [u8; 7] = [1, 2, 4, 8, 12, 16, 32];
 
-/// `adev->pm.pcie_gen_mask` y `pcie_mlw_mask`.
+/// `adev->pm.pcie_gen_mask` y `pcie_mlw_mask`, y si amdgpu deja activo el PCIe DPM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PcieCaps {
     pub gen_mask: u32,
     pub lane_mask: u32,
+    /// `PP_PCIE_DPM_MASK`. amdgpu lo apaga cuando el host no soporta bien el cambio
+    /// dinámico de velocidad (`amdgpu_device_pcie_dynamic_switching_supported`): toda
+    /// CPU Intel y Ryzen 2000 (familia 0x17, modelo 8). Con eso apagado, el nivel de
+    /// arranque usa la velocidad y el ancho máximos.
+    pub dpm: bool,
 }
 
 /// Máscara de velocidades hasta `gen` (1..=5). 0 = desconocido.
@@ -72,7 +77,34 @@ impl PcieCaps {
         Self {
             gen_mask,
             lane_mask,
+            dpm: true,
         }
+    }
+
+    /// Con PCIe DPM apagado (CPU Intel, Ryzen 2000). `amdgpu_device_partner_bandwidth`
+    /// toma entonces el enlace actual como límite del puerto: `port_*` debe ser LnkSta
+    /// de la GPU, no LnkCap del puerto.
+    pub fn without_dpm(self) -> Self {
+        Self { dpm: false, ..self }
+    }
+
+    /// `smu7_override_pcie_speed`: la mayor generación que soportan GPU y puerto.
+    pub fn override_speed(&self) -> u8 {
+        let both = self.gen_mask & (self.gen_mask >> 16);
+        match both {
+            b if b & 0x8 != 0 => 3,
+            b if b & ASIC_GEN3 != 0 => PCIE_GEN3,
+            b if b & ASIC_GEN2 != 0 => PCIE_GEN2,
+            _ => PCIE_GEN1,
+        }
+    }
+
+    /// `smu7_override_pcie_width`: el mayor ancho que soporta el puerto (hasta x16).
+    pub fn override_width(&self) -> u8 {
+        (0..6)
+            .rev()
+            .find(|&i| self.lane_mask & (0x1_0000 << i) != 0)
+            .map_or(0, |i| LANES[i])
     }
 
     /// `pcie_spc_cap`: 20 si el puerto llega a Gen3, si no 16.
@@ -195,8 +227,16 @@ impl PcieDpm {
                 t.count = 6;
             }
         }
-        // Nivel de arranque (no cuenta): Gen1 con el ancho máximo.
-        t.levels[t.count] = speed(PCIE_GEN1, MAX_PCIE_LANES);
+        // Nivel de arranque (no cuenta): Gen1 con el ancho máximo; sin PCIe DPM, lo más
+        // rápido que soporten GPU y puerto (solo cuando la ROM trae tabla PCIe).
+        t.levels[t.count] = if caps.dpm || pp.pcie_table()?.is_none() {
+            speed(PCIE_GEN1, MAX_PCIE_LANES)
+        } else {
+            PcieSpeed {
+                gen: caps.override_speed(),
+                lanes: caps.override_width(),
+            }
+        };
         Ok(t)
     }
 }
@@ -386,11 +426,13 @@ mod tests {
         assert_eq!(c.gen_support(PCIE_GEN3), PCIE_GEN3);
         assert_eq!(c.gen_support(PCIE_GEN1), PCIE_GEN1);
         assert_eq!(c.lane_support(16), 16);
+        assert_eq!((c.override_speed(), c.override_width()), (PCIE_GEN3, 16));
         // Puerto Gen2 x8: Gen3 baja a Gen2 y x16 a x8.
         let c = PcieCaps::new(3, 16, 2, 8);
         assert_eq!(c.spc(), 16);
         assert_eq!(c.gen_support(PCIE_GEN3), PCIE_GEN2);
         assert_eq!(c.lane_support(16), 8);
+        assert_eq!((c.override_speed(), c.override_width()), (PCIE_GEN2, 8));
         // Sin datos del puerto: Gen1..2 y los anchos por defecto.
         let c = PcieCaps::new(0, 0, 0, 0);
         assert_eq!(c.gen_support(PCIE_GEN3), PCIE_GEN2);
@@ -474,6 +516,11 @@ mod tests {
             ]
         );
         assert_eq!(dpm.levels[2], PcieSpeed { gen: 0, lanes: 16 });
+        // En el Xeon del live (Intel) amdgpu apaga el PCIe DPM: el arranque va en Gen3
+        // x16, como en el volcado del SMC del 2026-12-03.
+        let intel = PcieDpm::new(&pp, &caps.without_dpm()).unwrap();
+        assert_eq!(intel.levels(), dpm.levels());
+        assert_eq!(intel.levels[2], PcieSpeed { gen: 2, lanes: 16 });
         // La ROM no trae reloj del BIF: la tabla 60 con reloj 0 da el divisor 127.
         let mut scratch = std::vec![0u32; 5 * 1024];
         let mut it = Interpreter::new(&image, &mut scratch).unwrap();

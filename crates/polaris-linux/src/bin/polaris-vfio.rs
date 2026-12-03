@@ -38,7 +38,7 @@ use polaris_regs::{bif_5_0, byte_offset, smu_7_1_3};
 fn check_card(dev: &PciDevice, expected: &[(String, u32)]) -> u32 {
     let mut failed = 0;
     paso(&format!("{}: abrir por VFIO", dev.bdf));
-    let vfio = match VfioDevice::open(dev) {
+    let vfio = match VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}"))) {
         Ok(v) => v,
         Err(e) => {
             println!("   no pude abrir por VFIO: {e}");

@@ -63,8 +63,14 @@ for card in "$dir"/collect/*/; do
     # puerto_amdgpu: lo que usa amdgpu como límite del puerto (en Intel, el enlace actual).
     gpu="$(get gpu_cap)"; port="$(get puerto_amdgpu)"; port="${port:-$(get puerto_cap)}"
     pcie="${gpu:-3,16},${port:-3,16}"
-    paso "enlace PCIe, ULV y ACPI (pp-link, PCIE=$pcie)" \
-      env PCIE="$pcie" KICKER="$(kicker "$dev" "$rev")" "$ex/pp-link" "$rom" "$smc"
+    # pcie_dpm: lo anota polaris-linux.sh; en corridas viejas, por la CPU del live.
+    pdpm="$(get pcie_dpm)"
+    if [ -z "$pdpm" ]; then
+      pdpm=1
+      grep -q "Intel" "$dir/sistema.txt" 2>/dev/null && pdpm=0
+    fi
+    paso "enlace PCIe, ULV y ACPI (pp-link, PCIE=$pcie PCIE_DPM=$pdpm)" \
+      env PCIE="$pcie" PCIE_DPM="$pdpm" KICKER="$(kicker "$dev" "$rev")" "$ex/pp-link" "$rom" "$smc"
   else
     echo "  (sin volcado del SMC: no comparo la tabla DPM)"
     echo

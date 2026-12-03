@@ -83,7 +83,15 @@ de la VBIOS: el ejemplo lo recibe en `PCIE=gen_gpu,ancho_gpu,gen_puerto,ancho_pu
 |---|---|---|
 | Nivel 0 | Gen1 | x16 |
 | Nivel 1 | Gen3 | x16 |
-| Arranque | Gen1 | x16 |
+| Arranque, con PCIe DPM | Gen1 | x16 |
+| Arranque, sin PCIe DPM (CPU Intel) | Gen3 | x16 |
+
+amdgpu apaga el PCIe DPM cuando el host no cambia bien de velocidad en caliente
+(`amdgpu_device_pcie_dynamic_switching_supported`): cualquier CPU Intel y los Ryzen
+2000. Sin PCIe DPM, el nivel de arranque usa lo más rápido que soporten GPU y puerto
+(`smu7_override_pcie_speed`/`_width`). El Xeon E5-2650 v2 de este equipo es Intel, así
+que en el SMC el arranque está en Gen3 x16. `PcieCaps::without_dpm` y `PCIE_DPM=0` en
+el ejemplo reproducen ese caso; `polaris-linux.sh` anota `pcie_dpm` según la CPU.
 
 Coincide con `pp_dpm_pcie` del live. El "x8" que muestra ahí para Gen1 es un texto
 fijo de amdgpu, no el ancho real.
@@ -108,11 +116,29 @@ cargo run -p polaris-atombios --example pp-link -- target/vbios/polaris.rom \
 PCIE=3,16,2,8 KICKER=0 cargo run -p polaris-atombios --example pp-link   # otra placa
 ```
 
-El camino de comparación se probó con un volcado armado a mano desde `smu74_discrete.h`:
-detecta un campo distinto y da igual en el resto.
+### Resultado contra amdgpu (CachyOS live, RX 580 Nitro+, 2026-12-03)
+
+Primer volcado real del SMC (`polaris-smcdump`), comparado con `scripts/revisar-linux.sh`:
+
+| Comparación | Resultado |
+|---|---|
+| `SclkFcwRangeTable` y `SclkSetting` de los 8 niveles (`sclk-pll`) | iguales |
+| `GraphicsLevel` y `MemoryLevel`, campos de VBIOS (`pp-levels`) | 0 diferencias |
+| `LinkLevel`, `Ulv`, `ACPILevel`, `MemoryACPILevel` (`pp-link`) | 0 diferencias, con PCIe DPM apagado |
+
+La primera pasada dio una diferencia: el nivel PCIe de arranque estaba en Gen3 en el SMC
+y en Gen1 en Rust. Era el PCIe DPM apagado en CPU Intel; ya está corregido.
+
+Los voltajes de fuga que puso amdgpu para este chip (EVV):
+
+| ID | 0xff02 | 0xff03 | 0xff04 | 0xff05 | 0xff06 | 0xff07 | 0xff08 |
+|---|---|---|---|---|---|---|---|
+| mV | 775 | 975 | 1081 | 1175 | 1150 | 1150 | 1150 |
+
+Los campos de estado que difieren son los esperados: amdgpu ya activó todos los niveles,
+el deep sleep (divisores 3 y 4 en los niveles 0 y 1) y el stutter de memoria.
 
 ## Pendiente
 
-- Correr `polaris-smcdump` en el live y comparar.
 - Voltajes de fuga (EVV) desde Rust: necesita la tarjeta (VFIO).
 - Tabla de ventilador y de temporización de memoria (`MCArbDramTimingTable`).
