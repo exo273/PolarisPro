@@ -106,3 +106,52 @@ descargado (3.3).
 cargo run -p polaris-atombios --example atom-walk
 cargo run --release -p polaris-atombios --example atom-dryrun
 ```
+
+## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
+
+### Firmware (`polaris-firmware`)
+
+`plan(device, revision)` devuelve los archivos que pide amdgpu para cada Polaris, en el
+orden en que los carga. Sigue `amdgpu_drv.c`, `gfx_v8_0.c`, `sdma_v3_0.c` y
+`gmc_v8_0.c`, incluidas las revisiones "kicker". `Firmware::parse` lee las cabeceras de
+`amdgpu_ucode.h` y hace la misma validación que amdgpu (`size_bytes` igual al tamaño del
+archivo). Además comprueba que el ucode, la tabla de saltos y las listas del RLC caben
+en el archivo. El contenido del firmware no se mira: la licencia prohíbe desensamblarlo.
+
+El firmware no va en el repositorio. `tools/get-firmware.sh` lo baja de linux-firmware a
+`target/firmware/`, junto con LICENSE.amdgpu.
+
+Para esta tarjeta (1002:67df rev e7, una P20):
+
+| Motor | Archivo | Cabecera | ucode |
+|---|---|---|---|
+| PFP, ME, CE | `polaris10_{pfp,me,ce}_2.bin` | gfx v1.0 | 16 788, 16 788, 8 596 B |
+| RLC | `polaris10_rlc.bin` | rlc v2.0 | 16 404 B |
+| MEC, MEC2 | `polaris10_mec_2.bin`, `polaris10_mec2_2.bin` | gfx v1.0 | 262 568 B |
+| SDMA0, SDMA1 | `polaris10_sdma.bin`, `polaris10_sdma1.bin` | sdma v1.1 | 12 436 B |
+| SMC | `polaris10_k_smc.bin` (kicker) | smc v1.0 | 129 988 B |
+| MC | `polaris10_mc.bin` (el MC kicker es solo para P30) | mc v1.0 | 32 284 B |
+
+El campo `crc32` de la cabecera es la CRC-32 de todo lo que sigue a la cabecera común
+(byte 32 hasta el final). Coincide en PFP, ME, CE, RLC, SDMA y MC, pero no en MEC, MEC2,
+los SMC ni `k_mc.bin`. amdgpu no comprueba este campo, así que una CRC distinta no indica
+un archivo dañado.
+
+```sh
+tools/get-firmware.sh polaris10
+cargo test -p polaris-firmware --test real_files -- --nocapture
+```
+
+### Paquetes de comandos (`polaris-pm4`)
+
+Arma en un búfer los mismos dwords que amdgpu escribe en los anillos. No toca hardware.
+
+| Cola | Paquetes | Copia de |
+|---|---|---|
+| GFX / cómputo (PM4 tipo 3) | `SET_UCONFIG_REG`, `WRITE_DATA` (memoria y registro), fence con dos `EVENT_WRITE_EOP`, fence de cómputo con `RELEASE_MEM`, `WAIT_REG_MEM` | `gfx_v8_0.c` |
+| SDMA v3 | `WRITE_LINEAR`, `FENCE` + `TRAP`, `SRBM_WRITE` | `sdma_v3_0.c` |
+
+Las pruebas comparan contra codificaciones calculadas a mano desde `vid.h` y
+`tonga_sdma_pkt_open.h`. La prueba de 3.6 en la tarjeta será la de amdgpu: escribir
+`0xDEADBEEF` en `SCRATCH_REG0` por GFX y en memoria por SDMA, y luego una fence con
+interrupción. Eso necesita los anillos y el firmware cargados, así que va después de 3.3.
