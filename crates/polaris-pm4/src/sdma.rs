@@ -40,8 +40,8 @@ pub fn write_linear(s: &mut Stream, addr: u64, data: &[u32]) -> Result<(), Full>
     s.emit(data)
 }
 
-/// Fence (`sdma_v3_0_ring_emit_fence`): NOP de arreglo de amdgpu, FENCE con los 32 bits
-/// bajos, opcionalmente otro par para los altos en `addr + 4`, y TRAP.
+/// Fence (`sdma_v3_0_ring_emit_fence`): FENCE con los 32 bits bajos,
+/// opcionalmente otro para los altos en `addr + 4`, y TRAP.
 pub fn fence(s: &mut Stream, addr: u64, seq: u64, write64: bool) -> Result<(), Full> {
     let mut p = [0u32; 12];
     let mut n = 0;
@@ -49,10 +49,10 @@ pub fn fence(s: &mut Stream, addr: u64, seq: u64, write64: bool) -> Result<(), F
         p[n..n + v.len()].copy_from_slice(v);
         n += v.len();
     };
-    put(&[RING_NOP, header(OP_FENCE, 0), lo(addr), hi(addr), lo(seq)]);
+    put(&[header(OP_FENCE, 0), lo(addr), hi(addr), lo(seq)]);
     if write64 {
         let a = addr + 4;
-        put(&[RING_NOP, header(OP_FENCE, 0), lo(a), hi(a), hi(seq)]);
+        put(&[header(OP_FENCE, 0), lo(a), hi(a), hi(seq)]);
     }
     put(&[header(OP_TRAP, 0), 0]); // INT_CONTEXT 0
     s.emit(&p[..n])
@@ -82,13 +82,10 @@ mod tests {
         let mut b = [0u32; 20];
         let mut s = Stream::new(&mut b);
         fence(&mut s, 0x3000, 0x2_0000_0005, false).unwrap();
-        assert_eq!(s.as_slice(), &[0, 5, 0x3000, 0, 5, 6, 0]);
+        assert_eq!(s.as_slice(), &[5, 0x3000, 0, 5, 6, 0]);
         let mut s = Stream::new(&mut b);
         fence(&mut s, 0x3000, 0x2_0000_0005, true).unwrap();
-        assert_eq!(
-            s.as_slice(),
-            &[0, 5, 0x3000, 0, 5, 0, 5, 0x3004, 0, 2, 6, 0]
-        );
+        assert_eq!(s.as_slice(), &[5, 0x3000, 0, 5, 5, 0x3004, 0, 2, 6, 0]);
         let mut s = Stream::new(&mut b);
         srbm_write(&mut s, 0x3400, 7).unwrap();
         assert_eq!(s.as_slice(), &[0xf000_000e, 0x3400, 7]);
