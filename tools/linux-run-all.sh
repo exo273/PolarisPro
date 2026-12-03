@@ -1,0 +1,100 @@
+#!/bin/bash
+# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+#
+# Todas las pruebas de la fase 3 en el Linux live, en dos tandas. Como root, desde la
+# carpeta polaris del USB (ahí están los binarios y este script):
+#
+#     sudo bash linux-run-all.sh antes   # 1) en la consola, con pantalla y amdgpu
+#     bash linux-ssh.sh                  # 2) en la consola: abre SSH
+#     sudo bash linux-run-all.sh vfio    # 3) por SSH: la pantalla se apaga
+#     sudo bash linux-run-all.sh volver  # 4) por SSH, opcional: vuelve a amdgpu
+#
+# | tanda  | prueba                                              | paso |
+# |--------|-----------------------------------------------------|------|
+# | antes  | linux-collect.sh (VBIOS, PowerPlay, memoria)        | 2    |
+# | antes  | polaris-mmio: MMIO y SMC/PCIE por amdgpu, guarda    | 3.1, 3.2 |
+# | antes  | polaris-fwcheck: plan de firmware contra amdgpu     | 3.5  |
+# | vfio   | polaris-vfio: config, MMIO, SMC y PCIE desde Rust   | 3.3  |
+#
+# Los resultados quedan en resultados/<fecha>/ junto al script; resumen.txt tiene una
+# línea por prueba. Traer esa carpeta al Mac.
+set -uo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root (sudo)" >&2; exit 1; }
+here="$(cd "$(dirname "$0")" && pwd)"
+cmd="${1:-}"
+
+# exFAT no guarda el bit de ejecución: se copian los binarios a /tmp.
+bin=/tmp/polaris-bin
+mkdir -p "$bin"
+for b in polaris-mmio polaris-vfio polaris-fwcheck; do
+  src="$here/$b"
+  [ -f "$src" ] || src="$here/../target/x86_64-unknown-linux-musl/release/$b"
+  [ -f "$src" ] || { echo "falta $b" >&2; exit 1; }
+  cp "$src" "$bin/$b" && chmod +x "$bin/$b"
+done
+
+# Carpeta de resultados: nueva en "antes", la última en las demás (exFAT: sin symlinks).
+mkdir -p "$here/resultados"
+if [ "$cmd" = antes ]; then
+  out="$here/resultados/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$out"
+  echo "$out" > "$here/resultados/ultimo.txt"
+else
+  out="$(cat "$here/resultados/ultimo.txt" 2>/dev/null)"
+  [ -d "$out" ] || { echo "Primero: sudo bash $0 antes" >&2; exit 1; }
+fi
+
+# run <nombre> <orden...>: guarda la salida y anota OK/FALLA en el resumen.
+run() {
+  local name="$1"; shift
+  echo "===== $name"
+  "$@" 2>&1 | tee "$out/$name.txt"
+  local rc="${PIPESTATUS[0]}"
+  local verdict=OK; [ "$rc" -eq 0 ] || verdict="FALLA (código $rc)"
+  echo "$name: $verdict" | tee -a "$out/resumen.txt"
+}
+
+case "$cmd" in
+antes)
+  lsmod | grep -q '^amdgpu ' || { echo "amdgpu no está cargado" >&2; exit 1; }
+  mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+  { uname -a; date; } > "$out/sistema.txt"
+  run collect bash "$here/linux-collect.sh" "$out/collect"
+  run mmio "$bin/polaris-mmio" --save "$out/esperados.txt"
+  fw="/tmp/polaris-fw"
+  rm -rf "$fw" && mkdir -p "$fw"
+  for f in /lib/firmware/amdgpu/polaris* /lib/firmware/amdgpu/vegam*; do
+    [ -e "$f" ] || continue
+    n="$(basename "$f")"
+    case "$n" in
+    *.zst) zstd -qdc "$f" > "$fw/${n%.zst}" ;;
+    *.xz) xz -dc "$f" > "$fw/${n%.xz}" ;;
+    *) cp "$f" "$fw/$n" ;;
+    esac
+  done
+  pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmware.txt"
+  run fwcheck "$bin/polaris-fwcheck" "$fw"
+  echo
+  echo "Siguiente: bash $here/linux-ssh.sh (sin sudo) y entrar por SSH."
+  ;;
+vfio)
+  [ -n "${SSH_CONNECTION:-}" ] || { echo "Córrelo por SSH: la pantalla se va a apagar" >&2; exit 1; }
+  run vfio-bind bash "$here/linux-vfio.sh" bind
+  run vfio "$bin/polaris-vfio" --expect "$out/esperados.txt"
+  dmesg | tail -n 80 > "$out/dmesg-vfio.txt"
+  echo
+  echo "La tarjeta queda en vfio-pci. Para volver: sudo bash $0 volver (o reiniciar)."
+  ;;
+volver)
+  run vfio-unbind bash "$here/linux-vfio.sh" unbind
+  ;;
+*)
+  sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+  ;;
+esac
+echo
+echo "== resumen ($out)"
+cat "$out/resumen.txt"
+sync
