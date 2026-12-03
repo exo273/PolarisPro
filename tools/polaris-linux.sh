@@ -22,7 +22,7 @@
 # | 5b   | polaris-dma: IOMMU, mapear/desmapear 64 KiB (sin GPU) | 3.6 previo |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
-# | 7b   | (mismo proceso) microcódigos GFX/SDMA por el SMU, anillos SDMA0 y GFX | 3.6 |
+# | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH y MSI | 3.6 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la

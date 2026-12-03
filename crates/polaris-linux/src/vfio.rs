@@ -29,6 +29,8 @@ const VFIO_GROUP_GET_STATUS: u64 = vfio_io(3);
 const VFIO_GROUP_SET_CONTAINER: u64 = vfio_io(4);
 const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio_io(6);
 const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio_io(8);
+const VFIO_DEVICE_GET_IRQ_INFO: u64 = vfio_io(9);
+const VFIO_DEVICE_SET_IRQS: u64 = vfio_io(10);
 const VFIO_IOMMU_GET_INFO: u64 = vfio_io(12);
 const VFIO_IOMMU_MAP_DMA: u64 = vfio_io(13);
 const VFIO_IOMMU_UNMAP_DMA: u64 = vfio_io(14);
@@ -49,6 +51,14 @@ const VFIO_GROUP_FLAGS_VIABLE: u32 = 1;
 pub const REGION_BAR5: u32 = 5;
 pub const REGION_ROM: u32 = 6;
 pub const REGION_CONFIG: u32 = 7;
+
+/// `VFIO_PCI_MSI_IRQ_INDEX`.
+pub const IRQ_MSI: u32 = 1;
+const VFIO_IRQ_SET_DATA_NONE: u32 = 1;
+const VFIO_IRQ_SET_DATA_EVENTFD: u32 = 1 << 2;
+const VFIO_IRQ_SET_ACTION_TRIGGER: u32 = 1 << 5;
+/// Bit de bus master en el registro de comando PCI.
+const PCI_COMMAND_MASTER: u16 = 1 << 2;
 
 pub const REGION_FLAG_READ: u32 = 1;
 pub const REGION_FLAG_WRITE: u32 = 2;
@@ -84,6 +94,66 @@ extern "C" {
         off: i64,
     ) -> *mut core::ffi::c_void;
     fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn eventfd(initval: u32, flags: i32) -> i32;
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// eventfd al que vfio-pci señala una interrupción.
+pub struct EventFd {
+    file: File,
+}
+
+impl EventFd {
+    #[cfg(target_os = "linux")]
+    pub fn new() -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        const EFD_CLOEXEC: i32 = 0o2_000_000;
+        const EFD_NONBLOCK: i32 = 0o4_000;
+        // SAFETY: llamada sin punteros; el fd devuelto pasa a ser del File.
+        let fd = check(unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) }, "eventfd")?;
+        Ok(Self {
+            // SAFETY: fd recién creado y sin otro dueño.
+            file: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new() -> io::Result<Self> {
+        Err(io::Error::other("eventfd solo existe en Linux"))
+    }
+
+    /// Espera hasta `timeout_ms` y devuelve cuántas interrupciones se contaron.
+    pub fn wait(&self, timeout_ms: i32) -> io::Result<u64> {
+        use std::io::Read;
+        let mut p = PollFd {
+            fd: self.file.as_raw_fd(),
+            events: 1, // POLLIN
+            revents: 0,
+        };
+        // SAFETY: un pollfd válido durante la llamada.
+        let n = check(unsafe { poll(&mut p, 1, timeout_ms) }, "poll")?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut b = [0u8; 8];
+        match (&self.file).read(&mut b) {
+            Ok(8) => Ok(u64::from_ne_bytes(b)),
+            Ok(_) => Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn check(r: i32, what: &str) -> io::Result<i32> {
@@ -457,6 +527,103 @@ impl VfioDevice {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct IrqInfo {
+    argsz: u32,
+    flags: u32,
+    index: u32,
+    count: u32,
+}
+
+#[repr(C)]
+struct IrqSet {
+    argsz: u32,
+    flags: u32,
+    index: u32,
+    start: u32,
+    count: u32,
+    fd: i32,
+}
+
+impl VfioDevice {
+    /// `VFIO_DEVICE_GET_IRQ_INFO`: (flags, cantidad de vectores).
+    pub fn irq_info(&self, index: u32) -> io::Result<(u32, u32)> {
+        let mut i = IrqInfo {
+            argsz: size_of::<IrqInfo>() as u32,
+            index,
+            ..Default::default()
+        };
+        // SAFETY: i tiene la forma de vfio_irq_info y vive durante la llamada.
+        check(
+            unsafe {
+                ioctl(
+                    self.device.as_raw_fd(),
+                    VFIO_DEVICE_GET_IRQ_INFO as _,
+                    &mut i,
+                )
+            },
+            "VFIO_DEVICE_GET_IRQ_INFO",
+        )?;
+        Ok((i.flags, i.count))
+    }
+
+    /// Activa un vector MSI y lo conecta a `ev` (`VFIO_DEVICE_SET_IRQS`).
+    pub fn enable_msi(&self, ev: &EventFd) -> io::Result<()> {
+        if self.noiommu {
+            return Err(io::Error::other("modo sin IOMMU: MSI no permitido"));
+        }
+        let mut set = IrqSet {
+            argsz: size_of::<IrqSet>() as u32,
+            flags: VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+            index: IRQ_MSI,
+            start: 0,
+            count: 1,
+            fd: ev.file.as_raw_fd(),
+        };
+        // SAFETY: set tiene la forma de vfio_irq_set con un s32 de datos.
+        check(
+            unsafe { ioctl(self.device.as_raw_fd(), VFIO_DEVICE_SET_IRQS as _, &mut set) },
+            "VFIO_DEVICE_SET_IRQS (MSI)",
+        )
+        .map(|_| ())
+    }
+
+    /// Apaga el MSI (`DATA_NONE | ACTION_TRIGGER` con count 0).
+    pub fn disable_msi(&self) -> io::Result<()> {
+        let mut set = IrqSet {
+            argsz: (size_of::<IrqSet>() - 4) as u32,
+            flags: VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
+            index: IRQ_MSI,
+            start: 0,
+            count: 0,
+            fd: -1,
+        };
+        // SAFETY: como en enable_msi, sin datos.
+        check(
+            unsafe { ioctl(self.device.as_raw_fd(), VFIO_DEVICE_SET_IRQS as _, &mut set) },
+            "VFIO_DEVICE_SET_IRQS (apagar MSI)",
+        )
+        .map(|_| ())
+    }
+
+    /// Enciende o apaga el bus master (`pci_set_master`). Devuelve el comando anterior.
+    pub fn set_bus_master(&self, on: bool) -> io::Result<u16> {
+        let cfg = self.region(REGION_CONFIG)?;
+        let mut b = [0u8; 2];
+        self.device.read_exact_at(&mut b, cfg.offset + 4)?;
+        let old = u16::from_le_bytes(b);
+        let new = if on {
+            old | PCI_COMMAND_MASTER
+        } else {
+            old & !PCI_COMMAND_MASTER
+        };
+        self.device
+            .write_all_at(&new.to_le_bytes(), cfg.offset + 4)?;
+        Ok(old)
+    }
+}
+
+#[repr(C)]
 struct DmaMap {
     argsz: u32,
     flags: u32,
@@ -585,6 +752,10 @@ mod tests {
         assert_eq!(VFIO_IOMMU_UNMAP_DMA, 0x3b72);
         assert_eq!(size_of::<DmaMap>(), 32);
         assert_eq!(size_of::<DmaUnmap>(), 24);
+        assert_eq!(VFIO_DEVICE_GET_IRQ_INFO, 0x3b6d);
+        assert_eq!(VFIO_DEVICE_SET_IRQS, 0x3b6e);
+        assert_eq!(size_of::<IrqSet>(), 24);
+        assert_eq!(size_of::<PollFd>(), 8);
         assert_eq!(size_of::<RegionInfo>(), 32);
     }
 }

@@ -31,7 +31,10 @@ const RING_DW: usize = (RING_BYTES / 4) as usize;
 pub struct RingLayout {
     pub mc_base: u64,
     pub sdma_ring: u64,
+    pub sdma1_ring: u64,
     pub gfx_ring: u64,
+    /// Anillo de interrupciones (IH), 64 KiB como `tonga_ih_sw_init`.
+    pub ih_ring: u64,
     /// Página de writeback: dword 0 RPTR de SDMA0, 4 la prueba de SDMA0, 8 RPTR de GFX,
     /// 12 WPTR de sondeo (sin usar).
     pub wb: u64,
@@ -46,7 +49,9 @@ impl RingLayout {
             sdma_ring: b,
             gfx_ring: b + RING_BYTES,
             wb: b + 2 * RING_BYTES,
-            end: b + 2 * RING_BYTES + PAGE,
+            sdma1_ring: b + 2 * RING_BYTES + PAGE,
+            ih_ring: b + 4 * RING_BYTES + PAGE,
+            end: b + 4 * RING_BYTES + PAGE + IH_RING_BYTES,
         }
     }
     pub fn mc(&self, off: u64) -> u64 {
@@ -54,10 +59,20 @@ impl RingLayout {
     }
 }
 
+pub const IH_RING_BYTES: u64 = 64 * 1024;
+
 const WB_SDMA_RPTR: u64 = 0;
 const WB_SDMA_TEST: u64 = 16;
 const WB_GFX_RPTR: u64 = 32;
 const WB_POLL: u64 = 48;
+const WB_SDMA1_RPTR: u64 = 64;
+const WB_SDMA1_TEST: u64 = 80;
+/// Fences: SDMA0, SDMA1 y GFX (8 bytes cada una, con espacio para 64 bits).
+const WB_FENCE_SDMA0: u64 = 96;
+const WB_FENCE_SDMA1: u64 = 112;
+const WB_FENCE_GFX: u64 = 128;
+/// WPTR del IH (writeback).
+const WB_IH_WPTR: u64 = 144;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RingResult {
@@ -191,6 +206,208 @@ pub fn sdma_halt(c: &mut dyn Card) {
     }
 }
 
+/// Desplazamiento de registros de SDMA1 respecto de SDMA0 (`SDMA1_REGISTER_OFFSET`).
+pub const SDMA1_OFFSET: u32 = 0x200;
+
+/// Qué pone en el anillo la prueba de SDMA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdmaTest {
+    /// `WRITE_LINEAR` de `0xDEADBEEF` (como `sdma_v3_0_ring_test_ring`).
+    Write,
+    /// `WRITE_LINEAR` y luego FENCE con `seq` y TRAP (como `sdma_v3_0_ring_emit_fence`).
+    /// `trap` enciende `SDMA0_CNTL.TRAP_ENABLE` para que el TRAP llegue al IH.
+    Fence { seq: u32, trap: bool },
+}
+
+/// Etapa B (SDMA0), D (SDMA1) y E/F (fences). `instance` es 0 o 1.
+pub fn sdma_ring_test(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    instance: u32,
+    test: SdmaTest,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    use oss_3_0::{fields as f, mm as o};
+    let off = if instance == 0 { 0 } else { SDMA1_OFFSET };
+    let r = |reg: u32| reg + off;
+    let name = if instance == 0 { "SDMA0" } else { "SDMA1" };
+    let (ring_off, wb_rptr, wb_test, wb_fence) = if instance == 0 {
+        (l.sdma_ring, WB_SDMA_RPTR, WB_SDMA_TEST, WB_FENCE_SDMA0)
+    } else {
+        (l.sdma1_ring, WB_SDMA1_RPTR, WB_SDMA1_TEST, WB_FENCE_SDMA1)
+    };
+    let mut vram = Vram::new();
+    // Memoria: anillo de NOP, writeback y los dwords de prueba.
+    let nops = vec![sdma::RING_NOP; RING_DW];
+    let bytes: Vec<u8> = nops.iter().flat_map(|d| d.to_le_bytes()).collect();
+    vram.write_bytes(c, ring_off, &bytes);
+    for o in [wb_rptr, WB_POLL, wb_fence, wb_fence + 4] {
+        vram.write32(c, l.wb + o, 0);
+    }
+    vram.write32(c, l.wb + wb_test, 0xCAFE_DEAD);
+
+    step(&format!("{name}: golden y motor detenido"));
+    // sdma_v3_0_hw_init: golden, luego start (ctx switch off, halt).
+    for &(reg, and, or) in SDMA_GOLDEN {
+        rmw(c, reg, |v| (v & !and) | or);
+    }
+    let trap = matches!(test, SdmaTest::Fence { trap: true, .. });
+    rmw(c, r(o::SDMA0_CNTL), |v| {
+        let v = f::SDMA0_CNTL::AUTO_CTXSW_ENABLE.set(v, 0);
+        let v = f::SDMA0_CNTL::ATC_L1_ENABLE.set(v, 1);
+        f::SDMA0_CNTL::TRAP_ENABLE.set(v, u32::from(trap))
+    });
+    sdma_halt(c);
+
+    step(&format!("{name}: registros del anillo"));
+    // sdma_v3_0_gfx_resume para esta instancia.
+    for vmid in 0..16 {
+        c.reg_write(
+            o::SRBM_GFX_CNTL,
+            oss_3_0::fields::SRBM_GFX_CNTL::VMID.set(0, vmid),
+        );
+        c.reg_write(r(o::SDMA0_GFX_VIRTUAL_ADDR), 0);
+        c.reg_write(r(o::SDMA0_GFX_APE1_CNTL), 0);
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, 0);
+    let gb = c.reg_read(gfx_8_0::mm::GB_ADDR_CONFIG);
+    c.reg_write(r(o::SDMA0_TILING_CONFIG), gb & 0x70);
+    c.reg_write(r(o::SDMA0_SEM_WAIT_FAIL_TIMER_CNTL), 0);
+    let rb_bufsz = RING_DW.trailing_zeros();
+    let mut rb = c.reg_read(r(o::SDMA0_GFX_RB_CNTL));
+    rb = f::SDMA0_GFX_RB_CNTL::RB_SIZE.set(rb, rb_bufsz);
+    rb = f::SDMA0_GFX_RB_CNTL::RB_VMID.set(rb, 0);
+    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
+    c.reg_write(r(o::SDMA0_GFX_RB_RPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_IB_RPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_IB_OFFSET), 0);
+    let rptr_wb = l.mc(l.wb + wb_rptr);
+    c.reg_write(r(o::SDMA0_GFX_RB_RPTR_ADDR_HI), (rptr_wb >> 32) as u32);
+    c.reg_write(
+        r(o::SDMA0_GFX_RB_RPTR_ADDR_LO),
+        rptr_wb as u32 & 0xffff_fffc,
+    );
+    rb = f::SDMA0_GFX_RB_CNTL::RPTR_WRITEBACK_ENABLE.set(rb, 1);
+    let ring = l.mc(ring_off);
+    c.reg_write(r(o::SDMA0_GFX_RB_BASE), (ring >> 8) as u32);
+    c.reg_write(r(o::SDMA0_GFX_RB_BASE_HI), (ring >> 40) as u32);
+    rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+        f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
+    });
+    let poll = l.mc(l.wb + WB_POLL);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_LO), poll as u32);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_HI), (poll >> 32) as u32);
+    rmw(c, r(o::SDMA0_GFX_RB_WPTR_POLL_CNTL), |v| {
+        f::SDMA0_GFX_RB_WPTR_POLL_CNTL::ENABLE.set(v, 0)
+    });
+    rb = f::SDMA0_GFX_RB_CNTL::RB_ENABLE.set(rb, 1);
+    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
+    rmw(c, r(o::SDMA0_GFX_IB_CNTL), |v| {
+        f::SDMA0_GFX_IB_CNTL::IB_ENABLE.set(v, 1)
+    });
+    // Paquetes (relleno a 16 dwords como amdgpu_ring_commit).
+    let mut buf = [sdma::RING_NOP; 16];
+    let mut s = Stream::new(&mut buf);
+    let target = l.mc(l.wb + wb_test);
+    let _ = sdma::write_linear(&mut s, target, &[0xDEAD_BEEF]);
+    let fence_addr = l.mc(l.wb + wb_fence);
+    if let SdmaTest::Fence { seq, .. } = test {
+        let _ = sdma::fence(&mut s, fence_addr, u64::from(seq), false);
+    }
+    let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
+    vram.write_bytes(c, ring_off, &pkt);
+    flush_hdp(c);
+    step(&format!("{name}: arrancar y publicar WPTR"));
+    // Deshaltar y publicar WPTR (bytes).
+    rmw(c, r(o::SDMA0_F32_CNTL), |v| {
+        f::SDMA0_F32_CNTL::HALT.set(v, 0)
+    });
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR), (buf.len() * 4) as u32);
+
+    step(&format!("{name}: sondear el resultado"));
+    let (want_off, want) = match test {
+        SdmaTest::Write => (wb_test, 0xDEAD_BEEF),
+        SdmaTest::Fence { seq, .. } => (wb_fence, seq),
+    };
+    let mut seen = 0;
+    let waited = wait_for(c, TIMEOUT_US, |c| {
+        invalidate_hdp(c);
+        seen = Vram::new().read32(c, l.wb + want_off);
+        seen == want
+    });
+    step(&format!("{name}: leer estado"));
+    let names: [[&'static str; 7]; 2] = [
+        [
+            "SDMA0_STATUS_REG",
+            "SDMA0_F32_CNTL",
+            "SDMA0_CNTL",
+            "SDMA0_GFX_RB_CNTL",
+            "SDMA0_GFX_RB_RPTR",
+            "SDMA0_GFX_RB_WPTR",
+            "SDMA0_GFX_CONTEXT_STATUS",
+        ],
+        [
+            "SDMA1_STATUS_REG",
+            "SDMA1_F32_CNTL",
+            "SDMA1_CNTL",
+            "SDMA1_GFX_RB_CNTL",
+            "SDMA1_GFX_RB_RPTR",
+            "SDMA1_GFX_RB_WPTR",
+            "SDMA1_GFX_CONTEXT_STATUS",
+        ],
+    ];
+    let mut regs: Vec<(&'static str, u32)> = names[instance.min(1) as usize]
+        .iter()
+        .zip([
+            o::SDMA0_STATUS_REG,
+            o::SDMA0_F32_CNTL,
+            o::SDMA0_CNTL,
+            o::SDMA0_GFX_RB_CNTL,
+            o::SDMA0_GFX_RB_RPTR,
+            o::SDMA0_GFX_RB_WPTR,
+            o::SDMA0_GFX_CONTEXT_STATUS,
+        ])
+        .map(|(&n, reg)| (n, c.reg_read(r(reg))))
+        .collect();
+    regs.push(("WB RPTR", vram.read32(c, l.wb + wb_rptr)));
+    regs.push(("WB prueba", vram.read32(c, l.wb + wb_test)));
+    regs.push(("WB fence", vram.read32(c, l.wb + wb_fence)));
+    regs.extend(dump(c, VM_REGS));
+    // Siempre se deja SDMA detenido al terminar: la tarjeta se resetea al cerrar VFIO.
+    // TRAP_ENABLE se apaga para no dejar interrupciones pendientes.
+    sdma_halt(c);
+    rmw(c, r(o::SDMA0_CNTL), |v| {
+        f::SDMA0_CNTL::TRAP_ENABLE.set(v, 0)
+    });
+    let res = RingResult {
+        passed: waited.is_some(),
+        waited_us: waited,
+        seen,
+        regs,
+    };
+    let what = match test {
+        SdmaTest::Write => "0xDEADBEEF".to_string(),
+        SdmaTest::Fence { seq, .. } => format!("fence {seq:#x}"),
+    };
+    let _ = writeln!(
+        log,
+        "{name}: {} {what} (leído {:#010x}{})",
+        if res.passed {
+            "escribió"
+        } else {
+            "NO escribió"
+        },
+        res.seen,
+        res.waited_us
+            .map(|u| format!(", {u} us"))
+            .unwrap_or_default()
+    );
+    describe(&res, log);
+    res
+}
+
 /// Etapa B: SDMA0 escribe `0xDEADBEEF` en VRAM.
 pub fn sdma0_ring_test(
     c: &mut dyn Card,
@@ -198,127 +415,7 @@ pub fn sdma0_ring_test(
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> RingResult {
-    use oss_3_0::{fields as f, mm as o};
-    let mut vram = Vram::new();
-    // Memoria: anillo de NOP, writeback y el dword de prueba.
-    let nops = vec![sdma::RING_NOP; RING_DW];
-    let bytes: Vec<u8> = nops.iter().flat_map(|d| d.to_le_bytes()).collect();
-    vram.write_bytes(c, l.sdma_ring, &bytes);
-    for off in [WB_SDMA_RPTR, WB_POLL] {
-        vram.write32(c, l.wb + off, 0);
-    }
-    vram.write32(c, l.wb + WB_SDMA_TEST, 0xCAFE_DEAD);
-
-    step("B: golden y motor detenido");
-    // sdma_v3_0_hw_init: golden, luego start (ctx switch off, halt).
-    for &(reg, and, or) in SDMA_GOLDEN {
-        rmw(c, reg, |v| (v & !and) | or);
-    }
-    rmw(c, o::SDMA0_CNTL, |v| {
-        let v = f::SDMA0_CNTL::AUTO_CTXSW_ENABLE.set(v, 0);
-        f::SDMA0_CNTL::ATC_L1_ENABLE.set(v, 1)
-    });
-    sdma_halt(c);
-
-    step("B: registros del anillo");
-    // sdma_v3_0_gfx_resume, solo instancia 0.
-    for vmid in 0..16 {
-        c.reg_write(
-            o::SRBM_GFX_CNTL,
-            oss_3_0::fields::SRBM_GFX_CNTL::VMID.set(0, vmid),
-        );
-        c.reg_write(o::SDMA0_GFX_VIRTUAL_ADDR, 0);
-        c.reg_write(o::SDMA0_GFX_APE1_CNTL, 0);
-    }
-    c.reg_write(o::SRBM_GFX_CNTL, 0);
-    let gb = c.reg_read(gfx_8_0::mm::GB_ADDR_CONFIG);
-    c.reg_write(o::SDMA0_TILING_CONFIG, gb & 0x70);
-    c.reg_write(o::SDMA0_SEM_WAIT_FAIL_TIMER_CNTL, 0);
-    let rb_bufsz = RING_DW.trailing_zeros();
-    let mut rb = c.reg_read(o::SDMA0_GFX_RB_CNTL);
-    rb = f::SDMA0_GFX_RB_CNTL::RB_SIZE.set(rb, rb_bufsz);
-    rb = f::SDMA0_GFX_RB_CNTL::RB_VMID.set(rb, 0);
-    c.reg_write(o::SDMA0_GFX_RB_CNTL, rb);
-    c.reg_write(o::SDMA0_GFX_RB_RPTR, 0);
-    c.reg_write(o::SDMA0_GFX_RB_WPTR, 0);
-    c.reg_write(o::SDMA0_GFX_IB_RPTR, 0);
-    c.reg_write(o::SDMA0_GFX_IB_OFFSET, 0);
-    let rptr_wb = l.mc(l.wb + WB_SDMA_RPTR);
-    c.reg_write(o::SDMA0_GFX_RB_RPTR_ADDR_HI, (rptr_wb >> 32) as u32);
-    c.reg_write(o::SDMA0_GFX_RB_RPTR_ADDR_LO, rptr_wb as u32 & 0xffff_fffc);
-    rb = f::SDMA0_GFX_RB_CNTL::RPTR_WRITEBACK_ENABLE.set(rb, 1);
-    let ring = l.mc(l.sdma_ring);
-    c.reg_write(o::SDMA0_GFX_RB_BASE, (ring >> 8) as u32);
-    c.reg_write(o::SDMA0_GFX_RB_BASE_HI, (ring >> 40) as u32);
-    rmw(c, o::SDMA0_GFX_DOORBELL, |v| {
-        f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
-    });
-    let poll = l.mc(l.wb + WB_POLL);
-    c.reg_write(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_LO, poll as u32);
-    c.reg_write(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_HI, (poll >> 32) as u32);
-    rmw(c, o::SDMA0_GFX_RB_WPTR_POLL_CNTL, |v| {
-        f::SDMA0_GFX_RB_WPTR_POLL_CNTL::ENABLE.set(v, 0)
-    });
-    rb = f::SDMA0_GFX_RB_CNTL::RB_ENABLE.set(rb, 1);
-    c.reg_write(o::SDMA0_GFX_RB_CNTL, rb);
-    rmw(c, o::SDMA0_GFX_IB_CNTL, |v| {
-        f::SDMA0_GFX_IB_CNTL::IB_ENABLE.set(v, 1)
-    });
-    // Paquete de prueba en el anillo (relleno a 16 dwords como amdgpu_ring_commit).
-    let mut buf = [sdma::RING_NOP; 16];
-    let mut s = Stream::new(&mut buf);
-    let target = l.mc(l.wb + WB_SDMA_TEST);
-    let _ = sdma::write_linear(&mut s, target, &[0xDEAD_BEEF]);
-    let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
-    vram.write_bytes(c, l.sdma_ring, &pkt);
-    flush_hdp(c);
-    step("B: arrancar SDMA0 y publicar WPTR");
-    // Deshaltar SDMA0 y publicar WPTR (bytes).
-    rmw(c, o::SDMA0_F32_CNTL, |v| f::SDMA0_F32_CNTL::HALT.set(v, 0));
-    c.reg_write(o::SDMA0_GFX_RB_WPTR, (buf.len() * 4) as u32);
-
-    step("B: sondear el resultado");
-    let mut seen = 0;
-    let waited = wait_for(c, TIMEOUT_US, |c| {
-        invalidate_hdp(c);
-        seen = Vram::new().read32(c, l.wb + WB_SDMA_TEST);
-        seen == 0xDEAD_BEEF
-    });
-    let mut regs = dump(
-        c,
-        &[
-            ("SDMA0_STATUS_REG", o::SDMA0_STATUS_REG),
-            ("SDMA0_F32_CNTL", o::SDMA0_F32_CNTL),
-            ("SDMA0_GFX_RB_CNTL", o::SDMA0_GFX_RB_CNTL),
-            ("SDMA0_GFX_RB_RPTR", o::SDMA0_GFX_RB_RPTR),
-            ("SDMA0_GFX_RB_WPTR", o::SDMA0_GFX_RB_WPTR),
-            ("SDMA0_GFX_CONTEXT_STATUS", o::SDMA0_GFX_CONTEXT_STATUS),
-        ],
-    );
-    step("B: leer estado");
-    regs.push(("WB SDMA0 RPTR", vram.read32(c, l.wb + WB_SDMA_RPTR)));
-    regs.extend(dump(c, VM_REGS));
-    // Siempre se deja SDMA detenido al terminar: la tarjeta se resetea al cerrar VFIO.
-    sdma_halt(c);
-    let r = RingResult {
-        passed: waited.is_some(),
-        waited_us: waited,
-        seen,
-        regs,
-    };
-    let _ = writeln!(
-        log,
-        "SDMA0: {} (leído {:#010x}{})",
-        if r.passed {
-            "escribió 0xDEADBEEF"
-        } else {
-            "NO escribió"
-        },
-        r.seen,
-        r.waited_us.map(|u| format!(", {u} us")).unwrap_or_default()
-    );
-    describe(&r, log);
-    r
+    sdma_ring_test(c, l, 0, SdmaTest::Write, log, step)
 }
 
 /// `gfx_v8_0_rlc_stop` + `_reset` + `_start` (sin `init_pg`: PG queda apagado).
@@ -383,12 +480,28 @@ pub fn gfx_ring_test(
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> RingResult {
+    gfx_ring_test_with(c, l, None, log, step)
+}
+
+/// Como [`gfx_ring_test`]; con `fence = Some((seq, irq))` agrega después
+/// `EVENT_WRITE_EOP` (`gfx_v8_0_ring_emit_fence_gfx`) y la prueba pasa cuando la
+/// fence aparece en VRAM. `irq` pide la interrupción (`INT_SEL` 2) y enciende
+/// `CP_INT_CNTL_RING0.TIME_STAMP_INT_ENABLE`.
+pub fn gfx_ring_test_with(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    fence: Option<(u32, bool)>,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
     use gfx_8_0::{fields as f, mm as g};
     let mut vram = Vram::new();
     let nops = vec![gfx::RING_NOP; RING_DW];
     let bytes: Vec<u8> = nops.iter().flat_map(|d| d.to_le_bytes()).collect();
     vram.write_bytes(c, l.gfx_ring, &bytes);
     vram.write32(c, l.wb + WB_GFX_RPTR, 0);
+    vram.write32(c, l.wb + WB_FENCE_GFX, 0);
+    vram.write32(c, l.wb + WB_FENCE_GFX + 4, 0);
 
     // gfx_v8_0_constants_init empieza así: una lectura GRBM sin respuesta devuelve
     // error en vez de esperar para siempre.
@@ -444,6 +557,16 @@ pub fn gfx_ring_test(
     let mut buf = vec![gfx::RING_NOP; 256];
     let mut s = Stream::new(&mut buf);
     let _ = gfx::set_uconfig_reg(&mut s, g::SCRATCH_REG0, 0xDEAD_BEEF);
+    if let Some((seq, irq)) = fence {
+        let flags = gfx::FenceFlags {
+            interrupt: irq,
+            ..Default::default()
+        };
+        let _ = gfx::fence_gfx(&mut s, l.mc(l.wb + WB_FENCE_GFX), u64::from(seq), flags);
+        rmw(c, g::CP_INT_CNTL_RING0, |v| {
+            f::CP_INT_CNTL_RING0::TIME_STAMP_INT_ENABLE.set(v, u32::from(irq))
+        });
+    }
     let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
     vram.write_bytes(c, l.gfx_ring, &pkt);
     flush_hdp(c);
@@ -455,10 +578,18 @@ pub fn gfx_ring_test(
 
     step("C: sondear SCRATCH_REG0");
     let mut seen = 0;
-    let waited = wait_for(c, TIMEOUT_US, |c| {
+    let mut waited = wait_for(c, TIMEOUT_US, |c| {
         seen = c.reg_read(g::SCRATCH_REG0);
         seen == 0xDEAD_BEEF
     });
+    if let (Some(_), Some((seq, _))) = (waited, fence) {
+        step("C: sondear la fence");
+        waited = wait_for(c, TIMEOUT_US, |c| {
+            invalidate_hdp(c);
+            seen = Vram::new().read32(c, l.wb + WB_FENCE_GFX);
+            seen == seq
+        });
+    }
     let mut regs = dump(
         c,
         &[
@@ -475,20 +606,30 @@ pub fn gfx_ring_test(
     );
     step("C: leer estado");
     regs.push(("WB GFX RPTR", vram.read32(c, l.wb + WB_GFX_RPTR)));
+    regs.push(("WB fence GFX", vram.read32(c, l.wb + WB_FENCE_GFX)));
+    regs.push(("SCRATCH_REG0", c.reg_read(g::SCRATCH_REG0)));
+    regs.push(("CP_INT_CNTL_RING0", c.reg_read(g::CP_INT_CNTL_RING0)));
     regs.extend(dump(c, VM_REGS));
     step("C: detener el CP");
     cp_gfx_enable(c, false);
+    rmw(c, g::CP_INT_CNTL_RING0, |v| {
+        f::CP_INT_CNTL_RING0::TIME_STAMP_INT_ENABLE.set(v, 0)
+    });
     let r = RingResult {
         passed: waited.is_some(),
         waited_us: waited,
         seen,
         regs,
     };
+    let what = match fence {
+        None => "0xDEADBEEF en SCRATCH_REG0".to_string(),
+        Some((seq, _)) => format!("fence {seq:#x}"),
+    };
     let _ = writeln!(
         log,
-        "GFX: {} (SCRATCH_REG0 {:#010x}{})",
+        "GFX: {} {what} (leído {:#010x}{})",
         if r.passed {
-            "escribió 0xDEADBEEF"
+            "escribió"
         } else {
             "NO escribió"
         },
@@ -497,6 +638,131 @@ pub fn gfx_ring_test(
     );
     describe(&r, log);
     r
+}
+
+/// Entrada del anillo IH (`tonga_ih_decode_iv`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvEntry {
+    pub src_id: u32,
+    pub src_data: u32,
+    pub ring_id: u32,
+    pub vmid: u32,
+    pub raw: [u32; 4],
+}
+
+pub fn decode_iv(dw: [u32; 4]) -> IvEntry {
+    IvEntry {
+        src_id: dw[0] & 0xff,
+        src_data: dw[1] & 0xfff_ffff,
+        ring_id: dw[2] & 0xff,
+        vmid: (dw[2] >> 8) & 0xff,
+        raw: dw,
+    }
+}
+
+/// `VISLANDS30_IV_SRCID_CP_END_OF_PIPE` y `..._SDMA_TRAP`.
+pub const SRCID_CP_EOP: u32 = 0xb5;
+pub const SRCID_SDMA_TRAP: u32 = 0xe0;
+
+/// `tonga_ih_irq_init` con el anillo y el writeback en VRAM, sin doorbell.
+/// `dummy_page` es la dirección de bus (IOVA) de una página del host, como
+/// `adev->dummy_page_addr`. `interrupts` deja `ENABLE_INTR` y `RPTR_REARM` (amdgpu
+/// con MSI): sin él, las entradas llegan al anillo pero no se avisa al host.
+pub fn ih_init(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    dummy_page: u64,
+    interrupts: bool,
+    step: &mut dyn FnMut(&str),
+) {
+    use oss_3_0::{fields as f, mm as o};
+    let mut vram = Vram::new();
+    step("IH: anillo en cero");
+    vram.write_bytes(c, l.ih_ring, &vec![0u8; IH_RING_BYTES as usize]);
+    vram.write32(c, l.wb + WB_IH_WPTR, 0);
+    flush_hdp(c);
+    step("IH: registros");
+    ih_disable(c);
+    c.reg_write(
+        polaris_regs::bif_5_0::mm::INTERRUPT_CNTL2,
+        (dummy_page >> 8) as u32,
+    );
+    // Con MSI, OVERRIDE=0 deja apagadas las lecturas ficticias (como amdgpu). Sin
+    // interrupciones se apagan a mano: irían a `dummy_page` sin bus master.
+    rmw(c, polaris_regs::bif_5_0::mm::INTERRUPT_CNTL, |v| {
+        use polaris_regs::bif_5_0::fields::INTERRUPT_CNTL as ic;
+        let v = ic::IH_DUMMY_RD_OVERRIDE.set(v, u32::from(!interrupts));
+        let v = ic::IH_DUMMY_RD_EN.set(v, 0);
+        ic::IH_REQ_NONSNOOP_EN.set(v, 0)
+    });
+    c.reg_write(o::IH_RB_BASE, (l.mc(l.ih_ring) >> 8) as u32);
+    let mut cntl = f::IH_RB_CNTL::WPTR_OVERFLOW_CLEAR.set(0, 1);
+    cntl = f::IH_RB_CNTL::RB_SIZE.set(cntl, (IH_RING_BYTES / 4).trailing_zeros());
+    cntl = f::IH_RB_CNTL::WPTR_WRITEBACK_ENABLE.set(cntl, 1);
+    cntl = f::IH_RB_CNTL::MC_VMID.set(cntl, 0);
+    cntl = f::IH_RB_CNTL::RPTR_REARM.set(cntl, u32::from(interrupts));
+    c.reg_write(o::IH_RB_CNTL, cntl);
+    let wb = l.mc(l.wb + WB_IH_WPTR);
+    c.reg_write(o::IH_RB_WPTR_ADDR_LO, wb as u32);
+    c.reg_write(o::IH_RB_WPTR_ADDR_HI, (wb >> 32) as u32 & 0xff);
+    c.reg_write(o::IH_RB_RPTR, 0);
+    c.reg_write(o::IH_RB_WPTR, 0);
+    rmw(c, o::IH_DOORBELL_RPTR, |v| {
+        f::IH_DOORBELL_RPTR::ENABLE.set(v, 0)
+    });
+    step("IH: habilitar");
+    rmw(c, o::IH_RB_CNTL, |v| {
+        let v = f::IH_RB_CNTL::RB_ENABLE.set(v, 1);
+        f::IH_RB_CNTL::ENABLE_INTR.set(v, u32::from(interrupts))
+    });
+}
+
+/// `tonga_ih_disable_interrupts`.
+pub fn ih_disable(c: &mut dyn Card) {
+    use oss_3_0::{fields as f, mm as o};
+    rmw(c, o::IH_RB_CNTL, |v| {
+        let v = f::IH_RB_CNTL::RB_ENABLE.set(v, 0);
+        f::IH_RB_CNTL::ENABLE_INTR.set(v, 0)
+    });
+    c.reg_write(o::IH_RB_RPTR, 0);
+    c.reg_write(o::IH_RB_WPTR, 0);
+}
+
+/// Lee las entradas nuevas del IH desde `rptr` (bytes), las anota y avanza RPTR.
+pub fn ih_drain(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    rptr: &mut u32,
+    log: &mut String,
+) -> Vec<IvEntry> {
+    use oss_3_0::mm as o;
+    invalidate_hdp(c);
+    let mut vram = Vram::new();
+    let wb = vram.read32(c, l.wb + WB_IH_WPTR);
+    let reg = c.reg_read(o::IH_RB_WPTR);
+    let mask = (IH_RING_BYTES - 1) as u32;
+    let wptr = wb & mask & !0xf;
+    let _ = writeln!(
+        log,
+        "IH: WPTR writeback {wb:#x}, registro {reg:#x}, RPTR {:#x}, IH_STATUS {:#x}",
+        *rptr,
+        c.reg_read(o::IH_STATUS)
+    );
+    let mut out = Vec::new();
+    while *rptr != wptr && out.len() < 64 {
+        let base = l.ih_ring + u64::from(*rptr);
+        let dw = [0, 1, 2, 3].map(|i| vram.read32(c, base + 4 * i));
+        let e = decode_iv(dw);
+        let _ = writeln!(
+            log,
+            "  IV src {:#04x} data {:#x} ring {:#x} vmid {} [{:08x} {:08x} {:08x} {:08x}]",
+            e.src_id, e.src_data, e.ring_id, e.vmid, dw[0], dw[1], dw[2], dw[3]
+        );
+        out.push(e);
+        *rptr = (*rptr + 16) & mask;
+    }
+    c.reg_write(o::IH_RB_RPTR, *rptr);
+    out
 }
 
 #[cfg(test)]
@@ -565,5 +831,101 @@ mod tests {
             0x1500_0000,
             "CP debe quedar detenido"
         );
+    }
+
+    #[test]
+    fn sdma1_uses_its_own_registers_and_ring() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut log = String::new();
+        let r = sdma_ring_test(&mut g, &l, 1, SdmaTest::Write, &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        assert_eq!(
+            g.reg(oss_3_0::mm::SDMA1_GFX_RB_BASE),
+            ((MC_BASE + l.sdma1_ring) >> 8) as u32
+        );
+        assert_eq!(
+            g.reg(oss_3_0::mm::SDMA0_GFX_RB_BASE),
+            0,
+            "no debe tocar SDMA0"
+        );
+        assert_eq!(g.reg(oss_3_0::mm::SDMA1_F32_CNTL) & 1, 1);
+        assert!(log.starts_with("SDMA1: escribió"));
+    }
+
+    #[test]
+    fn fences_by_polling_on_both_engines() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut log = String::new();
+        let t = SdmaTest::Fence {
+            seq: 0x1234,
+            trap: false,
+        };
+        assert!(
+            sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {}).passed,
+            "{log}"
+        );
+        let r = gfx_ring_test_with(&mut g, &l, Some((0x5678, false)), &mut log, &mut |_| {});
+        assert!(r.passed && r.seen == 0x5678, "{log}");
+        // Sin IH habilitado no hubo interrupción y TRAP queda apagado.
+        assert_eq!(g.reg(oss_3_0::mm::IH_RB_WPTR), 0);
+        assert_eq!(g.reg(oss_3_0::mm::SDMA0_CNTL) & 1, 0);
+    }
+
+    #[test]
+    fn interrupts_land_in_ih_ring() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut log = String::new();
+        ih_init(&mut g, &l, 0x4000_0000, false, &mut |_| {});
+        let t = SdmaTest::Fence { seq: 7, trap: true };
+        assert!(sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {}).passed);
+        assert!(gfx_ring_test_with(&mut g, &l, Some((9, true)), &mut log, &mut |_| {}).passed);
+        let mut rptr = 0;
+        let iv = ih_drain(&mut g, &l, &mut rptr, &mut log);
+        let src: Vec<u32> = iv.iter().map(|e| e.src_id).collect();
+        assert_eq!(src, [SRCID_SDMA_TRAP, SRCID_CP_EOP], "{log}");
+        assert_eq!((rptr, g.reg(oss_3_0::mm::IH_RB_RPTR)), (32, 32));
+        ih_disable(&mut g);
+        assert_eq!(g.reg(oss_3_0::mm::IH_RB_CNTL) & 1, 0);
+    }
+
+    #[test]
+    fn ih_silent_is_reported_not_panicking() {
+        let mut g = FakeGpu::new();
+        g.ih_works = false;
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut log = String::new();
+        ih_init(&mut g, &l, 0x4000_0000, false, &mut |_| {});
+        let t = SdmaTest::Fence { seq: 7, trap: true };
+        sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {});
+        let mut rptr = 0;
+        assert!(ih_drain(&mut g, &l, &mut rptr, &mut log).is_empty());
+        assert!(log.contains("IH: WPTR writeback 0x0"));
+    }
+
+    #[test]
+    fn decode_iv_like_tonga() {
+        let e = decode_iv([0x0000_00e0, 0xf000_0001, 0x0003_0102, 0]);
+        assert_eq!((e.src_id, e.src_data, e.ring_id, e.vmid), (0xe0, 1, 2, 1));
+    }
+
+    #[test]
+    fn layout_regions_do_not_overlap() {
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut v = [
+            (l.sdma_ring, RING_BYTES),
+            (l.gfx_ring, RING_BYTES),
+            (l.wb, PAGE),
+            (l.sdma1_ring, RING_BYTES),
+            (l.ih_ring, IH_RING_BYTES),
+        ];
+        v.sort();
+        for w in v.windows(2) {
+            assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
+        }
+        assert_eq!(v[4].0 + v[4].1, l.end);
+        assert_eq!(l.ih_ring % IH_RING_BYTES.min(0x1000), 0);
     }
 }

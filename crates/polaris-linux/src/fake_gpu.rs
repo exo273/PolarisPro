@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
 //! GPU simulada para las pruebas de las etapas GFX/SDMA: registros, SRAM del SMC por
 //! `SMC_IND_INDEX_11`/`DATA_11`, VRAM por `MM_INDEX`/`MM_DATA`, un SMC que responde
-//! mensajes y lee la TOC de la VRAM, y SDMA0/CP que ejecutan su anillo al mover WPTR.
+//! mensajes y lee la TOC de la VRAM, SDMA0/1 y el CP que ejecutan su anillo al mover
+//! WPTR (escrituras, fences, TRAP/EOP) y un IH que anota las interrupciones.
 #![cfg(test)]
 
 use std::collections::BTreeMap;
@@ -22,6 +23,8 @@ pub struct FakeGpu {
     /// Si los motores ejecutan sus anillos.
     pub engines_run: bool,
     pub toc_seen: Option<Vec<u8>>,
+    /// Si el IH escribe entradas cuando un motor pide interrupción.
+    pub ih_works: bool,
     smu_dram: u64,
     drv_dram: u64,
 }
@@ -47,6 +50,7 @@ impl FakeGpu {
         g.regs.insert(oss_3_0::mm::SDMA0_F32_CNTL, 1);
         g.regs.insert(oss_3_0::mm::SDMA1_F32_CNTL, 1);
         g.regs.insert(gfx_8_0::mm::CP_ME_CNTL, 0x1500_0000);
+        g.ih_works = true;
         g
     }
 
@@ -96,19 +100,40 @@ impl FakeGpu {
         self.regs.insert(smu_7_1_3::mm::SMC_RESP_0, 1);
     }
 
-    /// SDMA0: ejecuta WRITE_LINEAR entre RPTR y el nuevo WPTR.
-    fn run_sdma0(&mut self) {
+    /// Agrega una entrada al anillo IH si está habilitado.
+    fn ih_push(&mut self, src_id: u32, ring_id: u32) {
         use oss_3_0::mm as o;
-        let halted = self.reg(o::SDMA0_F32_CNTL) & 1 == 1;
-        let enabled = self.reg(o::SDMA0_GFX_RB_CNTL) & 1 == 1;
+        let cntl = self.reg(o::IH_RB_CNTL);
+        if !self.ih_works || cntl & 1 == 0 {
+            return;
+        }
+        let base = Self::mc_to_vram(u64::from(self.reg(o::IH_RB_BASE)) << 8);
+        let size = 4u64 << ((cntl >> 1) & 0x1f);
+        let wptr = u64::from(self.reg(o::IH_RB_WPTR) & !0xf);
+        for (i, v) in [src_id, 0, ring_id, 0].into_iter().enumerate() {
+            self.vram.insert(base + (wptr + 4 * i as u64) % size, v);
+        }
+        let new = ((wptr + 16) % size) as u32;
+        self.regs.insert(o::IH_RB_WPTR, new);
+        let wb = (u64::from(self.reg(o::IH_RB_WPTR_ADDR_HI)) << 32)
+            | u64::from(self.reg(o::IH_RB_WPTR_ADDR_LO));
+        self.vram.insert(Self::mc_to_vram(wb), new);
+    }
+
+    /// SDMA0/1: ejecuta WRITE_LINEAR, FENCE y TRAP entre RPTR y el nuevo WPTR.
+    fn run_sdma(&mut self, off: u32) {
+        use oss_3_0::mm as o;
+        let r = |x: u32| x + off;
+        let halted = self.reg(r(o::SDMA0_F32_CNTL)) & 1 == 1;
+        let enabled = self.reg(r(o::SDMA0_GFX_RB_CNTL)) & 1 == 1;
         if !self.engines_run || halted || !enabled {
             return;
         }
-        let base = (u64::from(self.reg(o::SDMA0_GFX_RB_BASE)) << 8)
-            | (u64::from(self.reg(o::SDMA0_GFX_RB_BASE_HI)) << 40);
-        let size_dw = 1u64 << ((self.reg(o::SDMA0_GFX_RB_CNTL) >> 1) & 0x1f);
-        let mut rptr = u64::from(self.reg(o::SDMA0_GFX_RB_RPTR) >> 2);
-        let wptr = u64::from(self.reg(o::SDMA0_GFX_RB_WPTR) >> 2);
+        let base = (u64::from(self.reg(r(o::SDMA0_GFX_RB_BASE))) << 8)
+            | (u64::from(self.reg(r(o::SDMA0_GFX_RB_BASE_HI))) << 40);
+        let size_dw = 1u64 << ((self.reg(r(o::SDMA0_GFX_RB_CNTL)) >> 1) & 0x1f);
+        let mut rptr = u64::from(self.reg(r(o::SDMA0_GFX_RB_RPTR)) >> 2);
+        let wptr = u64::from(self.reg(r(o::SDMA0_GFX_RB_WPTR)) >> 2);
         let ring = Self::mc_to_vram(base);
         let dw = |g: &Self, i: u64| {
             g.vram
@@ -118,23 +143,36 @@ impl FakeGpu {
         };
         while rptr != wptr {
             let h = dw(self, rptr);
+            let addr = |g: &Self| u64::from(dw(g, rptr + 1)) | (u64::from(dw(g, rptr + 2)) << 32);
             match h & 0xff {
                 2 => {
-                    let addr =
-                        u64::from(dw(self, rptr + 1)) | (u64::from(dw(self, rptr + 2)) << 32);
+                    let a = addr(self);
                     let n = u64::from(dw(self, rptr + 3));
                     for k in 0..n {
                         let v = dw(self, rptr + 4 + k);
-                        self.vram.insert(Self::mc_to_vram(addr) + 4 * k, v);
+                        self.vram.insert(Self::mc_to_vram(a) + 4 * k, v);
                     }
                     rptr += 4 + n;
+                }
+                5 => {
+                    let a = addr(self);
+                    let v = dw(self, rptr + 3);
+                    self.vram.insert(Self::mc_to_vram(a), v);
+                    rptr += 4;
+                }
+                6 => {
+                    if self.reg(r(o::SDMA0_CNTL)) & 1 == 1 {
+                        self.ih_push(0xe0, off / 0x200);
+                    }
+                    rptr += 2;
                 }
                 _ => rptr += 1,
             }
         }
-        self.regs.insert(o::SDMA0_GFX_RB_RPTR, (rptr << 2) as u32);
-        let wb = (u64::from(self.reg(o::SDMA0_GFX_RB_RPTR_ADDR_HI)) << 32)
-            | u64::from(self.reg(o::SDMA0_GFX_RB_RPTR_ADDR_LO));
+        self.regs
+            .insert(r(o::SDMA0_GFX_RB_RPTR), (rptr << 2) as u32);
+        let wb = (u64::from(self.reg(r(o::SDMA0_GFX_RB_RPTR_ADDR_HI))) << 32)
+            | u64::from(self.reg(r(o::SDMA0_GFX_RB_RPTR_ADDR_LO)));
         self.vram.insert(Self::mc_to_vram(wb), (rptr << 2) as u32);
     }
 
@@ -165,6 +203,16 @@ impl FakeGpu {
                 let reg = dw(self, rptr + 1) + 0xc000;
                 let v = dw(self, rptr + 2);
                 self.regs.insert(reg, v);
+            }
+            if h >> 30 == 3 && op == 0x47 {
+                let a =
+                    u64::from(dw(self, rptr + 2)) | (u64::from(dw(self, rptr + 3) & 0xffff) << 32);
+                let v = dw(self, rptr + 4);
+                self.vram.insert(Self::mc_to_vram(a), v);
+                let int_sel = (dw(self, rptr + 3) >> 24) & 7;
+                if int_sel == 2 && self.reg(g::CP_INT_CNTL_RING0) & (1 << 26) != 0 {
+                    self.ih_push(0xb5, 0);
+                }
             }
             rptr += if h == polaris_pm4::gfx::RING_NOP {
                 1
@@ -202,7 +250,8 @@ impl Card for FakeGpu {
         self.regs.insert(reg, value);
         match reg {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),
-            r if r == oss_3_0::mm::SDMA0_GFX_RB_WPTR => self.run_sdma0(),
+            r if r == oss_3_0::mm::SDMA0_GFX_RB_WPTR => self.run_sdma(0),
+            r if r == oss_3_0::mm::SDMA1_GFX_RB_WPTR => self.run_sdma(0x200),
             r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
             _ => {}
         }
