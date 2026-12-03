@@ -399,5 +399,10 @@ interrupción. Eso necesita los anillos y el firmware cargados, así que va desp
 
 El siguiente tramo concreto está desglosado en [GFX/SDMA por VFIO](gfx-sdma-vfio.md):
 `gfx_sdma_firmware::prepare` valida imágenes, `dma_layout::DmaLayout` calcula IOVA y
-`polaris-dma` mapea memoria por la IOMMU sin habilitar colas. La ejecución de
-GFX/SDMA en hardware sigue pendiente.
+`polaris-dma` mapea memoria por la IOMMU sin habilitar colas.
+
+**3.6 en hardware (corrida `20261203-231226`):** GFX escribió `0xDEADBEEF` en
+`SCRATCH_REG0` y SDMA0/SDMA1 en VRAM; las fences de SDMA0 y GFX llegaron por sondeo y
+con interrupción, y el IH entregó `SDMA_TRAP` (0xe0) y `CP_EOP` (0xb5) como MSI a
+VFIO. Es la versión mínima: VMID 0, anillos en VRAM, WPTR por MMIO, sin GART ni
+doorbells. Detalle y límites en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).

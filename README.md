@@ -4,7 +4,7 @@
 
 Driver abierto para AMD Polaris (RX 470/480/570/580/590, `gfx803`) en macOS. El objetivo es Metal 3 como mínimo y Metal 4 como meta. El kernel se escribe en Rust a partir de `amdgpu` de Linux, el compilador de shaders reutiliza Mesa (RADV/ACO) y los kernels de machine learning salen de ROCm (Tensile, MIOpen).
 
-> **Estado:** [polaris-mps](docs/es/polaris-mps.md) acelera GEMM fp32 y ofrece Winograd 3×3 experimental sobre el driver Metal actual. En [PyTorch MPS x86_64](docs/es/pytorch.md), un MLP sintético acelera entre 3,1× y 11,2×; una CNN no mejora. En Linux, Rust ya ejecutó el POST de la RX 580 por VFIO y cargó su firmware de memoria. Las colas GFX y SDMA aún no ejecutan comandos. Ver [hoja de ruta](docs/es/hoja-de-ruta.md).
+> **Estado:** [polaris-mps](docs/es/polaris-mps.md) acelera GEMM fp32 y ofrece Winograd 3×3 experimental sobre el driver Metal actual. En [PyTorch MPS x86_64](docs/es/pytorch.md), un MLP sintético acelera entre 3,1× y 11,2×; una CNN no mejora. En Linux, Rust ya ejecutó el POST de la RX 580 por VFIO, cargó sus microcódigos por el SMU y ejecutó comandos en GFX, SDMA0 y SDMA1 con fences e interrupción MSI (prueba mínima: VMID 0, memoria en VRAM, sin GART). Ver [hoja de ruta](docs/es/hoja-de-ruta.md).
 
 ## Máquina de pruebas
 
@@ -26,7 +26,7 @@ Detalle y fuentes: [plan técnico](docs/es/plan.md).
 ## Ruta
 
 1. **Plugin MPS para Polaris** sobre el driver actual: GEMM (✅ [polaris-mps](docs/es/polaris-mps.md), [PyTorch MPS](docs/es/pytorch.md)) y convoluciones Winograd 3×3 (experimentales, opt-in).
-2. **Base portable en Rust** ([fase 0](docs/es/fase-0.md), probada en un kext de laboratorio sin reclamar la GPU). La [fase 2](docs/es/fase-2.md) lee VBIOS y registros; la [fase 3](docs/es/fase-3.md) ya probó VFIO, POST y firmware de memoria en la RX 580. Faltan GFX/SDMA, anillos e interrupciones antes del driver de macOS (PCI, memoria, PowerPlay y pantalla DCE 11.2).
+2. **Base portable en Rust** ([fase 0](docs/es/fase-0.md), probada en un kext de laboratorio sin reclamar la GPU). La [fase 2](docs/es/fase-2.md) lee VBIOS y registros; la [fase 3](docs/es/fase-3.md) ya probó VFIO, POST, firmware y el criterio 3.6 (comandos GFX/SDMA con fence e interrupción) en la RX 580. Antes del driver de macOS faltan GART, doorbells y colas de cómputo (PCI, memoria, PowerPlay y pantalla DCE 11.2).
 3. RADV + ACO en macOS (Vulkan nativo).
 4. Plugin Metal: Metal 3 (mesh y ray tracing emulados), luego Metal 4.
 
@@ -69,7 +69,7 @@ Open driver for AMD Polaris (RX 470/480/570/580/590, `gfx803`) on macOS, aiming 
 - MPS uses driver kernels when the `MTLDevice` responds to `newMatrixMultiplicationWithTransposeLeft:…` (or `newCNNConvolutionWithDescriptor:convolutionData:`) and its name contains "AMD" or "Intel". Apple's Navi driver does this with ROCm Tensile embedded; the Polaris driver has no plugin.
 - fp32 GEMM on the RX 580 today: MPS 2.0–3.0 TFLOPS; a simple LDS-tiled Metal GEMM reaches 3.5 TFLOPS at N=8192. Measured FMA ceiling 5.8 TFLOPS (6.5 theoretical).
 
-**Route:** (1) MPS plugin for Polaris on the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) [portable Rust base](docs/es/fase-0.md) tested in a lab kext without claiming the GPU, followed by [Linux VFIO tests](docs/es/fase-3.md): POST and memory-controller firmware work on the RX 580, while GFX/SDMA queues and interrupts remain; (3) macOS kernel driver (PCI, memory, PowerPlay, DCE 11.2), then RADV + ACO; (4) Metal plugin, targeting Metal 3 before Metal 4.
+**Route:** (1) MPS plugin for Polaris on the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) [portable Rust base](docs/es/fase-0.md) tested in a lab kext without claiming the GPU, followed by [Linux VFIO tests](docs/es/fase-3.md): POST, firmware loading and GFX/SDMA commands with fences and MSI interrupts work on the RX 580 (minimal test: VMID 0, VRAM only, no GART yet); (3) macOS kernel driver (PCI, memory, PowerPlay, DCE 11.2), then RADV + ACO; (4) Metal plugin, targeting Metal 3 before Metal 4.
 
 The detailed plan is currently in Spanish: [docs/es/plan.md](docs/es/plan.md). Probes are in [`research/probes/`](research/probes/).
 

@@ -30,9 +30,10 @@ el proceso.
 - **Fase 2:** registros generados y VBIOS/VRAM/conectores cotejados con amdgpu.
 - **Fase 3:** 3.1-3.3 (MMIO, indirectos y VFIO), 3.4 (POST por Rust) y la carga MC de
   3.5 están probados en la RX 580. La corrida `20261203-181949` terminó con MC entrenado,
-  los ocho registros cotejados y la prueba acotada de VRAM correcta. Faltan la
-  inicialización y los firmwares de GFX/SDMA y ejecutar 3.6 en sus anillos con fence e
-  interrupción; los paquetes PM4/SDMA solo tienen pruebas offline.
+  los ocho registros cotejados y la prueba acotada de VRAM correcta. En la corrida
+  `20261203-231226` se cumplió 3.6 en su forma mínima: microcódigos por el SMU, comandos
+  en GFX, SDMA0 y SDMA1, fences y entradas TRAP/EOP en el IH entregadas como MSI.
+  Faltan GART, doorbells, colas de cómputo (KIQ/MEC) y VMID distintos de 0.
 - **Fase 4:** rangos y niveles de PowerPlay, PCIe/ULV/ACPI, tiempos de memoria,
   ventilador y voltajes EVV cotejados con el volcado del SMC. Falta integrar el control
   de potencia completo en un driver.
@@ -79,14 +80,14 @@ los mapea por la IOMMU (paso 5b del live; probado en la RX 580 sin que la GPU ac
 usan los archivos reales de `target/firmware/` y casos de límites. No se habilita
 ningún motor ni se envía ningún paquete. En la RX 580 ya se cargaron los microcódigos GFX/SDMA por el SMU desde VRAM y
 SDMA0 y GFX ejecutaron un paquete desde su anillo ([detalle](gfx-sdma-vfio.md)).
-Faltan fence con interrupción, SDMA1 y memoria del host por GART. El orden y los
-requisitos para el hardware están en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).
+Después SDMA1 escribió desde su anillo, las fences de los tres motores llegaron a
+VRAM y el IH, con su anillo en memoria del host, recibió `SDMA_TRAP` y `CP_EOP` y
+las entregó como MSI a VFIO (corrida `20261203-231226`). Con eso se cumple el
+criterio 3.6 en forma mínima.
 
-Lo siguiente es preparar y probar la inicialización GFX/SDMA y sus firmwares sin el
-driver de macOS. La meta de 3.6 sigue pendiente: enviar `WRITE_DATA` por GFX y SDMA,
-observar las fences y comprobar interrupciones en la RX 580. Los paquetes PM4/SDMA
-ya se codifican y prueban offline; todavía faltan memoria de anillos accesible a la
-GPU, configuración de colas, punteros, firmware e IH antes de ejecutarlos. Ver
+Falta para un driver: GART (tablas de páginas de VMID 0 y memoria del host para
+anillos y búferes), doorbells, colas de cómputo con KIQ/MEC, clear state, y VMID
+distintos de 0. El detalle está en [GFX/SDMA por VFIO](gfx-sdma-vfio.md) y la
 [fase 3](fase-3.md). Cada prueba de hardware corre desde el live mediante VFIO,
 con resultados en Ventoy.
 
