@@ -178,11 +178,14 @@ pub struct VoltageSetup {
     pub vddci_control: Control,
     pub mvdd_control: Control,
     pub vddci_table: VoltageTable,
+    /// `mvdd_voltage_table`; vacía si MVDD no tiene control.
+    pub mvdd_table: VoltageTable,
     pub boot: BootVoltages,
 }
 
-/// `SMU74_MAX_LEVELS_VDDCI`.
+/// `SMU74_MAX_LEVELS_VDDCI` y `SMU74_MAX_LEVELS_MVDD`.
 const MAX_LEVELS_VDDCI: usize = 8;
+const MAX_LEVELS_MVDD: usize = 4;
 
 impl VoltageSetup {
     pub fn new(bios: &AtomBios<'_>, pp: &PowerPlay<'_>) -> Result<Self, Error> {
@@ -215,10 +218,25 @@ impl VoltageSetup {
             Control::None => VoltageTable::empty(),
         };
         vddci_table.fit(MAX_LEVELS_VDDCI);
+        let mut mvdd_table = match mvdd_control {
+            Control::Gpio => gpio_lut(bios, VOLTAGE_TYPE_MVDDC)?.unwrap_or(VoltageTable::empty()),
+            Control::Svid2 => {
+                // phm_get_svi2_mvdd_voltage_table: el MVDD de cada nivel de memoria.
+                let mut t = VoltageTable::empty();
+                for l in pp.mclk_levels()?.iter() {
+                    t.push(l?.mvdd);
+                }
+                t.trim();
+                t
+            }
+            Control::None => VoltageTable::empty(),
+        };
+        mvdd_table.fit(MAX_LEVELS_MVDD);
         Ok(Self {
             vddci_control,
             mvdd_control,
             vddci_table,
+            mvdd_table,
             boot: boot_voltages(bios)?,
         })
     }
@@ -383,6 +401,7 @@ mod tests {
             vddci_control: Control::Gpio,
             mvdd_control: Control::None,
             vddci_table: t,
+            mvdd_table: VoltageTable::empty(),
             boot: BootVoltages {
                 vddc: 1150,
                 vddci: 1000,
@@ -451,6 +470,7 @@ mod tests {
         assert_eq!(s.vddci_control, Control::Gpio);
         assert_eq!(s.vddci_table.values(), &[800, 850, 900, 950]);
         assert_eq!(s.mvdd_control, Control::None);
+        assert!(s.mvdd_table.values().is_empty());
         // La tabla de sclk tiene IDs de fuga: sin resolverlos, error.
         assert_eq!(
             DepTable::sclk(&pp, &|_| None).err(),
