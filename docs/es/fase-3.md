@@ -317,6 +317,26 @@ del MC (`gmc_v8_0_polaris_mc_load_microcode`). Lo esperado se tomó con amdgpu c
 que la diferencia es lo correcto para un POST hecho solo por la VBIOS. La comprobación
 ahora ignora ese bit y lo anota. Ese firmware es el paso siguiente (3.5).
 
+## 3.5: firmware del controlador de memoria
+
+`polaris_linux::mc_fw::load` hace lo mismo que `gmc_v8_0_polaris_mc_load_microcode`:
+
+1. borra el bit 0x40 de `MC_SEQ_MISC0`;
+2. escribe los 24 pares `io_debug` del firmware en `MC_SEQ_IO_DEBUG_INDEX`/`DATA`;
+3. `MC_SEQ_SUP_CNTL` = 8, 0x10 (escritura), las 8071 palabras del microcódigo en
+   `MC_SEQ_SUP_PGM`, y 8, 4, 1 para arrancarlo;
+4. espera hasta 100 ms el bit 0x80 de `MC_SEQ_MISC0` (entrenamiento terminado).
+
+`polaris-post --real --mc-fw <dir>` lo hace después del POST. El archivo lo elige
+`polaris_firmware::plan` como amdgpu (`polaris10_mc.bin` para la RX 580 rev e7, el mismo que
+cargó amdgpu según `polaris-fwcheck`). Primero lo ensaya y exige que solo toque esos cinco
+registros del MC; después lo carga de verdad. Con el firmware cargado, la comprobación ya
+no ignora el bit 0x40: `MC_SEQ_MISC0` tiene que quedar igual que con amdgpu.
+
+Probado en el Mac sobre un BAR simulado: el orden de escrituras es el de amdgpu, la espera
+termina con el bit 0x80 y, sin él, a los 100 ms. `polaris-linux.sh` le pasa el firmware del
+live (`/tmp/polaris-fw`, el mismo que revisa `polaris-fwcheck`).
+
 ## 3.5 y 3.6 (parte sin hardware): firmware y paquetes de comandos
 
 ### Firmware (`polaris-firmware`)
