@@ -33,8 +33,6 @@ pub struct RingLayout {
     pub sdma_ring: u64,
     pub sdma1_ring: u64,
     pub gfx_ring: u64,
-    /// Anillo de interrupciones (IH), 64 KiB como `tonga_ih_sw_init`.
-    pub ih_ring: u64,
     /// Página de writeback: dword 0 RPTR de SDMA0, 4 la prueba de SDMA0, 8 RPTR de GFX,
     /// 12 WPTR de sondeo (sin usar).
     pub wb: u64,
@@ -50,8 +48,7 @@ impl RingLayout {
             gfx_ring: b + RING_BYTES,
             wb: b + 2 * RING_BYTES,
             sdma1_ring: b + 2 * RING_BYTES + PAGE,
-            ih_ring: b + 4 * RING_BYTES + PAGE,
-            end: b + 4 * RING_BYTES + PAGE + IH_RING_BYTES,
+            end: b + 3 * RING_BYTES + PAGE,
         }
     }
     pub fn mc(&self, off: u64) -> u64 {
@@ -59,7 +56,11 @@ impl RingLayout {
     }
 }
 
+/// Anillo de interrupciones (IH), 64 KiB como `tonga_ih_sw_init`.
 pub const IH_RING_BYTES: u64 = 64 * 1024;
+/// Memoria del host para el IH: anillo, una página con el WPTR (writeback) y la
+/// página de lecturas ficticias (`INTERRUPT_CNTL2`).
+pub const IH_HOST_BYTES: u64 = IH_RING_BYTES + 2 * PAGE;
 
 const WB_SDMA_RPTR: u64 = 0;
 const WB_SDMA_TEST: u64 = 16;
@@ -71,8 +72,6 @@ const WB_SDMA1_TEST: u64 = 80;
 const WB_FENCE_SDMA0: u64 = 96;
 const WB_FENCE_SDMA1: u64 = 112;
 const WB_FENCE_GFX: u64 = 128;
-/// WPTR del IH (writeback).
-const WB_IH_WPTR: u64 = 144;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RingResult {
@@ -664,45 +663,71 @@ pub fn decode_iv(dw: [u32; 4]) -> IvEntry {
 pub const SRCID_CP_EOP: u32 = 0xb5;
 pub const SRCID_SDMA_TRAP: u32 = 0xe0;
 
-/// `tonga_ih_irq_init` con el anillo y el writeback en VRAM, sin doorbell.
-/// `dummy_page` es la dirección de bus (IOVA) de una página del host, como
-/// `adev->dummy_page_addr`. `interrupts` deja `ENABLE_INTR` y `RPTR_REARM` (amdgpu
-/// con MSI): sin él, las entradas llegan al anillo pero no se avisa al host.
-pub fn ih_init(
-    c: &mut dyn Card,
-    l: &RingLayout,
-    dummy_page: u64,
-    interrupts: bool,
-    step: &mut dyn FnMut(&str),
-) {
+/// Memoria del host visible para la GPU por dirección de bus (IOVA). El IH escribe
+/// directo al bus PCIe, sin pasar por el MC: con la anillo en VRAM la IOMMU bloquea
+/// sus escrituras (corrida `20261203-225845`). amdgpu usa `dma_alloc_coherent`
+/// (`amdgpu_ih_ring_init(..., use_bus_addr = true)`).
+pub trait HostMem {
+    fn bus_addr(&self) -> u64;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn read32(&self, off: usize) -> u32;
+    fn write32(&self, off: usize, v: u32);
+}
+
+impl HostMem for crate::vfio::DmaBuffer<'_> {
+    fn bus_addr(&self) -> u64 {
+        self.iova
+    }
+    fn len(&self) -> usize {
+        crate::vfio::DmaBuffer::len(self)
+    }
+    fn read32(&self, off: usize) -> u32 {
+        crate::vfio::DmaBuffer::read32(self, off)
+    }
+    fn write32(&self, off: usize, v: u32) {
+        crate::vfio::DmaBuffer::write32(self, off, v)
+    }
+}
+
+const IH_WPTR_OFF: usize = IH_RING_BYTES as usize;
+const IH_DUMMY_OFF: usize = (IH_RING_BYTES + PAGE) as usize;
+
+/// `tonga_ih_irq_init` con anillo y writeback en memoria del host (`mem`, al menos
+/// [`IH_HOST_BYTES`]), sin doorbell. `interrupts` deja `ENABLE_INTR` y `RPTR_REARM`
+/// (amdgpu con MSI): sin él, las entradas llegan al anillo pero no se avisa al host.
+/// Hace falta el bus master encendido.
+pub fn ih_init(c: &mut dyn Card, mem: &dyn HostMem, interrupts: bool, step: &mut dyn FnMut(&str)) {
     use oss_3_0::{fields as f, mm as o};
-    let mut vram = Vram::new();
-    step("IH: anillo en cero");
-    vram.write_bytes(c, l.ih_ring, &vec![0u8; IH_RING_BYTES as usize]);
-    vram.write32(c, l.wb + WB_IH_WPTR, 0);
-    flush_hdp(c);
+    assert!(mem.len() as u64 >= IH_HOST_BYTES);
+    step("IH: anillo en cero (memoria del host)");
+    for off in (0..IH_DUMMY_OFF).step_by(4) {
+        mem.write32(off, 0);
+    }
+    let bus = mem.bus_addr();
     step("IH: registros");
     ih_disable(c);
     c.reg_write(
         polaris_regs::bif_5_0::mm::INTERRUPT_CNTL2,
-        (dummy_page >> 8) as u32,
+        ((bus + IH_DUMMY_OFF as u64) >> 8) as u32,
     );
-    // Con MSI, OVERRIDE=0 deja apagadas las lecturas ficticias (como amdgpu). Sin
-    // interrupciones se apagan a mano: irían a `dummy_page` sin bus master.
+    // OVERRIDE=0: lecturas ficticias apagadas con MSI, encendidas sin (como amdgpu).
+    // Memoria del host con snoop: IH_REQ_NONSNOOP_EN = 0.
     rmw(c, polaris_regs::bif_5_0::mm::INTERRUPT_CNTL, |v| {
         use polaris_regs::bif_5_0::fields::INTERRUPT_CNTL as ic;
-        let v = ic::IH_DUMMY_RD_OVERRIDE.set(v, u32::from(!interrupts));
-        let v = ic::IH_DUMMY_RD_EN.set(v, 0);
+        let v = ic::IH_DUMMY_RD_OVERRIDE.set(v, 0);
         ic::IH_REQ_NONSNOOP_EN.set(v, 0)
     });
-    c.reg_write(o::IH_RB_BASE, (l.mc(l.ih_ring) >> 8) as u32);
+    c.reg_write(o::IH_RB_BASE, (bus >> 8) as u32);
     let mut cntl = f::IH_RB_CNTL::WPTR_OVERFLOW_CLEAR.set(0, 1);
     cntl = f::IH_RB_CNTL::RB_SIZE.set(cntl, (IH_RING_BYTES / 4).trailing_zeros());
     cntl = f::IH_RB_CNTL::WPTR_WRITEBACK_ENABLE.set(cntl, 1);
     cntl = f::IH_RB_CNTL::MC_VMID.set(cntl, 0);
     cntl = f::IH_RB_CNTL::RPTR_REARM.set(cntl, u32::from(interrupts));
     c.reg_write(o::IH_RB_CNTL, cntl);
-    let wb = l.mc(l.wb + WB_IH_WPTR);
+    let wb = bus + IH_WPTR_OFF as u64;
     c.reg_write(o::IH_RB_WPTR_ADDR_LO, wb as u32);
     c.reg_write(o::IH_RB_WPTR_ADDR_HI, (wb >> 32) as u32 & 0xff);
     c.reg_write(o::IH_RB_RPTR, 0);
@@ -731,14 +756,12 @@ pub fn ih_disable(c: &mut dyn Card) {
 /// Lee las entradas nuevas del IH desde `rptr` (bytes), las anota y avanza RPTR.
 pub fn ih_drain(
     c: &mut dyn Card,
-    l: &RingLayout,
+    mem: &dyn HostMem,
     rptr: &mut u32,
     log: &mut String,
 ) -> Vec<IvEntry> {
     use oss_3_0::mm as o;
-    invalidate_hdp(c);
-    let mut vram = Vram::new();
-    let wb = vram.read32(c, l.wb + WB_IH_WPTR);
+    let wb = mem.read32(IH_WPTR_OFF);
     let reg = c.reg_read(o::IH_RB_WPTR);
     let mask = (IH_RING_BYTES - 1) as u32;
     let wptr = wb & mask & !0xf;
@@ -750,8 +773,8 @@ pub fn ih_drain(
     );
     let mut out = Vec::new();
     while *rptr != wptr && out.len() < 64 {
-        let base = l.ih_ring + u64::from(*rptr);
-        let dw = [0, 1, 2, 3].map(|i| vram.read32(c, base + 4 * i));
+        let base = *rptr as usize;
+        let dw = [0, 1, 2, 3].map(|i| mem.read32(base + 4 * i));
         let e = decode_iv(dw);
         let _ = writeln!(
             log,
@@ -878,12 +901,15 @@ mod tests {
         let mut g = FakeGpu::new();
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let mut log = String::new();
-        ih_init(&mut g, &l, 0x4000_0000, false, &mut |_| {});
+        let host = g.host_mem(0x4000_0000, IH_HOST_BYTES as usize);
+        ih_init(&mut g, &host, false, &mut |_| {});
+        // El IH apunta a la dirección de bus, no a la VRAM.
+        assert_eq!(g.reg(oss_3_0::mm::IH_RB_BASE), 0x40_0000);
         let t = SdmaTest::Fence { seq: 7, trap: true };
         assert!(sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {}).passed);
         assert!(gfx_ring_test_with(&mut g, &l, Some((9, true)), &mut log, &mut |_| {}).passed);
         let mut rptr = 0;
-        let iv = ih_drain(&mut g, &l, &mut rptr, &mut log);
+        let iv = ih_drain(&mut g, &host, &mut rptr, &mut log);
         let src: Vec<u32> = iv.iter().map(|e| e.src_id).collect();
         assert_eq!(src, [SRCID_SDMA_TRAP, SRCID_CP_EOP], "{log}");
         assert_eq!((rptr, g.reg(oss_3_0::mm::IH_RB_RPTR)), (32, 32));
@@ -897,11 +923,12 @@ mod tests {
         g.ih_works = false;
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let mut log = String::new();
-        ih_init(&mut g, &l, 0x4000_0000, false, &mut |_| {});
+        let host = g.host_mem(0x4000_0000, IH_HOST_BYTES as usize);
+        ih_init(&mut g, &host, false, &mut |_| {});
         let t = SdmaTest::Fence { seq: 7, trap: true };
         sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {});
         let mut rptr = 0;
-        assert!(ih_drain(&mut g, &l, &mut rptr, &mut log).is_empty());
+        assert!(ih_drain(&mut g, &host, &mut rptr, &mut log).is_empty());
         assert!(log.contains("IH: WPTR writeback 0x0"));
     }
 
@@ -919,13 +946,11 @@ mod tests {
             (l.gfx_ring, RING_BYTES),
             (l.wb, PAGE),
             (l.sdma1_ring, RING_BYTES),
-            (l.ih_ring, IH_RING_BYTES),
         ];
         v.sort();
         for w in v.windows(2) {
             assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
         }
-        assert_eq!(v[4].0 + v[4].1, l.end);
-        assert_eq!(l.ih_ring % IH_RING_BYTES.min(0x1000), 0);
+        assert_eq!(v[3].0 + v[3].1, l.end);
     }
 }
