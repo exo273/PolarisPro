@@ -9,6 +9,7 @@
 pub mod atom;
 pub mod object;
 pub mod powerplay;
+pub mod smu74;
 pub mod vram;
 
 /// Error de lectura de la ROM.
