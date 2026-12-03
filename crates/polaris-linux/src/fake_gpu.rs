@@ -1,0 +1,212 @@
+// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+//! GPU simulada para las pruebas de las etapas GFX/SDMA: registros, SRAM del SMC por
+//! `SMC_IND_INDEX_11`/`DATA_11`, VRAM por `MM_INDEX`/`MM_DATA`, un SMC que responde
+//! mensajes y lee la TOC de la VRAM, y SDMA0/CP que ejecutan su anillo al mover WPTR.
+#![cfg(test)]
+
+use std::collections::BTreeMap;
+
+use polaris_atombios::atom::Card;
+use polaris_regs::{bif_5_0, gfx_8_0, gmc_8_1, oss_3_0, smu_7_1_3};
+
+use crate::smu_load::*;
+
+#[derive(Default)]
+pub struct FakeGpu {
+    pub regs: BTreeMap<u32, u32>,
+    pub smc: BTreeMap<u32, u32>,
+    pub vram: BTreeMap<u64, u32>,
+    pub messages: Vec<(u16, u32)>,
+    /// Si el SMC marca los microcódigos al recibir `LoadUcodes`.
+    pub smc_loads: bool,
+    /// Si los motores ejecutan sus anillos.
+    pub engines_run: bool,
+    pub toc_seen: Option<Vec<u8>>,
+    smu_dram: u64,
+    drv_dram: u64,
+}
+
+pub const MC_BASE: u64 = 0xF4_0000_0000;
+pub const SOFT_REGS: u32 = 0x3_fa24;
+
+impl FakeGpu {
+    pub fn new() -> Self {
+        let mut g = Self {
+            smc_loads: true,
+            engines_run: true,
+            ..Default::default()
+        };
+        g.regs.insert(gmc_8_1::mm::MC_VM_FB_LOCATION, 0xf5ff_f400);
+        g.regs.insert(gfx_8_0::mm::GB_ADDR_CONFIG, 0x2201_1003);
+        g.regs.insert(smu_7_1_3::mm::SMC_RESP_0, 1);
+        // SMC corriendo (como tras el POST).
+        g.smc.insert(smu_7_1_3::ix::SMC_PC_C, 0x2_0400);
+        g.smc
+            .insert(FW_HEADER + FW_HEADER_SOFT_REGISTERS, SOFT_REGS);
+        // SDMA y CP detenidos.
+        g.regs.insert(oss_3_0::mm::SDMA0_F32_CNTL, 1);
+        g.regs.insert(oss_3_0::mm::SDMA1_F32_CNTL, 1);
+        g.regs.insert(gfx_8_0::mm::CP_ME_CNTL, 0x1500_0000);
+        g
+    }
+
+    fn vram_pos(&self) -> u64 {
+        let lo = u64::from(self.reg(bif_5_0::mm::MM_INDEX) & 0x7fff_ffff);
+        lo | (u64::from(self.reg(bif_5_0::mm::MM_INDEX_HI)) << 31)
+    }
+
+    pub fn reg(&self, r: u32) -> u32 {
+        self.regs.get(&r).copied().unwrap_or(0)
+    }
+
+    pub fn vram_bytes(&self, pos: u64, len: usize) -> Vec<u8> {
+        (0..len.div_ceil(4) as u64)
+            .flat_map(|i| {
+                self.vram
+                    .get(&(pos + 4 * i))
+                    .copied()
+                    .unwrap_or(0)
+                    .to_le_bytes()
+            })
+            .take(len)
+            .collect()
+    }
+
+    fn mc_to_vram(addr: u64) -> u64 {
+        addr - MC_BASE
+    }
+
+    fn smc_message(&mut self, msg: u16) {
+        let arg = self.reg(smu_7_1_3::mm::SMC_MSG_ARG_0);
+        self.messages.push((msg, arg));
+        match msg {
+            MSG_SMU_DRAM_ADDR_HI => self.smu_dram = u64::from(arg) << 32,
+            MSG_SMU_DRAM_ADDR_LO => self.smu_dram |= u64::from(arg),
+            MSG_DRV_DRAM_ADDR_HI => self.drv_dram = u64::from(arg) << 32,
+            MSG_DRV_DRAM_ADDR_LO => self.drv_dram |= u64::from(arg),
+            MSG_LOAD_UCODES => {
+                self.toc_seen = Some(self.vram_bytes(Self::mc_to_vram(self.drv_dram), TOC_BYTES));
+                if self.smc_loads {
+                    self.smc
+                        .insert(SOFT_REGS + SOFT_REGS_UCODE_LOAD_STATUS, arg);
+                }
+            }
+            _ => {}
+        }
+        self.regs.insert(smu_7_1_3::mm::SMC_RESP_0, 1);
+    }
+
+    /// SDMA0: ejecuta WRITE_LINEAR entre RPTR y el nuevo WPTR.
+    fn run_sdma0(&mut self) {
+        use oss_3_0::mm as o;
+        let halted = self.reg(o::SDMA0_F32_CNTL) & 1 == 1;
+        let enabled = self.reg(o::SDMA0_GFX_RB_CNTL) & 1 == 1;
+        if !self.engines_run || halted || !enabled {
+            return;
+        }
+        let base = (u64::from(self.reg(o::SDMA0_GFX_RB_BASE)) << 8)
+            | (u64::from(self.reg(o::SDMA0_GFX_RB_BASE_HI)) << 40);
+        let size_dw = 1u64 << ((self.reg(o::SDMA0_GFX_RB_CNTL) >> 1) & 0x1f);
+        let mut rptr = u64::from(self.reg(o::SDMA0_GFX_RB_RPTR) >> 2);
+        let wptr = u64::from(self.reg(o::SDMA0_GFX_RB_WPTR) >> 2);
+        let ring = Self::mc_to_vram(base);
+        let dw = |g: &Self, i: u64| {
+            g.vram
+                .get(&(ring + 4 * (i % size_dw)))
+                .copied()
+                .unwrap_or(0)
+        };
+        while rptr != wptr {
+            let h = dw(self, rptr);
+            match h & 0xff {
+                2 => {
+                    let addr =
+                        u64::from(dw(self, rptr + 1)) | (u64::from(dw(self, rptr + 2)) << 32);
+                    let n = u64::from(dw(self, rptr + 3));
+                    for k in 0..n {
+                        let v = dw(self, rptr + 4 + k);
+                        self.vram.insert(Self::mc_to_vram(addr) + 4 * k, v);
+                    }
+                    rptr += 4 + n;
+                }
+                _ => rptr += 1,
+            }
+        }
+        self.regs.insert(o::SDMA0_GFX_RB_RPTR, (rptr << 2) as u32);
+        let wb = (u64::from(self.reg(o::SDMA0_GFX_RB_RPTR_ADDR_HI)) << 32)
+            | u64::from(self.reg(o::SDMA0_GFX_RB_RPTR_ADDR_LO));
+        self.vram.insert(Self::mc_to_vram(wb), (rptr << 2) as u32);
+    }
+
+    /// CP: ejecuta SET_UCONFIG_REG entre RPTR y el nuevo WPTR (en dwords).
+    fn run_cp(&mut self) {
+        use gfx_8_0::mm as g;
+        let halted = self.reg(g::CP_ME_CNTL) & 0x1500_0000 != 0;
+        if !self.engines_run || halted || self.reg(g::RLC_CNTL) & 1 == 0 {
+            return;
+        }
+        let base = (u64::from(self.reg(g::CP_RB0_BASE)) << 8)
+            | (u64::from(self.reg(g::CP_RB0_BASE_HI)) << 40);
+        let size_dw = 2u64 << (self.reg(g::CP_RB0_CNTL) & 0x3f);
+        let ring = Self::mc_to_vram(base);
+        let mut rptr = u64::from(self.reg(g::CP_RB0_RPTR));
+        let wptr = u64::from(self.reg(g::CP_RB0_WPTR));
+        let dw = |s: &Self, i: u64| {
+            s.vram
+                .get(&(ring + 4 * (i % size_dw)))
+                .copied()
+                .unwrap_or(0)
+        };
+        while rptr != wptr {
+            let h = dw(self, rptr);
+            let count = u64::from((h >> 16) & 0x3fff);
+            let op = (h >> 8) & 0xff;
+            if h >> 30 == 3 && op == 0x79 {
+                let reg = dw(self, rptr + 1) + 0xc000;
+                let v = dw(self, rptr + 2);
+                self.regs.insert(reg, v);
+            }
+            rptr += if h == polaris_pm4::gfx::RING_NOP {
+                1
+            } else {
+                count + 2
+            };
+        }
+        self.regs.insert(g::CP_RB0_RPTR, rptr as u32);
+    }
+}
+
+impl Card for FakeGpu {
+    fn reg_read(&mut self, reg: u32) -> u32 {
+        if reg == bif_5_0::mm::MM_DATA {
+            return self.vram.get(&self.vram_pos()).copied().unwrap_or(0);
+        }
+        if reg == smu_7_1_3::mm::SMC_IND_DATA_11 {
+            let a = self.reg(smu_7_1_3::mm::SMC_IND_INDEX_11);
+            return self.smc.get(&a).copied().unwrap_or(0);
+        }
+        self.reg(reg)
+    }
+
+    fn reg_write(&mut self, reg: u32, value: u32) {
+        if reg == bif_5_0::mm::MM_DATA {
+            let p = self.vram_pos();
+            self.vram.insert(p, value);
+            return;
+        }
+        if reg == smu_7_1_3::mm::SMC_IND_DATA_11 {
+            let a = self.reg(smu_7_1_3::mm::SMC_IND_INDEX_11);
+            self.smc.insert(a, value);
+            return;
+        }
+        self.regs.insert(reg, value);
+        match reg {
+            r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),
+            r if r == oss_3_0::mm::SDMA0_GFX_RB_WPTR => self.run_sdma0(),
+            r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
+            _ => {}
+        }
+    }
+
+    fn delay_us(&mut self, _us: u32) {}
+}

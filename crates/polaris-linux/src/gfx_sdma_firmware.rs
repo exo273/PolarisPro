@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::Path;
 
-use polaris_firmware::{plan, Firmware, Kind};
+use polaris_firmware::{plan, Extra, Firmware, Kind};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrepareError {
@@ -22,6 +22,9 @@ pub struct PreparedImage {
     pub file_name: String,
     pub version: u32,
     pub versioned_size: u32,
+    /// Tabla de saltos (`jt_offset`, `jt_size`) en dwords desde el inicio del ucode.
+    pub jt_offset: u32,
+    pub jt_size: u32,
     /// Bytes de microcódigo tal como aparecen en la imagen validada.
     pub ucode: Vec<u8>,
 }
@@ -47,8 +50,22 @@ pub fn prepare(device: u16, revision: u8, dir: &Path) -> Result<Vec<PreparedImag
         if ucode.is_empty() || !ucode.len().is_multiple_of(4) {
             return Err(PrepareError::Invalid(request.role));
         }
+        let (jt_offset, jt_size) = match fw.extra {
+            Extra::Gfx {
+                jt_offset, jt_size, ..
+            }
+            | Extra::Rlc {
+                jt_offset, jt_size, ..
+            }
+            | Extra::Sdma {
+                jt_offset, jt_size, ..
+            } => (jt_offset, jt_size),
+            _ => (0, 0),
+        };
         images.push(PreparedImage {
             role: request.role,
+            jt_offset,
+            jt_size,
             file_name,
             version: fw.common.ucode_version,
             versioned_size: fw.common.ucode_size_bytes,
