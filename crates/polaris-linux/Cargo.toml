@@ -27,3 +27,4 @@ path = "src/bin/polaris-fwcheck.rs"
 polaris-pro-core = { path = "../polaris-pro-core" }
 polaris-regs = { path = "../polaris-regs" }
 polaris-firmware = { path = "../polaris-firmware" }
+polaris-atombios = { path = "../polaris-atombios" }
