@@ -6,11 +6,142 @@
 //! - [`MmioMap`]: el BAR de registros (`resource5`) mapeado **solo lectura**. Implementa
 //!   [`polaris_pro_core::Mmio`]; una escritura es un error de programa y aborta.
 //! - [`DebugfsRegs`]: los mismos registros leídos por amdgpu (`amdgpu_regs`), para comparar.
+//! - [`vfio`]: la tarjeta por VFIO, sin amdgpu (fase 3.3).
 
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+use polaris_regs::{bif_5_0, gfx_8_0, gmc_8_1, oss_3_0, smu_7_1_3};
+
+pub mod vfio;
+
+/// Un registro MMIO de la lista de prueba.
+#[derive(Clone, Copy, Debug)]
+pub struct Reg {
+    pub block: &'static str,
+    pub name: &'static str,
+    /// Offset en dwords (polaris-regs).
+    pub dword: u32,
+    /// No cambia mientras la tarjeta funciona (memoria, straps, configuración).
+    pub stable: bool,
+}
+
+const fn reg(block: &'static str, name: &'static str, dword: u32, stable: bool) -> Reg {
+    Reg {
+        block,
+        name,
+        dword,
+        stable,
+    }
+}
+
+/// Registros que leen las pruebas 3.1 y 3.3. Son de estado: leerlos no tiene efectos.
+pub const REGS: &[Reg] = &[
+    reg("gmc_8_1", "MC_SEQ_MISC0", gmc_8_1::mm::MC_SEQ_MISC0, true),
+    reg("gmc_8_1", "MC_ARB_RAMCFG", gmc_8_1::mm::MC_ARB_RAMCFG, true),
+    reg(
+        "gmc_8_1",
+        "MC_SHARED_CHMAP",
+        gmc_8_1::mm::MC_SHARED_CHMAP,
+        true,
+    ),
+    reg(
+        "gmc_8_1",
+        "MC_VM_FB_LOCATION",
+        gmc_8_1::mm::MC_VM_FB_LOCATION,
+        true,
+    ),
+    reg(
+        "bif_5_0",
+        "CONFIG_MEMSIZE",
+        bif_5_0::mm::CONFIG_MEMSIZE,
+        true,
+    ),
+    reg(
+        "bif_5_0",
+        "BIOS_SCRATCH_4",
+        bif_5_0::mm::BIOS_SCRATCH_4,
+        true,
+    ),
+    reg(
+        "gfx_8_0",
+        "GB_ADDR_CONFIG",
+        gfx_8_0::mm::GB_ADDR_CONFIG,
+        true,
+    ),
+    reg(
+        "oss_3_0",
+        "CC_DRM_ID_STRAPS",
+        oss_3_0::mm::CC_DRM_ID_STRAPS,
+        true,
+    ),
+    reg("gfx_8_0", "GRBM_STATUS", gfx_8_0::mm::GRBM_STATUS, false),
+    reg("gfx_8_0", "GRBM_STATUS2", gfx_8_0::mm::GRBM_STATUS2, false),
+    reg("gfx_8_0", "CP_STAT", gfx_8_0::mm::CP_STAT, false),
+    reg("gfx_8_0", "RLC_STAT", gfx_8_0::mm::RLC_STAT, false),
+    reg("oss_3_0", "SRBM_STATUS", oss_3_0::mm::SRBM_STATUS, false),
+    reg("oss_3_0", "SRBM_STATUS2", oss_3_0::mm::SRBM_STATUS2, false),
+    reg(
+        "oss_3_0",
+        "SDMA0_STATUS_REG",
+        oss_3_0::mm::SDMA0_STATUS_REG,
+        false,
+    ),
+    reg(
+        "oss_3_0",
+        "SDMA1_STATUS_REG",
+        oss_3_0::mm::SDMA1_STATUS_REG,
+        false,
+    ),
+];
+
+/// Pares índice/dato en bytes, como `vi_smc_rreg` y `vi_pcie_rreg`.
+pub const SMC_INDEX: u32 = smu_7_1_3::mm::SMC_IND_INDEX_11 * 4;
+pub const SMC_DATA: u32 = smu_7_1_3::mm::SMC_IND_DATA_11 * 4;
+pub const PCIE_INDEX: u32 = bif_5_0::mm::PCIE_INDEX * 4;
+pub const PCIE_DATA: u32 = bif_5_0::mm::PCIE_DATA * 4;
+
+/// Nombre con que se guarda la versión de la cabecera del SMC en el archivo de esperados.
+pub const SMC_VERSION_KEY: &str = "SMU7_HEADER_VERSION";
+
+/// Archivo de valores esperados: una línea `bdf nombre 0xvalor` por registro. Lo escribe
+/// `polaris-mmio --save` con amdgpu cargado y lo lee `polaris-vfio --expect` sin él.
+pub fn format_expected(bdf: &str, values: &[(&str, u32)]) -> String {
+    values
+        .iter()
+        .map(|(n, v)| format!("{bdf} {n} {v:#010x}\n"))
+        .collect()
+}
+
+/// Valores esperados para `bdf`.
+pub fn parse_expected(text: &str, bdf: &str) -> Vec<(String, u32)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next()? == bdf).then_some(())?;
+            let name = it.next()?.to_string();
+            let v = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+            Some((name, v))
+        })
+        .collect()
+}
+
+/// Una línea de `amdgpu_firmware_info`: `"<MOTOR> feature version: F, ... firmware
+/// version: 0xV"`. Devuelve (feature, versión) del motor pedido ("PFP", "SDMA0", "SMC"...).
+pub fn firmware_info(text: &str, engine: &str) -> Option<(u32, u32)> {
+    let prefix = format!("{engine} feature version: ");
+    let line = text.lines().find(|l| l.starts_with(&prefix))?;
+    let feature = line[prefix.len()..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    let v = line.split("firmware version: 0x").nth(1)?;
+    let v = u32::from_str_radix(v.get(..8)?, 16).ok()?;
+    Some((feature, v))
+}
 
 /// IDs de dispositivo de Polaris10/11/12 y VegaM (vendor 1002).
 pub const POLARIS_IDS: &[u16] = &[
@@ -29,6 +160,7 @@ pub struct PciDevice {
     pub path: PathBuf,
     pub bdf: String,
     pub device: u16,
+    pub revision: u8,
     pub driver: Option<String>,
 }
 
@@ -57,10 +189,12 @@ pub fn find_polaris(root: &Path) -> io::Result<Vec<PciDevice>> {
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         let bdf = path.file_name().unwrap().to_string_lossy().into_owned();
+        let revision = read_hex(&path.join("revision")).unwrap_or(0) as u8;
         out.push(PciDevice {
             path,
             bdf,
             device,
+            revision,
             driver,
         });
     }
@@ -237,6 +371,29 @@ mod tests {
         assert_eq!(pcie_rate_gts(3 << 13), None);
         assert_eq!(parse_link_speed("8.0 GT/s PCIe\n"), Some(8.0));
         assert_eq!(parse_link_speed("Unknown"), None);
+    }
+
+    #[test]
+    fn expected_file_round_trip() {
+        let text = format_expected("0000:01:00.0", &[("MC_SEQ_MISC0", 0x506076b2)])
+            + &format_expected("0000:02:00.0", &[("MC_SEQ_MISC0", 1)]);
+        assert_eq!(
+            parse_expected(&text, "0000:01:00.0"),
+            vec![("MC_SEQ_MISC0".to_string(), 0x506076b2)]
+        );
+    }
+
+    #[test]
+    fn firmware_info_lines() {
+        // Formato de amdgpu_debugfs_firmware_info_show (amdgpu_kms.c).
+        let t = "RLC feature version: 1, firmware version: 0x0000011e\n\
+                 RLC SRLC feature version: 0, firmware version: 0x00000000\n\
+                 SDMA0 feature version: 31, firmware version: 0x0000003a\n\
+                 SMC feature version: 0, program: 0, firmware version: 0x00171100 (23.17.0)\n";
+        assert_eq!(firmware_info(t, "RLC"), Some((1, 0x11e)));
+        assert_eq!(firmware_info(t, "SDMA0"), Some((31, 0x3a)));
+        assert_eq!(firmware_info(t, "SMC"), Some((0, 0x0017_1100)));
+        assert_eq!(firmware_info(t, "MEC2"), None);
     }
 
     #[test]
