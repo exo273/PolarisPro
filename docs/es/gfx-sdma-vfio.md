@@ -41,7 +41,28 @@ ningún paquete GFX o SDMA por un anillo Rust.
   registros ni motores de la GPU.** Prueba la ruta host/IOMMU, no que la GPU lea esa
   memoria; eso queda para la GART.
 
-Aún sin probar en el live: `polaris-dma` compila para Linux, pero no se ha ejecutado.
+**Probado en la RX 580 (corrida `20261203-201903`):** la IOMMU informa páginas
+`0x40201000` (4 KiB, 2 MiB, 1 GiB) y dos rangos IOVA, `0x0..=0xfedfffff` y
+`0xfef00000..=0xffffffffffff` (el hueco es la ventana MSI). `polaris-dma` eligió
+`0x40000000`, mapeó 64 KiB, releyó 16384 dwords sin diferencias, desmapeó y volvió a
+mapear la misma IOVA. En la misma corrida, el POST real y el firmware MC volvieron a
+pasar sus 12 comprobaciones. La GPU todavía no leyó ni escribió esa memoria.
+
+## Siguiente paso: carga por el SMU con búferes en VRAM
+
+En `smu7_init`, amdgpu reserva en **VRAM** la cabecera (TOC) y el búfer de trabajo
+del SMU (`AMDGPU_GEM_DOMAIN_VRAM`). El búfer de firmware va en GTT por defecto, pero
+`amdgpu_ucode_create_bo` lo pone en VRAM con `debug_use_vram_fw_buf`. Si todo
+queda en VRAM, la carga de microcódigos GFX/SDMA por el SMU no necesita GART: basta
+la dirección MC de la VRAM (`MC_VM_FB_LOCATION` = `0xf5fff400`, base
+`0xF400000000`). La VRAM ya se escribe y relee desde Rust por `MM_INDEX`/`MM_DATA`.
+Plan: copiar imágenes y TOC a VRAM, enviar `SMU_DRAM_ADDR_*`, `DRV_DRAM_ADDR_*` y
+`LoadUcodes`, y leer `UcodeLoadStatus`. GART y DMA desde la GPU quedan para los
+anillos y el writeback.
+
+El ensayo de `polaris-post` sigue terminando en `TooManyOps` al esperar al hardware,
+igual que en las corridas anteriores: sin escrituras reales no avanza. El POST real
+sí termina.
 
 Fuentes consultadas: [vi.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/vi.c),
 [gmc_v8_0.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c),
