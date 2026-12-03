@@ -2,8 +2,8 @@
 
 [Plan técnico](plan.md) · [Fase 0](fase-0.md) · [Inicio](../../README.md)
 
-Este documento es el **orden de ejecución**. El plan técnico dice *qué* y *por qué*;
-aquí va el *cuándo* y el estado real de cada paso. Última revisión: 2026-12-02.
+Este documento registra el orden de ejecución y lo comprobado en la RX 580. El plan técnico
+dice *qué* y *por qué*; aquí queda el estado de cada paso.
 
 Máquina de trabajo: X79 / Xeon E5-2650 v2 (sin AVX2) · RX 580 8 GB única · macOS Tahoe
 25G342 · SIP con **Kext Signing: disabled** (permite cargar kexts sin firma de Apple) ·
@@ -11,35 +11,44 @@ toolchain: `cargo 1.100.1`, `rustc nightly 1.102`, Xcode 26.5, KDK 26.7.3, `gh` 
 
 ## Regla de seguridad (una sola GPU)
 
-Ningún paso que **reclame la RX 580** se ejecuta en el kernel de esta máquina hasta tener
-recuperación probada (SSH + arranque sin el kext) o una segunda Polaris. Todo lo que toque
-el hardware de la GPU se prueba antes en **Linux VFIO en espacio de usuario** (un fallo mata
-un proceso, no deja sin pantalla). Los kexts de laboratorio de las fases 0-1 se matchean a
-`IOResources`, nunca a `pci1002,67df`.
+En macOS, la única RX 580 maneja la pantalla. El kext de laboratorio es solo C con
+Rust enlazado, sin personalidad que reclame la GPU. Los accesos que sí la reclaman se
+prueban antes en CachyOS live con VFIO, VT-d activo y `vfio-pci disable_idle_d3=1`.
+La pantalla se apaga durante la prueba. `tools/polaris-linux.sh` sigue como servicio
+y guarda el resultado en Ventoy antes de reiniciar. El POST y el firmware MC ya se
+validaron en hardware, pero eso no autoriza a reclamar la GPU desde el kext de macOS.
+Un fallo de PCIe puede colgar el equipo completo: VFIO no garantiza que solo muera
+el proceso.
 
 ## Estado actual (resumen)
 
-- **Fase 0 — cerrada (2026-12-02).** Rust corrió en kernel: `abi=0x42661948 selftest=0`. Antes: `polaris-pro-core` (`no_std`) compila y pasa pruebas; el
-  lab-probe enlaza el símbolo Rust en un `KEXTBUNDLE` pero **no tiene personalidad ni
-  match**, así que `start()` nunca corre. Falta: un kext que **cargue, ejecute Rust en
-  kernel y descargue** sin tocar la GPU. Ese es el criterio de cierre.
-- **Fase 2 (bloque B) — hecha y cotejada con amdgpu en Linux** ([fase-2.md](fase-2.md)). Registros de los 5 bloques generados; PowerPlay, VRAM y conectores leídos de la ROM real.
-- **Fase 1 (bloque C) — hecha**: familias Metal 3/4, objetos MTL4 falsos y traza de MPS, en un proceso de prueba.
-- **Fase 3** ([fase-3.md](fase-3.md)): 3.1 hecho en hardware; 3.2 hecho en código; intérprete AtomBIOS (3.4) hecho sin hardware; plan y cabeceras de firmware y paquetes PM4/SDMA (3.5/3.6) hechos sin hardware. 3.3 (VFIO) y 3.4 (POST de la VBIOS desde Rust) hechos en hardware: todas las pruebas de Linux van juntas en `tools/polaris-linux.sh`, que corre solo y reinicia.
-- **Fase 4** ([fase-4.md](fase-4.md)): empezada sin hardware. Rangos de sclk y `SclkSetting` salen de la VBIOS; se comparan con la tabla que amdgpu deja en el SMC (`polaris-smcdump`, sin VFIO).
-- Fases 5-10: no empezadas (ver plan.md §7).
+- **Fase 0: criterio de carga cumplido.** El kext `PolarisProLabLoad` ejecutó la
+  autoprueba Rust en el kernel (`abi=0x42661948 selftest=0`) y se descargó sin reclamar
+  la GPU. La estrategia de ABI para todos los caminos futuros sigue requiriendo revisión.
+- **Fase 1:** plugin MPS opt-in sobre el driver existente, con GEMM y Winograd 3×3
+  experimental; los objetos MTL4 se probaron con backend falso, no con la GPU.
+- **Fase 2:** registros generados y VBIOS/VRAM/conectores cotejados con amdgpu.
+- **Fase 3:** 3.1-3.3 (MMIO, indirectos y VFIO), 3.4 (POST por Rust) y la carga MC de
+  3.5 están probados en la RX 580. La corrida `20261203-181949` terminó con MC entrenado,
+  los ocho registros cotejados y la prueba acotada de VRAM correcta. Faltan la
+  inicialización y los firmwares de GFX/SDMA y ejecutar 3.6 en sus anillos con fence e
+  interrupción; los paquetes PM4/SDMA solo tienen pruebas offline.
+- **Fase 4:** rangos y niveles de PowerPlay, PCIe/ULV/ACPI, tiempos de memoria,
+  ventilador y voltajes EVV cotejados con el volcado del SMC. Falta integrar el control
+  de potencia completo en un driver.
+- **Fases 5-10:** no empezadas (ver [plan técnico](plan.md)).
 
 ## Orden de ejecución
 
-### Bloque A — cerrar Fase 0 (ahora)
+### Bloque A: base Rust en kernel (criterio de carga cumplido)
 
 | # | Paso | Criterio medible | Riesgo HW |
 |---|------|------------------|-----------|
-| A1 | Lab kext con personalidad `IOResources` que ejecute `start()`, llame a Rust, registre el resultado en el log del kernel y responda a `stop()`. | `kmutil load` lo carga; el log muestra la línea de Rust; `kmutil unload` lo descarga; sin panic. | Ninguno (no matchea la GPU). |
-| A2 | Mover a Rust lógica no trivial (una secuencia MMIO contra un mock en memoria dentro del kext) y verificar en el binario cargado que no hay FP/SIMD ni ABI roto. | `otool`/`objdump` del binario cargado: sin SSE2 en el código Rust; `start()` sigue corriendo. | Ninguno. |
-| A3 | Documentar firma ad-hoc, respaldo y rollback (arranque limpio sin el kext) como procedimiento repetible. | Doc + prueba: cargar, reiniciar, confirmar que el kext no persiste solo. | Ninguno. |
+| A1 | Kext de laboratorio que ejecuta Rust sin reclamar la GPU. | **Hecho:** `PolarisProLabLoad` (solo C, sin personalidad) registró `abi=0x42661948 selftest=0` en el kernel y se descargó. | Ninguno |
+| A2 | Autoprueba MMIO contra un mock en memoria e inspección del binario. | **Hecho para el kext de laboratorio:** sin instrucciones SIMD en el binario inspeccionado; otros caminos de Rust aún no validados para ABI kernel. | Ninguno |
+| A3 | Firma, respaldo y rollback. | **Parcial:** firma ad hoc y carga/descarga probadas; falta cerrar el procedimiento de rollback antes de reclamar la GPU. | Ninguno |
 
-Cierre de Fase 0: A1+A2+A3 hechos y anotados en `fase-0.md`.
+El criterio de carga de la fase 0 está cumplido; A3 y la revisión de ABI siguen abiertos.
 
 ### Bloque B — Fase 2 antes que la 1 (registros y VBIOS, sin tocar la GPU)
 
@@ -61,17 +70,30 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 | C2 | Objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre memoria de CPU. | **Hecho** ([fase-1.md](fase-1.md)): 15/15, backend falso. |
 | C3 | Volcar con lldb cómo MPSCore descubre el plugin MPS (ver plan §2b). | **Hecho** ([fase-1.md](fase-1.md)): 3 puntos de plugin; los 3 cubiertos (MPSCNN opt-in, más lento). |
 
-### Bloque D y siguientes — tocar la GPU (bloqueado por recuperación)
+### Bloque D: GFX y SDMA por VFIO (fase 3 abierta)
 
-Fases 3-10 (encendido, PowerPlay, VM/sparse, RADV, plugin real, Metal 4, pantalla).
-**No empiezan** hasta: (a) decisión sobre la segunda Polaris, y (b) VFIO en Linux live listo
-con SSH de recuperación. Ver plan.md §7 fases 3-10.
+**Primer paso offline:** `polaris_linux::gfx_sdma_firmware::prepare` selecciona y valida
+las ocho imágenes GFX/SDMA de Polaris10, con fallback `_2` cuando corresponde.
+`polaris_linux::dma_layout::DmaLayout` reserva rangos IOVA alineados y `polaris-dma`
+los mapea por la IOMMU (paso 5b del live; probado en la RX 580 sin que la GPU acceda). Las pruebas offline
+usan los archivos reales de `target/firmware/` y casos de límites. No se habilita
+ningún motor ni se envía ningún paquete. El orden y los
+requisitos para el hardware están en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).
 
-## Decisiones que bloquean el bloque D
+Lo siguiente es preparar y probar la inicialización GFX/SDMA y sus firmwares sin el
+driver de macOS. La meta de 3.6 sigue pendiente: enviar `WRITE_DATA` por GFX y SDMA,
+observar las fences y comprobar interrupciones en la RX 580. Los paquetes PM4/SDMA
+ya se codifican y prueban offline; todavía faltan memoria de anillos accesible a la
+GPU, configuración de colas, punteros, firmware e IH antes de ejecutarlos. Ver
+[fase 3](fase-3.md). Cada prueba de hardware corre desde el live mediante VFIO,
+con resultados en Ventoy.
 
-1. **Segunda Polaris de pruebas** (RX 560/570/580 usada): ¿se consigue? Sin ella, cada
-   prueba que tome el hardware exige arrancar Linux live y preparar recuperación cada vez.
-2. **Traductor de shaders:** propio en Rust (recomendado por licencia) vs metal2vulkan
-   (más rápido pero LGPL). No bloquea A/B/C.
-3. **Prioridad:** Metal 3 completo antes de Metal 4, o API Metal 4 temprana con funciones
-   emuladas después.
+## Decisiones para el driver de macOS
+
+1. **Recuperación de la única GPU:** antes de que un kext de macOS reclame la RX 580,
+   cerrar y probar el procedimiento de rollback. Una segunda Polaris reduciría el
+   riesgo, pero no bloquea las pruebas actuales en Linux.
+2. **Traductor de shaders:** propio en Rust o metal2vulkan (LGPL). La fase 3 no depende
+   de esta decisión.
+3. **Orden de Metal:** completar Metal 3 antes de extender la API Metal 4, o añadir API
+   temprana con funciones emuladas.

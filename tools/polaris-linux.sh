@@ -19,6 +19,7 @@
 # | 3    | polaris-fwcheck: firmware que elige Rust vs amdgpu   | 3.5  |
 # | 4    | polaris-smcdump: tablas del SMC, fusibles y registros | 4    |
 # | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
+# | 5b   | polaris-dma: IOMMU, mapear/desmapear 64 KiB (sin GPU) | 3.6 previo |
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 8    | guarda el resumen y reinicia                         |      |
@@ -191,7 +192,7 @@ pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmwar
 # exFAT no guarda el bit de ejecución: los binarios van a /tmp.
 bin=/tmp/polaris-bin
 mkdir -p "$bin"
-for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post; do
+for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post polaris-dma; do
   src="$here/$b"
   # Desde el repo (tools/), los binarios están en target/.
   [ -f "$src" ] || src="${POLARIS_ORIGEN:-$here}/../target/x86_64-unknown-linux-musl/release/$b"
@@ -352,11 +353,19 @@ vfio_ready() {
   echo "vfio-pci disable_idle_d3=$(cat /sys/module/vfio_pci/parameters/disable_idle_d3 2>/dev/null)"
 }
 
+# Anota un subpaso del bind en el USB y lo baja al disco antes de darlo. Si la máquina
+# se cuelga (p. ej. al soltar amdgpu), la última línea dice dónde.
+bind_paso() {
+  echo "$(date +%H:%M:%S.%N | cut -c1-12) $*" >> "$out/vfio-bind-pasos.txt"
+  sync "$out/vfio-bind-pasos.txt" 2>/dev/null || sync
+}
+
 vfio_bind() {
   local g f p
+  bind_paso "detener display-manager"
   systemctl stop display-manager 2>/dev/null || true
   for v in /sys/class/vtconsole/vtcon*; do
-    grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+    grep -q "frame buffer" "$v/name" 2>/dev/null && { bind_paso "soltar consola $v"; echo 0 > "$v/bind"; }
   done
   for g in $(polaris_gpus); do
     for f in $(funcs_of "$g"); do
@@ -364,10 +373,14 @@ vfio_bind() {
       [ "$(driver_of "$f")" = vfio-pci ] && { echo "$f -> vfio-pci (ya estaba)"; continue; }
       # Sin reset: vfio-pci resetea al abrir y cerrar si puede, y eso borraría el POST
       # contra el que se compara.
+      bind_paso "$f: reset_method vacío"
       [ -w "$p/reset_method" ] && echo > "$p/reset_method" 2>/dev/null
+      bind_paso "$f: unbind de $(driver_of "$f") ($(cat "$p/power_state" 2>/dev/null), runtime $(cat "$p/power/runtime_status" 2>/dev/null))"
       [ -e "$p/driver" ] && echo "$f" > "$p/driver/unbind" 2>/dev/null
+      bind_paso "$f: unbind hecho, enlazar vfio-pci"
       echo vfio-pci > "$p/driver_override" 2>/dev/null
       echo "$f" > /sys/bus/pci/drivers_probe 2>/dev/null
+      bind_paso "$f: ahora en $(driver_of "$f")"
       [ "$(driver_of "$f")" = vfio-pci ] || { echo "ERROR: $f quedó en $(driver_of "$f")"; return 1; }
       echo "$f -> vfio-pci (grupo $(basename "$(readlink -f "$p/iommu_group" 2>/dev/null)"))"
     done
@@ -387,7 +400,8 @@ pci_estado() {
 }
 
 export vfio_param
-export -f vfio_ready vfio_bind pci_estado
+export out
+export -f vfio_ready vfio_bind bind_paso pci_estado
 
 if [ "$vfio" = 0 ]; then
   nota "vfio: SALTADO (--sin-vfio)"
@@ -414,6 +428,8 @@ else
   nota "vfio: la pantalla se apaga ahora ($(date +%H:%M:%S))"
   if run vfio-bind 60 vfio_bind; then
     if run vfio 60 "$bin/polaris-vfio" --expect "$out/esperados.txt" --pasos "$out/vfio-pasos.txt"; then
+      # Solo IOMMU y memoria del host: ningún registro ni motor de la GPU.
+      run dma 60 "$bin/polaris-dma" --pasos "$out/dma-pasos.txt"
       # Solo si VFIO leyó bien: el intérprete lee la tarjeta real y no le escribe nada.
       run post 120 "$bin/polaris-post" --ensayo "$out/post" --pasos "$out/post-pasos.txt"
       ens="$(cat "$out"/post/*/post-resumen.txt 2>/dev/null)"

@@ -22,6 +22,19 @@ echo
 cat "$dir/resumen.txt" 2>/dev/null
 echo
 
+# Una corrida sin "fin:" no terminó: la máquina se colgó o se apagó a mitad.
+fallas=0
+if ! grep -q '^fin:' "$dir/resumen.txt" 2>/dev/null; then
+  fallas=1
+  echo "!! CORRIDA INCOMPLETA: último paso anotado: $(tail -n1 "$dir/resumen.txt" 2>/dev/null)"
+  [ -f "$dir/vfio-bind-pasos.txt" ] && { echo "-- subpasos del bind"; cat "$dir/vfio-bind-pasos.txt"; }
+  if [ -f "$dir/dmesg-vfio.txt" ]; then
+    echo "-- últimas líneas de dmesg guardadas (sin audit)"
+    grep -v ' audit' "$dir/dmesg-vfio.txt" | tail -n 8
+  fi
+  echo
+fi
+
 # Revisiones "kicker" (amdgpu.h, ASICID_IS_P2x/P3x) y Polaris12: cambian VddcPhase de ULV.
 kicker() {
   case "$1:$2" in
@@ -32,7 +45,6 @@ kicker() {
   esac
 }
 
-fallas=0
 paso() {
   local name="$1"; shift
   echo "---- $name"
@@ -93,6 +105,14 @@ for f in "$dir"/post/*/post-resumen.txt "$dir"/post-real/*/post-resumen.txt; do
   fi
   echo
 done
+
+# Paso previo a 3.6: mapeo DMA por la IOMMU, sin la GPU.
+if [ -f "$dir/dma.txt" ]; then
+  echo "---- DMA host/IOMMU (polaris-dma)"
+  cat "$dir/dma.txt"
+  grep -q "DMA host/IOMMU: OK" "$dir/dma.txt" || fallas=$((fallas + 1))
+  echo
+fi
 
 echo "== $fallas comparación(es) con diferencias"
 exit $((fallas > 0))
