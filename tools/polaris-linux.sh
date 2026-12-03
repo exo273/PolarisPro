@@ -16,7 +16,7 @@
 # | 1    | collect: VBIOS, PowerPlay, DPM, memoria, PCIe        | 2, 4 |
 # | 2    | polaris-mmio: registros por Rust contra amdgpu       | 3.1, 3.2 |
 # | 3    | polaris-fwcheck: firmware que elige Rust vs amdgpu   | 3.5  |
-# | 4    | polaris-smcdump: tablas que amdgpu dejó en el SMC    | 4    |
+# | 4    | polaris-smcdump: tablas del SMC, fusibles y registros | 4    |
 # | 5    | vfio: saca a amdgpu, lee la GPU por VFIO desde Rust  | 3.3  |
 # | 6    | guarda el resumen y reinicia                         |      |
 #
