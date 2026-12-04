@@ -114,6 +114,45 @@ pub fn write_reg(s: &mut Stream, gfx_ring: bool, reg: u32, value: u32) -> Result
     s.emit(&[packet3(WRITE_DATA, 3), cmd, reg, 0, value])
 }
 
+/// Primer registro SH de `PACKET3_SET_SH_REG` (vid.h).
+pub const SH_REG_START: u32 = 0x2c00;
+/// El bit 1 de la cabecera PM4 selecciona el motor de cómputo del anillo GFX.
+pub const fn packet3_compute(op: u8, count: u32) -> u32 {
+    packet3(op, count) | 2
+}
+
+/// Primer intento de dispatch gfx803 por el anillo GFX0. Usa una sola wave y un
+/// shader sin scratch ni LDS que toma la dirección de salida en SGPR0/1 y escribe
+/// una firma. Los valores de recursos corresponden al código ISA en
+/// `polaris-linux/src/shaders/probe-gfx803.s` (8 SGPRs, 3 VGPRs).
+/// `code` está alineado a 256 B y `out` a 4 B, ambos son direcciones MC de VRAM.
+pub fn dispatch_gfx803_probe(s: &mut Stream, code: u64, out: u64) -> Result<(), Full> {
+    debug_assert!(code.is_multiple_of(256) && out.is_multiple_of(4));
+    let sh = |reg: u32, values: &[u32], s: &mut Stream| {
+        let mut words = [0u32; 5];
+        words[0] = packet3_compute(0x76, values.len() as u32);
+        words[1] = reg - SH_REG_START;
+        words[2..2 + values.len()].copy_from_slice(values);
+        s.emit(&words[..2 + values.len()])
+    };
+    s.emit(&[
+        packet3(0x28, 1),
+        0x8000_0000,
+        0x8000_0000,
+        packet3(0x12, 0),
+        0,
+    ])?;
+    sh(0x2e0c, &[(code >> 8) as u32, (code >> 40) as u32], s)?;
+    sh(0x2e12, &[0x002c_0040, 0x0000_0004], s)?;
+    sh(0x2e18, &[0], s)?;
+    sh(0x2e15, &[0], s)?;
+    sh(0x2e04, &[0, 0, 0], s)?;
+    sh(0x2e07, &[1, 1, 1], s)?;
+    sh(0x2e40, &[out as u32, (out >> 32) as u32], s)?;
+    s.emit(&[packet3_compute(0x15, 3), 1, 1, 1, 0x45])?;
+    s.emit(&[packet3_compute(0x46, 0), 0x407])
+}
+
 /// Fence del anillo de GFX (`gfx_v8_0_ring_emit_fence_gfx`): un EOP falso con `seq - 1`
 /// (arreglo de amdgpu para el vaciado de cachés) y luego el real.
 pub fn fence_gfx(s: &mut Stream, addr: u64, seq: u64, f: FenceFlags) -> Result<(), Full> {
@@ -173,6 +212,28 @@ mod tests {
         assert_eq!(packet3(SET_UCONFIG_REG, 1), 0xc001_7900);
         assert_eq!(RING_NOP, 0xffff_1000);
         assert_eq!(EOP_FLUSH, 0x0003_8514);
+    }
+
+    #[test]
+    fn dispatch_one_gfx803_wave_from_vram() {
+        let mut buf = [0u32; 64];
+        let mut s = Stream::new(&mut buf);
+        let code = 0xf4_0900_0000;
+        let out = 0xf4_0900_1000;
+        dispatch_gfx803_probe(&mut s, code, out).unwrap();
+        let d = s.as_slice();
+        assert_eq!(
+            &d[..5],
+            &[0xc001_2800, 0x8000_0000, 0x8000_0000, 0xc000_1200, 0]
+        );
+        assert!(d
+            .windows(4)
+            .any(|w| w == [0xc002_7602, 0x20c, (code >> 8) as u32, (code >> 40) as u32]));
+        assert!(d
+            .windows(4)
+            .any(|w| w == [0xc002_7602, 0x240, out as u32, (out >> 32) as u32]));
+        assert!(d.windows(5).any(|w| w == [0xc003_1502, 1, 1, 1, 0x45]));
+        assert_eq!(&d[d.len() - 2..], &[0xc000_4602, 0x407]);
     }
 
     #[test]

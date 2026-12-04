@@ -269,6 +269,31 @@ impl FakeGpu {
             let h = dw(self, rptr);
             let count = u64::from((h >> 16) & 0x3fff);
             let op = (h >> 8) & 0xff;
+            if h >> 30 == 3 && op == 0x76 {
+                let reg = dw(self, rptr + 1) + 0x2c00;
+                for i in 0..count {
+                    self.regs.insert(reg + i as u32, dw(self, rptr + 2 + i));
+                }
+            }
+            if h >> 30 == 3 && op == 0x15 {
+                let code = (u64::from(self.reg(g::COMPUTE_PGM_LO))
+                    | (u64::from(self.reg(g::COMPUTE_PGM_HI)) << 32))
+                    << 8;
+                let out = u64::from(self.reg(g::COMPUTE_USER_DATA_0))
+                    | (u64::from(self.reg(g::COMPUTE_USER_DATA_1)) << 32);
+                let expected = [
+                    0x7e000200, 0x7e020201, 0x7e0402ff, 0x4b495100, 0xdc700000, 0x200, 0xbf8c0f70,
+                    0xbf810000,
+                ];
+                if dw(self, rptr + 4) & 1 != 0
+                    && (0..8).all(|i| {
+                        self.vram.get(&(Self::mc_to_vram(code) + i * 4))
+                            == Some(&expected[i as usize])
+                    })
+                {
+                    self.mc_write(out, 0x4b495100);
+                }
+            }
             if h >> 30 == 3 && op == 0x79 {
                 let reg = dw(self, rptr + 1) + 0xc000;
                 let v = dw(self, rptr + 2);

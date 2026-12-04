@@ -332,7 +332,28 @@ transiciones DPM, sin cuelgues ni errores en las posiciones muestreadas. No es u
 prueba de shaders GFX ni una verificación exhaustiva de todos los bytes de VRAM; la
 fase 4 todavía requiere una hora de carga del núcleo gráfico.
 
+## Etapa N: primer shader GFX (pendiente de hardware)
+
+`--shader-probe` añade la etapa N a `polaris-post`. Ejecuta un único hilo gfx803
+desde VRAM: el código está en `crates/polaris-linux/src/shaders/probe-gfx803.s` y se
+ensambló con LLVM 20 (`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx803`). El shader
+recibe la dirección MC de salida en SGPR0/1 y escribe `0x4b495100`.
+
+Solo cuenta como aprobada si coinciden la firma, una guarda contigua sin cambios, el
+fence y `RPTR == WPTR == 256`. Un fence solo no basta: la simulación distingue entre
+PM4 consumido y shader ejecutado. N requiere H, I y L en estado OK, y no se mezcla
+con `--carga` hasta validar el despacho.
+
+Comando en CachyOS live:
+
+```sh
+sudo bash polaris-linux.sh --shader-probe
+```
+
+**Aún no queda demostrado:** la etapa N todavía no corrió en la RX 580.
+
 ## Pendiente
 
-- Añadir y validar una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
+- Validar en hardware la etapa N con `--shader-probe`.
+- Convertir N en una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).

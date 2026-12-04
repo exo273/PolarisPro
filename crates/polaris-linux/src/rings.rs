@@ -669,6 +669,163 @@ pub fn gfx_ring_test_with(
 /// Índice de doorbell de GFX0 (`AMDGPU_DOORBELL_GFX_RING0`).
 pub const DOORBELL_GFX0: u32 = 0x20;
 
+/// Shader gfx803 ensamblado con LLVM 20 (`shaders/probe-gfx803.s`), 32 bytes.
+pub const SHADER_PROBE: &[u8; 32] = include_bytes!("shaders/probe-gfx803.bin");
+pub const SHADER_SIGNATURE: u32 = 0x4b49_5100;
+
+#[derive(Clone, Debug, Default)]
+pub struct ShaderProof {
+    pub ring: RingResult,
+    pub signature: u32,
+    pub guard: u32,
+    pub rptr: u32,
+    pub wptr: u32,
+}
+impl ShaderProof {
+    pub fn passed(&self) -> bool {
+        self.ring.passed
+            && self.signature == SHADER_SIGNATURE
+            && self.guard == 0xcafe_dead
+            && self.rptr == self.wptr
+            && self.rptr == 256
+    }
+}
+
+/// Primero prueba un único hilo de shader gfx803 y su escritura en VRAM, no solo PM4.
+/// Requiere el BAR2 de GFX0; aún no se ha comprobado el despacho en hardware.
+/// El doorbell es necesario tras H porque el WPTR por MMIO deja de funcionar.
+pub fn gfx_shader_probe(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    doorbell: &dyn crate::doorbell::DoorbellBar,
+    code_off: u64,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> ShaderProof {
+    use gfx_8_0::{fields as f, mm as g};
+    let mut proof = ShaderProof::default();
+    if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4
+        || !code_off.is_multiple_of(256)
+        || code_off < l.end
+    {
+        let _ = writeln!(log, "shader: BAR2/código inválido");
+        return proof;
+    }
+    let out_off = code_off + PAGE;
+    let mut vram = Vram::new();
+    if c.reg_read(g::RLC_CNTL) & 1 == 0 {
+        let _ = writeln!(log, "shader: RLC no activo");
+        return proof;
+    }
+    step("shader: escribir ISA gfx803 y guardas en VRAM");
+    vram.write_bytes(c, code_off, SHADER_PROBE);
+    vram.write32(c, out_off, 0xcafe_dead);
+    vram.write32(c, out_off + 4, 0xcafe_dead);
+    vram.write32(c, l.wb + WB_FENCE_GFX, 0);
+    // Configurar un nuevo anillo de 4 KiB con el doorbell, tras H.
+    let ring_dw = (RING_BYTES / 4) as usize;
+    let mut buf = vec![gfx::RING_NOP; 256];
+    let mut s = Stream::new(&mut buf);
+    if gfx::dispatch_gfx803_probe(&mut s, l.mc(code_off), l.mc(out_off)).is_err()
+        || gfx::fence_gfx(
+            &mut s,
+            l.mc(l.wb + WB_FENCE_GFX),
+            0x51,
+            gfx::FenceFlags::default(),
+        )
+        .is_err()
+    {
+        return proof;
+    }
+    let nops = vec![gfx::RING_NOP; ring_dw];
+    vram.write_bytes(
+        c,
+        l.gfx_ring,
+        &nops
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    vram.write_bytes(
+        c,
+        l.gfx_ring,
+        &buf.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    );
+    step("shader: programar CP/VMID0 y publicar WPTR por doorbell");
+    cp_gfx_enable(c, false);
+    let bufsz = (ring_dw as u32 / 2).trailing_zeros();
+    let mut cntl = f::CP_RB0_CNTL::RB_BUFSZ.set(0, bufsz);
+    cntl = f::CP_RB0_CNTL::RB_BLKSZ.set(cntl, bufsz - 2);
+    cntl = f::CP_RB0_CNTL::MTYPE.set(cntl, 3);
+    cntl = f::CP_RB0_CNTL::MIN_IB_AVAILSZ.set(cntl, 1);
+    c.reg_write(g::CP_RB_WPTR_DELAY, 0);
+    c.reg_write(g::CP_RB_VMID, 0);
+    c.reg_write(g::CP_RB0_CNTL, cntl);
+    c.reg_write(g::CP_RB0_CNTL, cntl | f::CP_RB0_CNTL::RB_RPTR_WR_ENA.mask);
+    c.reg_write(g::CP_RB0_WPTR, 0);
+    let rptr = l.mc(l.wb + WB_GFX_RPTR);
+    c.reg_write(g::CP_RB0_RPTR_ADDR, rptr as u32);
+    c.reg_write(g::CP_RB0_RPTR_ADDR_HI, (rptr >> 32) as u32 & 0xff);
+    c.delay_us(1000);
+    c.reg_write(g::CP_RB0_CNTL, cntl);
+    let ring = l.mc(l.gfx_ring) >> 8;
+    c.reg_write(g::CP_RB0_BASE, ring as u32);
+    c.reg_write(g::CP_RB0_BASE_HI, (ring >> 32) as u32);
+    rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+        let v = f::CP_RB_DOORBELL_CONTROL::DOORBELL_OFFSET.set(v, DOORBELL_GFX0);
+        f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 1)
+    });
+    c.reg_write(
+        g::CP_RB_DOORBELL_RANGE_LOWER,
+        f::CP_RB_DOORBELL_RANGE_LOWER::DOORBELL_RANGE_LOWER.set(0, DOORBELL_GFX0),
+    );
+    c.reg_write(
+        g::CP_RB_DOORBELL_RANGE_UPPER,
+        f::CP_RB_DOORBELL_RANGE_UPPER::DOORBELL_RANGE_UPPER.mask,
+    );
+    c.reg_write(g::CP_MAX_CONTEXT, 7);
+    c.reg_write(g::CP_ENDIAN_SWAP, 0);
+    c.reg_write(g::CP_DEVICE_ID, 1);
+    flush_hdp(c);
+    cp_gfx_enable(c, true);
+    doorbell.write32(DOORBELL_GFX0 as usize * 4, 256);
+    let waited = wait_for(c, TIMEOUT_US, |c| {
+        invalidate_hdp(c);
+        Vram::new().read32(c, l.wb + WB_FENCE_GFX) == 0x51
+    });
+    invalidate_hdp(c);
+    proof.signature = vram.read32(c, out_off);
+    proof.guard = vram.read32(c, out_off + 4);
+    proof.rptr = c.reg_read(g::CP_RB0_RPTR);
+    proof.wptr = c.reg_read(g::CP_RB0_WPTR);
+    proof.ring = RingResult {
+        passed: waited.is_some(),
+        waited_us: waited,
+        seen: vram.read32(c, l.wb + WB_FENCE_GFX),
+        regs: Vec::new(),
+    };
+    let _ = writeln!(
+        log,
+        "shader: fence {:#x}, firma {:#x}, guarda {:#x}, RPTR {} WPTR {}",
+        proof.ring.seen, proof.signature, proof.guard, proof.rptr, proof.wptr
+    );
+    for (name, reg) in [
+        ("CP_STAT", g::CP_STAT),
+        ("GRBM_STATUS", g::GRBM_STATUS),
+        (
+            "VM_CONTEXT0_PROTECTION_FAULT_STATUS",
+            polaris_regs::gmc_8_1::mm::VM_CONTEXT0_PROTECTION_FAULT_STATUS,
+        ),
+    ] {
+        let _ = writeln!(log, "shader: {name} {:#010x}", c.reg_read(reg));
+    }
+    cp_gfx_enable(c, false);
+    rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+        f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
+    });
+    proof
+}
+
 /// Como [`gfx_ring_test`], pero publica WPTR por el doorbell de BAR2
 /// (`gfx_v8_0_set_cpg_door_bell` + `gfx_v8_0_ring_set_wptr_gfx`).
 pub fn gfx_ring_test_doorbell(
@@ -1404,6 +1561,47 @@ mod tests {
     }
 
     /// Lo que hace `polaris-post`: MMIO (I) antes que doorbell (H).
+    #[test]
+    fn shader_probe_rejects_fence_without_shader_signature() {
+        let mut g = FakeGpu::new();
+        g.regs.insert(gfx_8_0::mm::RLC_CNTL, 1);
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let mut proof = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &mut log, &mut |_| {});
+        assert!(proof.passed());
+        proof.signature = 0xcafe_dead;
+        assert!(!proof.passed());
+        proof.signature = SHADER_SIGNATURE;
+        proof.guard = 0;
+        assert!(!proof.passed());
+    }
+
+    #[test]
+    fn shader_probe_missing_bar_does_not_touch_gpu() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let p = gfx_shader_probe(&mut g, &l, &db, l.end - 256, &mut log, &mut |_| {});
+        assert!(!p.passed());
+        assert!(g.vram.is_empty());
+    }
+
+    #[test]
+    fn fake_distinguishes_shader_execution_from_pm4_fence() {
+        let mut g = FakeGpu::new();
+        g.regs.insert(gfx_8_0::mm::RLC_CNTL, 1);
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let proof = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &mut log, &mut |_| {});
+        assert!(proof.ring.passed, "PM4/fence: {log}");
+        assert_eq!(proof.signature, 0x4b49_5100, "shader no escribió: {log}");
+        assert_eq!(proof.guard, 0xcafe_dead, "shader salió del destino: {log}");
+        assert!(proof.passed(), "{log}");
+    }
+
     #[test]
     fn mmio_ring_before_doorbell_works() {
         let mut g = FakeGpu::new();

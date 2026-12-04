@@ -9,7 +9,8 @@
 #     sudo bash polaris-linux.sh --sin-vfio      # solo las pruebas con amdgpu
 #     sudo bash polaris-linux.sh --sin-post      # todo menos el POST real
 #     sudo bash polaris-linux.sh --carga         # además, 60 min de carga con DPM (fase 4)
-#     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos; probar antes de la hora
+#     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos
+#     sudo bash polaris-linux.sh --shader-probe  # un despacho gfx803 con firma; sin estrés
 #
 # --carga usa los motores SDMA y la memoria. No carga shaders GFX, por lo que no
 # satisface por sí sola el criterio final de una hora de trabajo del núcleo.
@@ -28,7 +29,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
-# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida | 4 |
+# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida; N (con --shader-probe): un shader gfx803 | 4 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -57,6 +58,7 @@ reiniciar=1
 vfio=1
 post_real=1
 carga_min=0
+shader_probe=0
 for a in "$@"; do
   case "$a" in
   --sin-reiniciar) reiniciar=0 ;;
@@ -64,6 +66,7 @@ for a in "$@"; do
   --sin-post) post_real=0 ;;
   --carga) carga_min=60 ;;
   --carga=*) carga_min="${a#--carga=}" ;;
+  --shader-probe) shader_probe=1 ;;
   -h | --help) sed -n '4,41p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
@@ -73,7 +76,12 @@ case "$carga_min" in
 '' | *[!0-9]*) echo "--carga=N: N son minutos (número entero)" >&2; exit 2 ;;
 esac
 carga_s=$((carga_min * 60))
+if [ "$shader_probe" = 1 ] && [ "$carga_s" -gt 0 ]; then
+  echo "--shader-probe y --carga van en corridas separadas hasta validar el shader" >&2
+  exit 2
+fi
 export POLARIS_CARGA_S="$carga_s"
+export POLARIS_SHADER_PROBE="$shader_probe"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -115,6 +123,7 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_INTERNO=1 --setenv=POLARIS_ORIGEN="$here" \
     --setenv=POLARIS_LIMITE="${POLARIS_LIMITE:-$((900 + carga_s))}" \
     --setenv=POLARIS_CARGA_S="$carga_s" \
+    --setenv=POLARIS_SHADER_PROBE="$shader_probe" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
