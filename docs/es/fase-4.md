@@ -282,16 +282,18 @@ temperatura y controlar el ventilador, sin cuelgues. Falta la prueba de 1 h con 
 `DOORBELL_HIT` en 0 no lo limpió, y el rmw que lo deja en 1 tampoco. Conclusión: después
 de usar el doorbell GFX, el anillo GFX ya no acepta WPTR por registro en esta sesión. Por
 eso I corre antes de H, que es lo que arregló I en la fase 3. El fake lo modela así, y
-el control ya no se presenta como falla: la próxima corrida anota qué pasa al escribir 1.
+el control ya no se presenta como falla. La corrida `20261204-194205` confirmó que
+escribir 1 tampoco limpia `DOORBELL_HIT`: se leyó `0x80000080` antes y después.
 
-## Carga prolongada (etapa `gfx-M`, preparada; aún sin prueba en hardware)
+## Carga prolongada (etapa `gfx-M`)
 
 El modo opcional `--carga` extiende la misma sesión VFIO después de `gfx-L` durante
 60 minutos (`--carga=10` permite una prueba corta). No cambia el flujo habitual sin la
 opción. El servicio systemd sobrevive a la pantalla apagada; el timeout de `post-real` y
 el reloj general se amplían por la duración solicitada y el live reinicia al terminar.
 El informe escribe `gfx-M: EMPEZADA` al USB antes de la carga y sincroniza cada línea;
-`revisar-linux.sh` cuenta FALLA o EMPEZADA como problema.
+`revisar-linux.sh` cuenta FALLA o EMPEZADA como problema. La corrida corta
+`20261204-194205` completó los 600 s y terminó con `post-real: OK` y `fin:`.
 
 M usa **SDMA0 y SDMA1**, no un shader GFX: cada motor copia ocho bloques de 1 MiB en
 VRAM, repitiendo lotes de `COPY_LINEAR` y `FENCE` con contador. Se comprueba el avance
@@ -303,20 +305,30 @@ final. Siempre intenta detener los SDMA
 y restablecer las máscaras de niveles antes de cerrar VFIO. Un resultado OK exige la
 duración íntegra, copias en ambos motores, muestra sin corrupción y ningún cambio fallido.
 
-Es una **prueba de tráfico DMA/memoria con DPM**, no todavía una hora de trabajo de
-shaders. La fase 4 no se cierra con el resultado de M por sí solo; falta una carga de
-núcleo GFX durante una hora para comprobar el criterio completo. En el live:
+### Resultado de hardware: `20261204-194205` (10 minutos)
+
+`gfx-M: OK`: 600 s, 289448 lotes por motor (4522,625 GiB sumados), 20 cambios DPM
+sin fallos, 0 dwords distintos en la muestra, sin motor detenido. La temperatura máxima
+fue 48 °C y el ventilador estuvo entre 974 y 1402 RPM. Durante la carga, los relojes
+medidos llegaron a 300, 751, 1048, 1158, 1240, 1309, 1364 y 1411 MHz en sclk; mclk
+registró 300/1000/2000 MHz. `post-real: OK`, `fin: reinicio` y
+`0 comparación(es) con diferencias` en `revisar-linux.sh`.
+
+Esto demuestra estabilidad **durante diez minutos de tráfico SDMA/memoria con cambios
+DPM** en esta tarjeta. No demuestra estabilidad durante una hora ni bajo una carga de
+shaders GFX. La cifra de GiB suma los bytes de los paquetes que terminaron; el programa
+solo coteja tres dwords por bloque en el destino, no cada byte copiado.
+
+Con la ruta corta validada, la siguiente corrida de DMA/memoria es:
 
 ```sh
-sudo bash polaris-linux.sh --carga=10  # primera validación del nuevo camino de carga
-# Si pasa, una segunda corrida:
-sudo bash polaris-linux.sh --carga     # 60 minutos
+sudo bash polaris-linux.sh --carga  # 60 minutos
 ```
 
 En el Mac: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`.
 
 ## Pendiente
 
-- Validar `gfx-M` en el live, primero una corrida corta y luego la hora completa.
+- Validar `gfx-M` durante 60 minutos (la corrida corta de 10 min ya pasó).
 - Añadir una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).
