@@ -387,7 +387,7 @@ fn gfx_stages<M: Mmio>(
             summary.push(format!("gfx-A: FALLA (imágenes {e:?})"));
             summary.push("gfx-B: SALTADO".into());
             summary.push("gfx-C: SALTADO".into());
-            for e in ["D", "E", "F", "G", "H", "I", "J", "K"] {
+            for e in ["D", "E", "F", "G", "H", "I", "J", "K", "L"] {
                 summary.push(format!("gfx-{e}: SALTADO"));
             }
             return summary;
@@ -601,8 +601,259 @@ fn gfx_stages<M: Mmio>(
         }
     }
     drop(ih_mem);
+    dpm_stage(
+        &mut card,
+        &image_for_dpm(vfio),
+        dev,
+        text,
+        &mut summary,
+        &save,
+    );
+    save(text, &summary);
     paso("GFX: fin");
     summary
+}
+
+/// La ROM otra vez (la etapa L la necesita para el intérprete).
+fn image_for_dpm(vfio: &VfioDevice) -> Vec<u8> {
+    let Ok(r) = vfio.region(REGION_ROM) else {
+        return Vec::new();
+    };
+    let mut image = vec![0u8; r.size as usize];
+    if vfio.read(&r, 0, &mut image).is_err() {
+        return Vec::new();
+    }
+    if image.len() > 2 && image[..2] == [0x55, 0xaa] {
+        let len = usize::from(image[2]) * 512;
+        if len > 0 && len <= image.len() {
+            image.truncate(len);
+        }
+    }
+    image
+}
+
+/// Lo que vive en sysfs y no en la tarjeta: el enlace PCIe y si la CPU es Intel
+/// (amdgpu apaga el PCIe DPM con CPU Intel).
+fn pcie_caps(dev: &PciDevice) -> polaris_atombios::smu74::link::PcieCaps {
+    use polaris_atombios::smu74::link::PcieCaps;
+    let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+    let gen = |t: String| match t.split_whitespace().next() {
+        Some("2.5") => 1,
+        Some("5.0") => 2,
+        Some("8.0") => 3,
+        Some("16.0") => 4,
+        Some("32.0") => 5,
+        _ => 0,
+    };
+    let width = |t: String| t.trim().parse::<u8>().unwrap_or(0);
+    let port = std::fs::canonicalize(&dev.path)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let caps = PcieCaps::new(
+        gen(read(&dev.path, "max_link_speed")),
+        width(read(&dev.path, "max_link_width")),
+        gen(read(&port, "max_link_speed")),
+        width(read(&port, "max_link_width")),
+    );
+    let intel = std::fs::read_to_string("/proc/cpuinfo")
+        .map(|c| c.contains("GenuineIntel"))
+        .unwrap_or(false);
+    if intel {
+        caps.without_dpm()
+    } else {
+        caps
+    }
+}
+
+/// Etapa L (fase 4): DpmTable desde la VBIOS, DPM encendido, cada nivel forzado y
+/// leído de vuelta, ventilador manual y automático. Al final deja el DPM encendido con
+/// todos los niveles (al cerrar VFIO la tarjeta se resetea igual).
+fn dpm_stage(
+    card: &mut dyn Card,
+    image: &[u8],
+    dev: &PciDevice,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_atombios::smu74::dpm::{build, System};
+    use polaris_atombios::smu74::fan::{core_reference_clock, xclk, FanHardware};
+    use polaris_atombios::AtomBios;
+    use polaris_linux::dpm;
+    use smu_7_1_3::{fields as sf, ix};
+
+    let _ = writeln!(text, "== L: PowerPlay (DPM, temperatura y ventilador)");
+    if !summary.iter().any(|l| l.starts_with("gfx-A: OK")) {
+        summary.push("gfx-L: SALTADO (el SMC no cargó en A)".into());
+        return;
+    }
+    paso("L: tablas desde la VBIOS");
+    let Ok(bios) = AtomBios::new(image) else {
+        summary.push("gfx-L: FALLA (ROM por VFIO)".into());
+        return;
+    };
+    let mut scratch = vec![0u32; 5 * 1024];
+    let Ok(mut it) = Interpreter::new(image, &mut scratch) else {
+        summary.push("gfx-L: FALLA (intérprete)".into());
+        return;
+    };
+    it.max_ops = MAX_OPS;
+    // Los fusibles se leen ahora, por SMC_IND_*_11.
+    let mut fuses = std::collections::BTreeMap::new();
+    for i in 0..128u32 {
+        let a = ix::SMU_EFUSE_0 + 4 * i;
+        fuses.insert(a, smu_load::smc_read(card, a));
+    }
+    let fuse = |a: u32| fuses.get(&a).copied();
+    let reference = core_reference_clock(&bios).unwrap_or(2500);
+    let x = xclk(
+        reference,
+        smu_load::smc_read(card, ix::CG_CLKPIN_CNTL),
+        smu_load::smc_read(card, ix::CG_CLKPIN_CNTL_2),
+    );
+    let chmap = card.reg_read(polaris_regs::gmc_8_1::mm::MC_SHARED_CHMAP);
+    let channels = [1, 2, 4, 8, 3, 6, 10, 12, 16][((chmap >> 12) & 0xf).min(8) as usize];
+    let pcie = pcie_caps(dev);
+    let sys = System {
+        device: dev.device,
+        revision: dev.revision,
+        fuses: &fuse,
+        pcie,
+        bios_scratch_4: card.reg_read(bif_5_0::mm::BIOS_SCRATCH_4),
+        gddr5: card.reg_read(polaris_regs::gmc_8_1::mm::MC_SEQ_MISC0) >> 28 == 5,
+        vram_width: channels * 32,
+        fan: FanHardware {
+            duty100: sf::CG_FDO_CTRL1::FMAX_DUTY100.get(smu_load::smc_read(card, ix::CG_FDO_CTRL1)),
+            temp_sel: sf::CG_MULT_THERMAL_CTRL::TEMP_SEL
+                .get(smu_load::smc_read(card, ix::CG_MULT_THERMAL_CTRL))
+                as u8,
+            xclk: x,
+        },
+    };
+    let _ = writeln!(
+        text,
+        "sistema: PCIe {pcie:?}, BIOS_SCRATCH_4 {:#x}, GDDR5 {}, bus {} bits, xclk {x}, \
+         ventilador {:?}",
+        sys.bios_scratch_4, sys.gddr5, sys.vram_width, sys.fan
+    );
+    let tables = match build(&bios, &mut it, &sys) {
+        Ok(t) => t,
+        Err(e) => {
+            summary.push(format!("gfx-L: FALLA (tablas: {e:?})"));
+            return;
+        }
+    };
+    let _ = writeln!(
+        text,
+        "tablas: sclk {} niveles, mclk {}, ULV {}, AVFS {}, ventilador {}",
+        tables.sclk_levels,
+        tables.mclk_levels,
+        tables.ulv,
+        tables.avfs.is_some(),
+        tables.fan.is_some()
+    );
+    // Lo que había antes, para el informe.
+    let h0 = dpm::Header::read(card);
+    let before = dpm::status(card, &h0, x);
+    let _ = writeln!(text, "antes: {before:?}");
+
+    paso("L: encender el DPM (EMPEZADA)");
+    summary.push("gfx-L: EMPEZADA (encender DPM)".into());
+    save(text, summary);
+    let mut log = String::new();
+    let r = dpm::enable(card, &tables, &mut log, &mut |s| paso(s));
+    text.push_str(&log);
+    summary.pop();
+    let en = match r {
+        Ok(en) => en,
+        Err(e) => {
+            summary.push(format!("gfx-L: FALLA ({e})"));
+            return;
+        }
+    };
+    let _ = writeln!(text, "DPM encendido: {en:x?}");
+
+    // Cada nivel, de abajo arriba y de vuelta: núcleo con la memoria libre, luego
+    // memoria con el núcleo libre.
+    let mut reached = Vec::new();
+    let mut missed = Vec::new();
+    for mclk in [false, true] {
+        let n = if mclk {
+            tables.mclk_levels
+        } else {
+            tables.sclk_levels
+        };
+        let order: Vec<u32> = (0..u32::from(n)).chain((0..u32::from(n)).rev()).collect();
+        for lvl in order {
+            let kind = if mclk { "mclk" } else { "sclk" };
+            paso(&format!("L: forzar {kind} {lvl}"));
+            let mut log = String::new();
+            let waited = dpm::force_level(card, mclk, lvl, 500_000, &mut log);
+            let s = dpm::status(card, &en.header, x);
+            let _ = writeln!(
+                text,
+                "{kind} {lvl}: {} | sclk {} MHz (índice {}), mclk {} MHz (índice {}), {} °C, \
+                 ventilador {} RPM / PWM {}",
+                waited.map_or("NO LLEGÓ".to_string(), |us| format!("{us} us")),
+                s.sclk / 100,
+                s.sclk_index,
+                s.mclk / 100,
+                s.mclk_index,
+                s.temp_c,
+                s.fan_rpm,
+                s.fan_pwm
+            );
+            text.push_str(&log);
+            match waited {
+                Some(_) => reached.push(format!("{kind}{lvl}")),
+                None => missed.push(format!("{kind}{lvl}")),
+            }
+        }
+        // Liberar todos los niveles otra vez.
+        let m = if mclk {
+            dpm::msg::MCLK_SET_ENABLED_MASK
+        } else {
+            dpm::msg::SCLK_SET_ENABLED_MASK
+        };
+        let _ = smu_load::send_msg(card, m, Some((1 << n) - 1));
+        save(text, summary);
+    }
+
+    // Ventilador: manual al 50 % unos segundos, luego automático.
+    paso("L: ventilador manual (50 %)");
+    let mut log = String::new();
+    let fan_ok = if tables.fan.is_some() {
+        let r = dpm::fan_pwm(card, 128, &mut log);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let s = dpm::status(card, &en.header, x);
+        let _ = writeln!(text, "ventilador manual 50 %: {s:?}");
+        dpm::fan_auto(card, &tables, &mut log);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let s2 = dpm::status(card, &en.header, x);
+        let _ = writeln!(text, "ventilador automático: {s2:?}");
+        r.is_ok() && s.fan_pwm.abs_diff(128) <= 8
+    } else {
+        true
+    };
+    text.push_str(&log);
+    let after = dpm::status(card, &en.header, x);
+    let _ = writeln!(text, "después: {after:?}");
+    let temp_ok = (5..=110).contains(&after.temp_c);
+    summary.push(if missed.is_empty() && fan_ok && temp_ok {
+        format!(
+            "gfx-L: OK (DPM: {} cambios de nivel, {} °C, ventilador {} RPM)",
+            reached.len(),
+            after.temp_c,
+            after.fan_rpm
+        )
+    } else {
+        format!(
+            "gfx-L: FALLA (niveles que no llegaron: {missed:?}; ventilador {}; {} °C)",
+            if fan_ok { "bien" } else { "no obedeció" },
+            after.temp_c
+        )
+    });
 }
 
 /// VRAM de la etapa K (tabla GART + página de fallo) y de la J (KIQ).

@@ -249,3 +249,94 @@ fn fan_thermal_and_powertune() {
     assert!(!t.no_fan());
     assert_eq!(pp.clock_stretch_amount().unwrap(), 2);
 }
+
+/// Fase 4: lo que `polaris10_init_smc_table` lee de la ROM además de los niveles.
+#[test]
+fn dpm_inputs() {
+    use polaris_atombios::powerplay::{MmLevel, PowerTune};
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    let pp = PowerPlay::new(&bios).unwrap();
+    let pt = pp.power_tune().unwrap().unwrap();
+    assert_eq!(
+        pt,
+        PowerTune {
+            revision: 4,
+            tdp: 180,
+            tdc: 148,
+            low_cac_leakage: 0,
+            high_cac_leakage: 0,
+            maximum_power_delivery_limit: 175,
+            tj_max: 87,
+            data_set_id: 0,
+            software_shutdown_temp: 91,
+            clock_stretch_amount: 2,
+            temperature_limit_hotspot: 105,
+            cks_ldo_refsel: 6,
+        }
+    );
+    let mm: Vec<MmLevel> = pp
+        .mm_levels()
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|m| m.unwrap())
+        .collect();
+    assert_eq!(mm.len(), 8);
+    assert_eq!(
+        (
+            mm[0].vddc_index,
+            mm[0].dclk,
+            mm[0].vclk,
+            mm[0].eclk,
+            mm[0].samclk
+        ),
+        (8, 58000, 75000, 63000, 57000)
+    );
+    assert_eq!(mm[7].vddc_index, 15);
+    assert_eq!(pp.vrhot_sclk_level().unwrap(), Some(1));
+    let fan = pp.fan_extra().unwrap().unwrap();
+    assert_eq!(
+        (
+            fan.output_sensitivity,
+            fan.rpm_max,
+            fan.gain_edge,
+            fan.gain_hotspot
+        ),
+        (4836, 2280, 120, 120)
+    );
+    assert_eq!(
+        (fan.zero_rpm, fan.stop_temperature, fan.start_temperature),
+        (1, 46, 54)
+    );
+}
+
+#[test]
+fn gpio_pins_and_avfs() {
+    use polaris_atombios::smu74::dpm::{avfs, gpio_pin_shift};
+    let Some(image) = rom() else { return };
+    let bios = AtomBios::new(&image).unwrap();
+    // VDDC_VRHOT_GPIO_PINID: bit 5. Sin pin de AC/DC ni de salida térmica.
+    assert_eq!(gpio_pin_shift(&bios, 61).unwrap(), Some(5));
+    assert_eq!(gpio_pin_shift(&bios, 60).unwrap(), None);
+    assert_eq!(gpio_pin_shift(&bios, 65).unwrap(), None);
+    let a = avfs(&bios).unwrap();
+    assert_eq!(
+        (a.cks_on_a0, a.cks_on_a1, a.cks_on_a2),
+        (0, 0x30df3, 0xfffe_607f)
+    );
+    assert_eq!(
+        (a.fuse_on_m1, a.fuse_on_m2, a.fuse_on_b),
+        (0, 0x8a, 0xffff_ffeb)
+    );
+    assert_eq!(a.max_voltage, 0x12c0);
+    assert_eq!(
+        (
+            a.enable_vdroop_off,
+            a.enable_vdroop_on,
+            a.enable_fuse_off,
+            a.enable_fuse_on
+        ),
+        (0, 1, 0, 1)
+    );
+}

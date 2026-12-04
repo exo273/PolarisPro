@@ -32,6 +32,8 @@ pub struct FakeGpu {
     /// Puertas BAR2, compartidas con el objeto de prueba.
     pub doorbell_values: Rc<RefCell<BTreeMap<u32, u32>>>,
     pub pending_doorbells: Rc<RefCell<Vec<(u32, u32)>>>,
+    /// Lo que responde el SMC a `API_GetSclkFrequency` (10 kHz).
+    pub sclk_reply: u32,
     smu_dram: u64,
     drv_dram: u64,
 }
@@ -101,6 +103,18 @@ impl FakeGpu {
                     self.smc
                         .insert(SOFT_REGS + SOFT_REGS_UCODE_LOAD_STATUS, arg);
                 }
+            }
+            // SCLK/MCLKDPM_SetEnabledMask: el SMC salta al nivel más alto permitido.
+            0x145 | 0x146 if arg != 0 => {
+                let level = 31 - arg.leading_zeros();
+                let (shift, mask) = if msg == 0x145 { (16, 0x1f) } else { (8, 0xf) };
+                let i = smu_7_1_3::ix::TARGET_AND_CURRENT_PROFILE_INDEX;
+                let v = self.smc.get(&i).copied().unwrap_or(0) & !(mask << shift);
+                self.smc.insert(i, v | (level << shift));
+            }
+            0x200 => {
+                let r = self.sclk_reply;
+                self.regs.insert(smu_7_1_3::mm::SMC_MSG_ARG_0, r);
             }
             _ => {}
         }

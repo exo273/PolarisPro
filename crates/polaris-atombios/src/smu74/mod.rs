@@ -13,6 +13,7 @@
 
 pub mod acpi;
 pub mod arb;
+pub mod dpm;
 pub mod evv;
 pub mod fan;
 pub mod levels;
