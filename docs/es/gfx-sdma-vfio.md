@@ -179,3 +179,34 @@ Con esto se cumple el criterio de la fase 3.6 en su forma mínima. No cubre:
 - Clear state, KIQ, colas de cómputo (MEC) ni VMID distintos de 0.
 - La entrada de IH no trae `ring_id` ni `src_data` útiles (todo 0): basta para
   distinguir el motor, no para identificar la fence; amdgpu tampoco lo usa en VI.
+
+## Etapas H-K (siguiente corrida): lo que falta de la fase 3 para el driver
+
+3.6 ya pasó (A-G). Estas etapas cubren lo que la versión mínima no tocaba. Corren en
+el mismo `polaris-post --real`, tras G, con bus master encendido; cada una marca
+`EMPEZADA` antes y deja su línea en `gfx-resumen.txt`.
+
+| Etapa | Qué hace | Pasa si | Origen |
+|---|---|---|---|
+| H | Mapea BAR2 por VFIO, `BIF_DOORBELL_APER_EN=1` y publica WPTR por doorbell: SDMA0 `0x1e0`, SDMA1 `0x1e1`, GFX `0x20` | los tres escriben `0xDEADBEEF` | `vi_enable_doorbell_aperture`, `sdma_v3_0_gfx_resume`, `gfx_v8_0_set_cpg_door_bell` |
+| I | Clear state completo antes de la prueba GFX: CSB de 912 dwords (7 extents, 885 valores de `clearstate_vi.h`) + `SET_BASE` CE, en un anillo de 8 KiB | `SCRATCH_REG0` después del clear state | `gfx_v8_0_cp_gfx_start` |
+| J | KIQ en MEC1/pipe1/queue0: MQD de 0x810 bytes, `RLC_CP_SCHEDULERS`, commit HQD en el orden de amdgpu, MEC1 sin HALT, WPTR por doorbell 0, `WRITE_DATA` a VRAM. KCQ solo se lee | la KIQ escribe el valor de prueba | `gfx_v8_0_kiq_init_queue`, `mqd_init`, `mqd_commit` |
+| K | GART de VMID 0: tabla plana de 2 MiB en VRAM, una PTE `IOVA|0x77`, apertura en `0xFF_0000_0000`; SDMA0 escribe en la dirección GART | el valor aparece en la página del host | `gmc_v8_0_gart_enable`, `amdgpu_ttm_tt_pte_flags` |
+
+Compuertas:
+
+- J solo corre si pasó H, y si `UcodeLoadStatus` tiene MEC1 y JT1/JT2.
+- No sobrescribe una cola activa ni un `RLC_CP_SCHEDULERS` ocupado.
+- Pase o falle, deja la KIQ fuera (dequeue) y MEC1/MEC2 en HALT.
+- I se salta si hay RB recortados: el caso harvested de `setup_rb` no está portado.
+- K usa la dirección GART, nunca la IOVA desnuda.
+
+Probado solo offline:
+
+- GPU simulada con BAR2 separado de MMIO.
+- GART que traduce por la PTE y no escribe sin PTE válida.
+- Clear state comparado extent por extent con el header de Linux.
+- KIQ con orden de commit, timeout acotado y teardown.
+
+Fuera de esta tanda: colas KCQ mapeadas por `MAP_QUEUES`, VMID 1-15 y GART completa
+de 256 MiB. Son trabajo de las fases 5 (memoria/VM) y del driver.
