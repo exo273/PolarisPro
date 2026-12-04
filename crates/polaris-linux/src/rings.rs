@@ -945,13 +945,15 @@ fn scan_waves(c: &mut dyn Card) -> Vec<WaveSeen> {
     seen
 }
 
-/// `gfx_v8_0_ring_soft_recovery` sin filtro de cola: mata las waves de VMID 0.
-fn kill_waves_vmid0(c: &mut dyn Card) {
+/// Mata todas las waves (`SQ_CMD` KILL en difusión, sin filtro de VMID).
+/// En `20261204-233315` la wave del anillo GFX reportó `HW_ID.VM_ID` 7 aunque el anillo
+/// usa VMID 0, y el kill de `gfx_v8_0_ring_soft_recovery` con CHECK_VMID=1, VM_ID=0 no
+/// la mató. Solo se usa con la GPU entera bajo esta prueba.
+pub fn kill_all_waves(c: &mut dyn Card) {
     use gfx_8_0::{fields as f, mm as g};
+    c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
     let v = f::SQ_CMD::CMD.set(0, 3);
-    let v = f::SQ_CMD::MODE.set(v, 1);
-    let v = f::SQ_CMD::CHECK_VMID.set(v, 1);
-    c.reg_write(g::SQ_CMD, f::SQ_CMD::VM_ID.set(v, 0));
+    c.reg_write(g::SQ_CMD, f::SQ_CMD::MODE.set(v, 1));
 }
 
 fn shader_diag(c: &mut dyn Card, log: &mut String, when: &str) {
@@ -1024,43 +1026,15 @@ fn shader_cu_map(c: &mut dyn Card, log: &mut String) {
     c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
 }
 
-/// Etapa N: lanza un hilo gfx803 por cada variante de `variants` y comprueba que el
-/// shader (no solo el CP) escribió. Cada variante usa su propio tramo de
-/// `SHADER_SLOT_DW` dwords en el anillo; el WPTR avanza sin reiniciar el anillo,
-/// porque tras H el CP ignora los WPTR por MMIO. Requiere el BAR2 de GFX0.
-pub fn gfx_shader_probe(
-    c: &mut dyn Card,
-    l: &RingLayout,
-    doorbell: &dyn crate::doorbell::DoorbellBar,
-    code_off: u64,
-    variants: &[ShaderVariant],
-    log: &mut String,
-    step: &mut dyn FnMut(&str),
-) -> ShaderProof {
+/// Anillo GFX0 de 4 KiB en `l.gfx_ring`, lleno de NOP, con WPTR por doorbell (tras H,
+/// el WPTR por MMIO no funciona). Deja el CP corriendo; RPTR queda en 0.
+pub fn gfx_doorbell_ring_start(c: &mut dyn Card, l: &RingLayout) {
     use gfx_8_0::{fields as f, mm as g};
-    let mut proof = ShaderProof::default();
     let ring_dw = (RING_BYTES / 4) as u32;
-    if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4
-        || !code_off.is_multiple_of(256)
-        || code_off < l.end
-        || variants.len() as u32 * SHADER_SLOT_DW >= ring_dw
-    {
-        let _ = writeln!(log, "shader: BAR2/código/variantes inválido");
-        return proof;
-    }
-    if c.reg_read(g::RLC_CNTL) & 1 == 0 {
-        let _ = writeln!(log, "shader: RLC no activo");
-        return proof;
-    }
     let mut vram = Vram::new();
-    shader_cu_map(c, log);
-    shader_diag(c, log, "antes");
-
-    step("shader: anillo GFX nuevo con doorbell");
     let nops = vec![gfx::RING_NOP; ring_dw as usize];
     let bytes: Vec<u8> = nops.iter().flat_map(|w| w.to_le_bytes()).collect();
     vram.write_bytes(c, l.gfx_ring, &bytes);
-    vram.write32(c, l.wb + WB_FENCE_GFX, 0);
     cp_gfx_enable(c, false);
     let bufsz = (ring_dw / 2).trailing_zeros();
     let mut cntl = f::CP_RB0_CNTL::RB_BUFSZ.set(0, bufsz);
@@ -1096,6 +1070,43 @@ pub fn gfx_shader_probe(
     c.reg_write(g::CP_ENDIAN_SWAP, 0);
     c.reg_write(g::CP_DEVICE_ID, 1);
     cp_gfx_enable(c, true);
+}
+
+/// Etapa N: lanza un hilo gfx803 por cada variante de `variants` y comprueba que el
+/// shader (no solo el CP) escribió. Cada variante usa su propio tramo de
+/// `SHADER_SLOT_DW` dwords en el anillo; el WPTR avanza sin reiniciar el anillo,
+/// porque tras H el CP ignora los WPTR por MMIO. Requiere el BAR2 de GFX0.
+pub fn gfx_shader_probe(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    doorbell: &dyn crate::doorbell::DoorbellBar,
+    code_off: u64,
+    variants: &[ShaderVariant],
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> ShaderProof {
+    use gfx_8_0::{fields as f, mm as g};
+    let mut proof = ShaderProof::default();
+    let ring_dw = (RING_BYTES / 4) as u32;
+    if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4
+        || !code_off.is_multiple_of(256)
+        || code_off < l.end
+        || variants.len() as u32 * SHADER_SLOT_DW >= ring_dw
+    {
+        let _ = writeln!(log, "shader: BAR2/código/variantes inválido");
+        return proof;
+    }
+    if c.reg_read(g::RLC_CNTL) & 1 == 0 {
+        let _ = writeln!(log, "shader: RLC no activo");
+        return proof;
+    }
+    let mut vram = Vram::new();
+    shader_cu_map(c, log);
+    shader_diag(c, log, "antes");
+
+    step("shader: anillo GFX nuevo con doorbell");
+    vram.write32(c, l.wb + WB_FENCE_GFX, 0);
+    gfx_doorbell_ring_start(c, l);
     let start_rptr = c.reg_read(g::CP_RB0_RPTR);
     let _ = writeln!(log, "shader: RPTR inicial {start_rptr}");
     let mut golden_done = false;
@@ -1151,8 +1162,11 @@ pub fn gfx_shader_probe(
                 );
             }
             shader_diag(c, log, "con-bucle");
-            step("shader: SQ_CMD matar waves de VMID 0");
-            kill_waves_vmid0(c);
+            step("shader: SQ_CMD matar todas las waves");
+            kill_all_waves(c);
+            c.delay_us(1000);
+            let left = scan_waves(c);
+            let _ = writeln!(log, "  waves tras matar: {}", left.len());
         }
         let waited = wait_for(c, TIMEOUT_US, |c| {
             invalidate_hdp(c);

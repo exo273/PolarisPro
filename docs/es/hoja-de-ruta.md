@@ -38,8 +38,12 @@ el proceso.
   VMID 0 con una página del host. Quedan para la fase 5: KCQ por `MAP_QUEUES`, VMID
   1-15 y GART completa.
 - **Fase 4:** rangos y niveles de PowerPlay, PCIe/ULV/ACPI, tiempos de memoria,
-  ventilador y voltajes EVV cotejados con el volcado del SMC. Falta integrar el control
-  de potencia completo en un driver.
+  ventilador y voltajes EVV cotejados con el volcado del SMC. En la RX 580: DPM de sclk y
+  mclk a voluntad, ventilador manual y automático, 1 h de carga SDMA con DPM
+  (`20261204-200512`) y el primer shader gfx803 ejecutado por el anillo GFX, con el
+  golden de GFX aplicado (`20261204-233315`). Falta para cerrar: 1 h de carga de shaders
+  GFX con DPM (etapa O, `--carga-gfx`), y luego integrar el control de potencia en un
+  driver.
 - **Fases 5-10:** no empezadas (ver [plan técnico](plan.md)).
 
 ## Orden de ejecución

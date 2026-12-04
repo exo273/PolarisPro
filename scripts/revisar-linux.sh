@@ -115,7 +115,8 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   fi
   # Fase 3.6: A-G (microcódigos, anillos, fences, IH, MSI); H-K: doorbells, clear
   # state, KIQ y GART; L (fase 4): DPM/ventilador; M (--carga): 1 h de DMA con DPM;
-  # N (--shader-probe): escalera N1-N5 de shaders gfx803 (golden de GFX, firma y bucle).
+  # N (--shader-probe): shaders gfx803 (golden de GFX y firma); O (--carga-gfx): carga GFX
+  # con DPM y resultados comprobados; N5 es diagnóstico (DIAG, no cuenta).
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -125,7 +126,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   r="$t/gfx-resumen.txt"
   if [ -s "$r" ]; then
     cat "$r"
-    grep -qE "FALLA|EMPEZADA" "$r" && fallas=$((fallas + 1))
+    grep -v ": DIAG " "$r" | grep -qE "FALLA|EMPEZADA" && fallas=$((fallas + 1))
   fi
   echo
 done

@@ -40,6 +40,9 @@ pub struct FakeGpu {
     drv_dram: u64,
     /// Una wave de bucle corriendo (PC), visible por `SQ_IND_INDEX` hasta `SQ_CMD`.
     pub loop_wave: Option<u64>,
+    /// El shader de carga corre (fence normal) pero no guarda: un fallo que el host
+    /// debe detectar comparando resultados, no solo fences.
+    pub shader_skips_store: bool,
 }
 
 pub const MC_BASE: u64 = 0xF4_0000_0000;
@@ -298,6 +301,18 @@ impl FakeGpu {
                 let launch = dw(self, rptr + 4) & 1 != 0 && golden;
                 if launch && matches(self, &r::SHADER_PROBE_LOOP[..]) {
                     self.loop_wave = Some(code);
+                } else if launch && matches(self, &crate::load_gfx::SHADER_LOAD[..]) {
+                    // out[gid] = lcg^iters(gid ^ sal) para cada hilo (s2 sal, s3 vueltas).
+                    let groups = u64::from(dw(self, rptr + 1));
+                    let threads = u64::from(self.reg(g::COMPUTE_NUM_THREAD_X));
+                    let salt = self.reg(g::COMPUTE_USER_DATA_0 + 2);
+                    let iters = self.reg(g::COMPUTE_USER_DATA_0 + 3);
+                    if !self.shader_skips_store {
+                        for gid in 0..(groups * threads).min(1 << 20) {
+                            let v = crate::load_gfx::expected(gid as u32, salt, iters);
+                            self.mc_write(out + 4 * gid, v);
+                        }
+                    }
                 } else if launch {
                     let signature = [
                         (&r::SHADER_PROBE[..], r::SHADER_SIGNATURE),
@@ -336,6 +351,8 @@ impl FakeGpu {
             } else {
                 count + 2
             };
+            // El RPTR del CP da la vuelta al anillo.
+            rptr %= size_dw;
         }
         self.regs.insert(g::CP_RB0_RPTR, rptr as u32);
     }
@@ -450,6 +467,7 @@ impl Card for FakeGpu {
                 (Some(_), true, 0x12) => 0x0001_0000,
                 (Some(pc), true, 0x18) => pc as u32,
                 (Some(pc), true, 0x19) => (pc >> 32) as u32,
+                (Some(_), true, 0x14) => 0x0670_0120,
                 _ => 0,
             };
         }
@@ -498,7 +516,13 @@ impl Card for FakeGpu {
             }
             r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
             // SQ_CMD CMD=3 (kill): la wave termina y el CP sigue tras el flush.
-            r if r == gfx_8_0::mm::SQ_CMD && value & 7 == 3 && self.loop_wave.is_some() => {
+            // `20261204-233315`: la wave reportó HW_ID.VM_ID 7 y un kill con
+            // CHECK_VMID=1, VM_ID=0 no la mató. Solo mata si no filtra o si coincide.
+            r if r == gfx_8_0::mm::SQ_CMD
+                && value & 7 == 3
+                && (value & 0x80 == 0 || value >> 28 == 7)
+                && self.loop_wave.is_some() =>
+            {
                 self.loop_wave = None;
                 self.run_cp();
             }
