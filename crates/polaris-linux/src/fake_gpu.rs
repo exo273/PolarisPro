@@ -32,6 +32,8 @@ pub struct FakeGpu {
     /// Puertas BAR2, compartidas con el objeto de prueba.
     pub doorbell_values: Rc<RefCell<BTreeMap<u32, u32>>>,
     pub pending_doorbells: Rc<RefCell<Vec<(u32, u32)>>>,
+    /// Bytes copiados por COPY_LINEAR del SDMA (para medir carga en pruebas).
+    pub sdma_copied: u64,
     /// Lo que responde el SMC a `API_GetSclkFrequency` (10 kHz).
     pub sclk_reply: u32,
     smu_dram: u64,
@@ -187,10 +189,30 @@ impl FakeGpu {
                 .copied()
                 .unwrap_or(0)
         };
-        while rptr != wptr {
+        while rptr % size_dw != wptr % size_dw {
+            rptr %= size_dw;
             let h = dw(self, rptr);
             let addr = |g: &Self| u64::from(dw(g, rptr + 1)) | (u64::from(dw(g, rptr + 2)) << 32);
             match h & 0xff {
+                // COPY_LINEAR: count en bytes, src en +3/+4, dst en +5/+6.
+                1 => {
+                    let n = u64::from(dw(self, rptr + 1)) / 4;
+                    let src = u64::from(dw(self, rptr + 3)) | u64::from(dw(self, rptr + 4)) << 32;
+                    let dst = u64::from(dw(self, rptr + 5)) | u64::from(dw(self, rptr + 6)) << 32;
+                    // Solo lo escrito (la VRAM del fake es dispersa): copiar 1 MiB dword a
+                    // dword sería lento.
+                    let (s0, d0) = (Self::mc_to_vram(src), Self::mc_to_vram(dst));
+                    let words: Vec<(u64, u32)> = self
+                        .vram
+                        .range(s0..s0 + 4 * n)
+                        .map(|(&a, &v)| (a - s0, v))
+                        .collect();
+                    for (k, v) in words {
+                        self.vram.insert(d0 + k, v);
+                    }
+                    self.sdma_copied += 4 * n;
+                    rptr += 7;
+                }
                 2 => {
                     let a = addr(self);
                     let n = u64::from(dw(self, rptr + 3));

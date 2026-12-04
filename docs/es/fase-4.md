@@ -284,7 +284,39 @@ de usar el doorbell GFX, el anillo GFX ya no acepta WPTR por registro en esta se
 eso I corre antes de H, que es lo que arregló I en la fase 3. El fake lo modela así, y
 el control ya no se presenta como falla: la próxima corrida anota qué pasa al escribir 1.
 
+## Carga prolongada (etapa `gfx-M`, preparada; aún sin prueba en hardware)
+
+El modo opcional `--carga` extiende la misma sesión VFIO después de `gfx-L` durante
+60 minutos (`--carga=10` permite una prueba corta). No cambia el flujo habitual sin la
+opción. El servicio systemd sobrevive a la pantalla apagada; el timeout de `post-real` y
+el reloj general se amplían por la duración solicitada y el live reinicia al terminar.
+El informe escribe `gfx-M: EMPEZADA` al USB antes de la carga y sincroniza cada línea;
+`revisar-linux.sh` cuenta FALLA o EMPEZADA como problema.
+
+M usa **SDMA0 y SDMA1**, no un shader GFX: cada motor copia ocho bloques de 1 MiB en
+VRAM, repitiendo lotes de `COPY_LINEAR` y `FENCE` con contador. Se comprueba el avance
+de ambos fences (timeout de 2 s), se verifica una muestra del destino, y se anota cada
+10 s la temperatura, el ventilador, las frecuencias y los GiB copiados. Alterna el DPM
+entre automático y cada nivel forzado cada 30 s. Se detiene al superar 80 °C, ante
+un motor sin progreso; los cambios de nivel rechazados quedan contados como falla
+final. Siempre intenta detener los SDMA
+y restablecer las máscaras de niveles antes de cerrar VFIO. Un resultado OK exige la
+duración íntegra, copias en ambos motores, muestra sin corrupción y ningún cambio fallido.
+
+Es una **prueba de tráfico DMA/memoria con DPM**, no todavía una hora de trabajo de
+shaders. La fase 4 no se cierra con el resultado de M por sí solo; falta una carga de
+núcleo GFX durante una hora para comprobar el criterio completo. En el live:
+
+```sh
+sudo bash polaris-linux.sh --carga=10  # primera validación del nuevo camino de carga
+# Si pasa, una segunda corrida:
+sudo bash polaris-linux.sh --carga     # 60 minutos
+```
+
+En el Mac: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`.
+
 ## Pendiente
 
-- DIDT y AVFS.
-- La prueba de 1 h con carga: requiere un anillo GFX con trabajo continuo además del DPM.
+- Validar `gfx-M` en el live, primero una corrida corta y luego la hora completa.
+- Añadir una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
+- DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).

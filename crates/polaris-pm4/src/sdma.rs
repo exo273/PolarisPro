@@ -58,6 +58,23 @@ pub fn fence(s: &mut Stream, addr: u64, seq: u64, write64: bool) -> Result<(), F
     s.emit(&p[..n])
 }
 
+/// Máximo de bytes por COPY_LINEAR (`copy_max_bytes`: 0x3fffe0 por un límite del hardware).
+pub const COPY_MAX_BYTES: u32 = 0x3f_ffe0;
+
+/// Copia lineal (`sdma_v3_0_emit_copy_buffer`). `bytes` <= [`COPY_MAX_BYTES`].
+pub fn copy_linear(s: &mut Stream, src: u64, dst: u64, bytes: u32) -> Result<(), Full> {
+    debug_assert!(bytes > 0 && bytes <= COPY_MAX_BYTES);
+    s.emit(&[
+        header(OP_COPY, SUBOP_COPY_LINEAR),
+        bytes,
+        0,
+        lo(src),
+        hi(src),
+        lo(dst),
+        hi(dst),
+    ])
+}
+
 /// Escribe un registro (`sdma_v3_0_ring_emit_wreg`), con los cuatro bytes habilitados.
 pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
     s.emit(&[header(OP_SRBM_WRITE, 0) | (0xf << 28), reg, value])
@@ -66,6 +83,17 @@ pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_like_sdma_v3() {
+        let mut b = [0u32; 7];
+        let mut s = Stream::new(&mut b);
+        copy_linear(&mut s, 0xf4_0000_1000, 0xf4_0020_0000, 0x10_0000).unwrap();
+        assert_eq!(
+            s.as_slice(),
+            &[1, 0x10_0000, 0, 0x1000, 0xf4, 0x20_0000, 0xf4]
+        );
+    }
 
     #[test]
     fn ring_test_write() {
