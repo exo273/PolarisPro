@@ -33,7 +33,10 @@ el proceso.
   los ocho registros cotejados y la prueba acotada de VRAM correcta. En la corrida
   `20261203-231226` se cumplió 3.6 en su forma mínima: microcódigos por el SMU, comandos
   en GFX, SDMA0 y SDMA1, fences y entradas TRAP/EOP en el IH entregadas como MSI.
-  Faltan GART, doorbells, colas de cómputo (KIQ/MEC) y VMID distintos de 0.
+  **Cerrada** en la corrida `20261204-022420`, con las 11 etapas A-K OK: además de lo
+  anterior, doorbells por BAR2, clear state GFX8, la KIQ de cómputo (MEC1) y GART de
+  VMID 0 con una página del host. Quedan para la fase 5: KCQ por `MAP_QUEUES`, VMID
+  1-15 y GART completa.
 - **Fase 4:** rangos y niveles de PowerPlay, PCIe/ULV/ACPI, tiempos de memoria,
   ventilador y voltajes EVV cotejados con el volcado del SMC. Falta integrar el control
   de potencia completo en un driver.
@@ -71,7 +74,7 @@ Trabajo de espacio de usuario sobre el Bronze actual; no requiere el kernel nuev
 | C2 | Objetos MTL4 (cola, allocator, command buffer, argument table, compiler) sobre memoria de CPU. | **Hecho** ([fase-1.md](fase-1.md)): 15/15, backend falso. |
 | C3 | Volcar con lldb cómo MPSCore descubre el plugin MPS (ver plan §2b). | **Hecho** ([fase-1.md](fase-1.md)): 3 puntos de plugin; los 3 cubiertos (MPSCNN opt-in, más lento). |
 
-### Bloque D: GFX y SDMA por VFIO (fase 3 abierta)
+### Bloque D: GFX y SDMA por VFIO (fase 3 cerrada)
 
 **Primer paso offline:** `polaris_linux::gfx_sdma_firmware::prepare` selecciona y valida
 las ocho imágenes GFX/SDMA de Polaris10, con fallback `_2` cuando corresponde.
@@ -85,9 +88,10 @@ VRAM y el IH, con su anillo en memoria del host, recibió `SDMA_TRAP` y `CP_EOP`
 las entregó como MSI a VFIO (corrida `20261203-231226`). Con eso se cumple el
 criterio 3.6 en forma mínima.
 
-Falta para un driver: GART (tablas de páginas de VMID 0 y memoria del host para
-anillos y búferes), doorbells, colas de cómputo con KIQ/MEC, clear state, y VMID
-distintos de 0. El detalle está en [GFX/SDMA por VFIO](gfx-sdma-vfio.md) y la
+En la corrida `20261204-022420` pasaron también doorbells, clear state, la KIQ y
+la GART de VMID 0 (etapas H-K), y con eso se cierra la fase 3. Para el driver
+quedan las colas de cómputo de usuario (KCQ), VMID 1-15 y la GART completa, que son
+de la fase 5. El detalle está en [GFX/SDMA por VFIO](gfx-sdma-vfio.md) y la
 [fase 3](fase-3.md). Cada prueba de hardware corre desde el live mediante VFIO,
 con resultados en Ventoy.
 
