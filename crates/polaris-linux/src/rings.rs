@@ -25,10 +25,8 @@ use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, PAGE, TIMEOUT_U
 
 pub const RING_BYTES: u64 = 4096;
 const RING_DW: usize = (RING_BYTES / 4) as usize;
-/// Anillo GFX para la prueba con clear state. Con 8 KiB (RB_BUFSZ 10) la corrida
-/// `20261204-012537` dejó WPTR=1024 releído como 0 y nada ejecutado: el CP tomó el
-/// anillo como de 1024 dwords y WPTR dio la vuelta. 16 KiB deja 1024 dentro aunque
-/// el tamaño efectivo sea la mitad del que calcula amdgpu.
+/// Anillo GFX para la prueba con clear state (916 dwords + prueba, publicado en 1024).
+/// Con 8 KiB ya cabía (2048 dwords, `RB_BUFSZ` 10); 16 KiB deja margen.
 pub const GFX_CS_RING_BYTES: u64 = 16384;
 
 /// Dónde viven anillos y writeback (desplazamientos en VRAM y su dirección MC).
@@ -776,9 +774,13 @@ fn gfx_ring_test_inner(
             f::CP_RB_DOORBELL_RANGE_UPPER::DOORBELL_RANGE_UPPER.mask,
         );
     } else {
+        // Sin doorbell: también vacía el rango que pudo dejar una prueba anterior
+        // (hipótesis de I en `20261204-014918`: el CP ignoró el WPTR por registro).
         rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
             f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
         });
+        c.reg_write(g::CP_RB_DOORBELL_RANGE_LOWER, 0);
+        c.reg_write(g::CP_RB_DOORBELL_RANGE_UPPER, 0);
     }
     // gfx_v8_0_cp_gfx_start (sin clear state).
     c.reg_write(g::CP_MAX_CONTEXT, 7);
@@ -850,6 +852,9 @@ fn gfx_ring_test_inner(
         c,
         &[
             ("GRBM_STATUS", g::GRBM_STATUS),
+            ("CP_RB_DOORBELL_CONTROL", g::CP_RB_DOORBELL_CONTROL),
+            ("CP_RB_DOORBELL_RANGE_LOWER", g::CP_RB_DOORBELL_RANGE_LOWER),
+            ("CP_RB_DOORBELL_RANGE_UPPER", g::CP_RB_DOORBELL_RANGE_UPPER),
             ("GRBM_STATUS2", g::GRBM_STATUS2),
             ("CP_STAT", g::CP_STAT),
             ("CP_ME_CNTL", g::CP_ME_CNTL),
@@ -1314,13 +1319,28 @@ mod tests {
             g.reg(gfx_8_0::mm::CP_RB0_BASE),
             ((MC_BASE + l.gfx_cs_ring) >> 8) as u32
         );
-        // RB_BUFSZ = log2(4096 / 2) = 11: el anillo útil (2^11 dwords) contiene WPTR=1024.
+        // RB_BUFSZ = log2(16 KiB / 8) = 11, como gfx_v8_0_cp_gfx_resume.
         assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_CNTL) & 0x3f, 11);
         let ring = g.vram_bytes(l.gfx_cs_ring, 8);
         assert_eq!(
             u32::from_le_bytes(ring[..4].try_into().unwrap()),
             polaris_pm4::gfx::packet3(0x4a, 0)
         );
+    }
+
+    #[test]
+    fn mmio_ring_clears_doorbell_range_left_by_a_doorbell_test() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        assert!(gfx_ring_test_doorbell(&mut g, &l, &db, &mut log, &mut |_| {}).passed);
+        assert!(
+            gfx_ring_test(&mut g, &l, &mut log, &mut |_| {}).passed,
+            "{log}"
+        );
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_RANGE_LOWER), 0);
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_RANGE_UPPER), 0);
     }
 
     #[test]
