@@ -364,26 +364,50 @@ sin invalidar (`SURFACE_SYNC`), `SH_MEM_CONFIG` de VMID 0 (que
 `gfx_v8_0_constants_init` programa y aquí no) o la ruta FLAT. La GPU simulada modela
 solo la primera hipótesis, para que el test base reproduzca la falla.
 
+### Corrida `20261204-224700`: ninguna de las cinco variantes escribió
+
+| Variante | fence | firma |
+|---|---|---|
+| N1 flat | `0x51` | no |
+| N2 flat + máscara de CU + `SURFACE_SYNC` | `0x52` | no |
+| N3 + `SH_MEM` de VMID 0 | `0x53` | no |
+| N4 MUBUF | `0x54` | no |
+| N5 SMEM | `0x55` | no |
+
+En todas: RPTR igual al WPTR publicado, sin fallo de VM, `GRBM_STATUS 0x3028`.
+
+Descartado en hardware:
+
+- **Máscara de CU.** `COMPUTE_STATIC_THREAD_MGMT_SE0..3` ya valía `0xffffffff` antes
+  de la etapa N.
+- **Ruta de escritura.** FLAT, MUBUF y SMEM fallan igual.
+- **`SH_MEM` de VMID 0 y la caché de shader**, por sí solos.
+
+Los 4 SE reportan 9 CU activos cada uno (`CU activos 0x01ff`, 36 en total, lo
+esperado para la RX 580). El CP sí programa los registros: `COMPUTE_PGM_LO`
+`0xf4090000` y `COMPUTE_USER_DATA_0` cambian con cada variante. Sin embargo,
+`COMPUTE_PGM_RSRC2` quedó en `0x4` (el valor escrito) y `SQ_CONFIG`, el resto del golden de GFX
+(`gfx_v8_0_init_golden_registers`) y `gfx_v8_0_constants_init` nunca se aplicaron:
+`SH_STATIC_MEM_CONFIG` estaba en 0 antes de N.
+
+**Hipótesis (sin confirmar):** sin el golden de GFX (`SQ_CONFIG`, `TA_CNTL_AUX`,
+`TCP_ADDR_CONFIG`, `TCC_CTRL`, reservas de CU en el SPI, etc.) el SPI no lanza waves.
+La GPU simulada modela esto: sin `SQ_CONFIG` del golden, ninguna variante escribe.
+
 ### Escalera para la próxima corrida
 
-Todas las variantes van en el mismo anillo; cada una suma algo a la anterior y deja su
-propia línea:
-
-| Variante | Qué añade |
+| Variante | Qué prueba |
 |---|---|
-| N1 flat | la base que falló |
-| N2 flat+cu+sync | máscara de CU `0xffffffff` en SE0-3 y `SURFACE_SYNC` (I$, K$, TC) |
-| N3 flat+cu+sync+shmem | `SH_MEM_CONFIG`/`BASES`/`APE1` de VMID 0 y `SH_STATIC_MEM_CONFIG` |
-| N4 mubuf | `buffer_store_dword` con el descriptor de libdrm, sin FLAT |
-| N5 smem | `s_store_dword` escalar, sin VGPR ni FLAT |
+| N1 flat | control sin cambios (debe fallar igual) |
+| N2 golden flat | golden de Polaris10 + `CG_ACLK_CNTL` + `constants_init` (VMID 0, FIFO del SC, prioridad del SPI) |
+| N3 golden mubuf | igual, con `buffer_store` |
+| N4 golden smem | igual, con `s_store` |
+| N5 bucle | una wave que no termina: se busca por `SQ_IND_INDEX` (VALID, PC, HW_ID) en SE 0-3 / CU 0-15 / SIMD 0-3 y luego se mata con `SQ_CMD` |
 
-Antes y después de cada variante quedan registrados: los CU activos por SE
-(`CC_GC_SHADER_ARRAY_CONFIG`/`GC_USER`), `COMPUTE_STATIC_THREAD_MGMT_SE0..3`, los
-registros `COMPUTE_PGM_*`, `SH_MEM_*`, `CP_STAT`, `CP_CPC_STATUS` y `GRBM_STATUS_SE0..3`.
-Si una variante no llega al fence, la escalera se detiene ahí.
-
-N aprueba si al menos una variante ejecuta; el resumen indica cuál. La primera que
-pase es lo mínimo necesario, y eso decide cómo seguir.
+N5 separa los casos: si aparece la wave con PC en el código, el SPI la lanzó y el
+problema está en la escritura; si no aparece ninguna, el SPI no lanza waves. Los
+valores de cada registro golden se registran antes y después. Además se registran
+`SPI_CSQ_WF_ACTIVE_*`, `RLC_PG_CNTL` y el control de clock gating.
 
 Comando en CachyOS live:
 
@@ -393,6 +417,6 @@ sudo bash polaris-linux.sh --shader-probe
 
 ## Pendiente
 
-- Correr la escalera N1-N5 y averiguar qué faltaba para que el shader escriba.
+- Correr la nueva escalera N1-N5: comprobar si el golden de GFX basta y si el SPI lanza waves (N5).
 - Convertir N en una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).
