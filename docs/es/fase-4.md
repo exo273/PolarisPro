@@ -319,16 +319,20 @@ DPM** en esta tarjeta. No demuestra estabilidad durante una hora ni bajo una car
 shaders GFX. La cifra de GiB suma los bytes de los paquetes que terminaron; el programa
 solo coteja tres dwords por bloque en el destino, no cada byte copiado.
 
-Con la ruta corta validada, la siguiente corrida de DMA/memoria es:
+La corrida larga `20261204-200512` completó los **3600 s**: `gfx-M: OK`, con
+1 736 718 lotes por motor (27 136,21875 GiB sumados según los paquetes terminados),
+120 cambios DPM sin fallos, cero diferencias en la muestra final y ningún motor
+estancado. La temperatura máxima fue 48 °C; el ventilador se mantuvo entre 959 y
+1400 RPM. Se registraron 360 muestras de progreso, aproximadamente una cada diez
+segundos; `post-real: OK`, `fin: reinicio` y `0 comparación(es) con diferencias`.
+Los relojes de sclk y mclk respondieron a los estados forzados durante la carga.
 
-```sh
-sudo bash polaris-linux.sh --carga  # 60 minutos
-```
-
-En el Mac: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`.
+**Queda demostrado en esta RX 580:** una hora de tráfico SDMA/memoria sostenido con
+transiciones DPM, sin cuelgues ni errores en las posiciones muestreadas. No es una
+prueba de shaders GFX ni una verificación exhaustiva de todos los bytes de VRAM; la
+fase 4 todavía requiere una hora de carga del núcleo gráfico.
 
 ## Pendiente
 
-- Validar `gfx-M` durante 60 minutos (la corrida corta de 10 min ya pasó).
-- Añadir una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
+- Añadir y validar una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).
