@@ -47,6 +47,7 @@ use std::sync::OnceLock;
 use polaris_atombios::atom::{Card, ExecError, Interpreter};
 use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
+use polaris_linux::compute;
 use polaris_linux::gfx_sdma_firmware;
 use polaris_linux::mc_fw;
 use polaris_linux::rings::{self, HostMem, RingLayout, SdmaTest};
@@ -386,6 +387,9 @@ fn gfx_stages<M: Mmio>(
             summary.push(format!("gfx-A: FALLA (imágenes {e:?})"));
             summary.push("gfx-B: SALTADO".into());
             summary.push("gfx-C: SALTADO".into());
+            for e in ["D", "E", "F", "G", "H", "I", "J", "K"] {
+                summary.push(format!("gfx-{e}: SALTADO"));
+            }
             return summary;
         }
     };
@@ -414,6 +418,7 @@ fn gfx_stages<M: Mmio>(
         started.elapsed().as_secs_f32() * 1000.0,
         card.writes
     );
+    let ucode_status = a.as_ref().map(|(r, _)| r.status).unwrap_or(0);
     let loaded = match &a {
         Ok((r, plan)) => {
             let _ = writeln!(text, "VRAM usada {:#x}..{:#x}", GFX_FW_VRAM, plan.end);
@@ -438,6 +443,9 @@ fn gfx_stages<M: Mmio>(
     if !loaded {
         summary.push("gfx-B: SALTADO (sin microcódigos)".into());
         summary.push("gfx-C: SALTADO (sin microcódigos)".into());
+        for e in ["D", "E", "F", "G", "H", "I", "J", "K"] {
+            summary.push(format!("gfx-{e}: SALTADO"));
+        }
         return summary;
     }
     let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
@@ -463,7 +471,7 @@ fn gfx_stages<M: Mmio>(
         format!("gfx-C: FALLA (SCRATCH_REG0 {:#010x})", c.seen)
     });
     if !c.passed {
-        for e in ["D", "E", "F", "G"] {
+        for e in ["D", "E", "F", "G", "H", "I", "J", "K"] {
             summary.push(format!("gfx-{e}: SALTADO (C no pasó)"));
         }
         paso("GFX: fin");
@@ -519,6 +527,9 @@ fn gfx_stages<M: Mmio>(
     if !(e0.passed && eg.passed) {
         summary.push("gfx-F: SALTADO (las fences de E no llegaron)".into());
         summary.push("gfx-G: SALTADO (las fences de E no llegaron)".into());
+        for e in ["H", "I", "J", "K"] {
+            summary.push(format!("gfx-{e}: SALTADO (las fences de E no llegaron)"));
+        }
         paso("GFX: fin");
         return summary;
     }
@@ -537,7 +548,9 @@ fn gfx_stages<M: Mmio>(
                 Some(Ok(_)) => unreachable!(),
             };
             summary.push(format!("gfx-F: FALLA ({why})"));
-            summary.push("gfx-G: SALTADO".into());
+            for e in ["G", "H", "I", "J", "K"] {
+                summary.push(format!("gfx-{e}: SALTADO (sin memoria del host)"));
+            }
             paso("GFX: fin");
             return summary;
         }
@@ -568,6 +581,19 @@ fn gfx_stages<M: Mmio>(
     let _ = writeln!(text, "\n== G: interrupción MSI entregada a VFIO");
     summary.push(msi_stage(vfio, &mut card, &layout, &ih_mem, text));
 
+    // H-K: lo que falta para un driver, cada una con su resultado.
+    extra_stages(
+        vfio,
+        &mut card,
+        &layout,
+        &ih_mem,
+        ucode_status,
+        memsize,
+        text,
+        &mut summary,
+        &save,
+    );
+
     paso("GFX F/G: apagar bus master y desmapear");
     if let Ok(old) = cmd {
         if old & 4 == 0 {
@@ -577,6 +603,186 @@ fn gfx_stages<M: Mmio>(
     drop(ih_mem);
     paso("GFX: fin");
     summary
+}
+
+/// VRAM de la etapa K (tabla GART + página de fallo) y de la J (KIQ).
+const GART_TABLE_VRAM: u64 = 0x820_0000;
+const COMPUTE_VRAM: u64 = 0x810_0000;
+
+/// BAR2 de VFIO visto como el `DoorbellBar` de `compute`.
+struct KiqBell<'a>(&'a dyn polaris_linux::doorbell::DoorbellBar);
+impl compute::DoorbellBar for KiqBell<'_> {
+    fn write32(&mut self, off: usize, v: u32) -> Result<(), String> {
+        if off + 4 > self.0.len() {
+            return Err(format!("BAR2: {off:#x} fuera de {} bytes", self.0.len()));
+        }
+        self.0.write32(off, v);
+        Ok(())
+    }
+}
+
+/// Etapas H-K, tras F/G (bus master encendido): H doorbells, I clear state,
+/// J KIQ (MEC1/pipe1/q0) y K GART de VMID 0. Cada una deja su línea en el resumen
+/// y marca EMPEZADA antes de tocar la tarjeta.
+#[allow(clippy::too_many_arguments)]
+fn extra_stages(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    layout: &RingLayout,
+    ih_mem: &dyn HostMem,
+    ucode_status: u32,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    let mark = |summary: &mut Vec<String>, text: &str, stage: &str| {
+        summary.push(format!(
+            "gfx-{stage}: EMPEZADA (si queda así, la máquina se colgó: ver post-real-pasos.txt)"
+        ));
+        save(text, summary);
+        summary.pop();
+    };
+
+    // H: doorbells por BAR2 (SDMA0, SDMA1, GFX0).
+    mark(summary, text, "H");
+    paso("GFX H: mapear BAR2 (doorbells)");
+    let _ = writeln!(text, "\n== H: WPTR por doorbell (BAR2)");
+    let bar2 = vfio.map_bar2();
+    let mut doorbell_ok = false;
+    match &bar2 {
+        Err(e) => {
+            let _ = writeln!(text, "BAR2: {e}");
+            summary.push(format!("gfx-H: FALLA (BAR2: {e})"));
+        }
+        Ok(b) => {
+            let _ = writeln!(text, "BAR2: {} bytes", b.len());
+            paso("GFX H: BIF_DOORBELL_APER_EN = 1");
+            let old = polaris_linux::doorbell::enable_aperture(card, true);
+            let _ = writeln!(text, "BIF_DOORBELL_APER_EN antes {old:#x}");
+            let s0 = rings::sdma_ring_test_doorbell(card, layout, 0, b, text, &mut |s| paso(s));
+            let s1 = rings::sdma_ring_test_doorbell(card, layout, 1, b, text, &mut |s| paso(s));
+            let g0 = rings::gfx_ring_test_doorbell(card, layout, b, text, &mut |s| paso(s));
+            doorbell_ok = s0.passed && s1.passed && g0.passed;
+            summary.push(if doorbell_ok {
+                "gfx-H: OK (SDMA0 0x1e0, SDMA1 0x1e1, GFX 0x20 por BAR2)".into()
+            } else {
+                format!(
+                    "gfx-H: FALLA (SDMA0 {}, SDMA1 {}, GFX {})",
+                    s0.passed, s1.passed, g0.passed
+                )
+            });
+        }
+    }
+
+    // I: clear state completo (gfx_v8_0_cp_gfx_start) y luego la prueba SCRATCH_REG0.
+    mark(summary, text, "I");
+    paso("GFX I: clear state");
+    let _ = writeln!(text, "\n== I: clear state GFX8 (CSB 912 dw + SET_BASE)");
+    match polaris_linux::clear_state::polaris10_raster_config(card) {
+        Err(active) => summary.push(format!(
+            "gfx-I: SALTADO (RB recortados, máscara {active:#x}: harvested no portado)"
+        )),
+        Ok(raster) => {
+            let r = rings::gfx_ring_test_clear_state(card, layout, raster, text, &mut |s| paso(s));
+            summary.push(if r.passed {
+                "gfx-I: OK (clear state ejecutado, SCRATCH_REG0 después)".into()
+            } else {
+                format!("gfx-I: FALLA (SCRATCH_REG0 {:#010x})", r.seen)
+            });
+        }
+    }
+
+    // J: KIQ en MEC1/pipe1/q0, WPTR por doorbell 0.
+    let _ = writeln!(text, "\n== J: KIQ (MEC1/pipe1/q0), WRITE_DATA a VRAM");
+    match (&bar2, doorbell_ok) {
+        (Ok(b), true) => {
+            let l = match compute::ComputeLayout::new(
+                COMPUTE_VRAM,
+                smu_load::vram_mc_base(card),
+                memsize,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    summary.push(format!("gfx-J: FALLA (layout {e:?})"));
+                    return;
+                }
+            };
+            let (a, r, w) = compute::kcq_read_only(card);
+            let _ = writeln!(
+                text,
+                "KCQ MEC1/pipe0/q0 (solo lectura): ACTIVE {a:#x} RPTR {r:#x} WPTR {w:#x}"
+            );
+            mark(summary, text, "J");
+            let mut bell = KiqBell(b);
+            let res = compute::kiq_probe(card, Some(&mut bell), &l, ucode_status, &mut |s| paso(s));
+            let _ = writeln!(text, "KIQ: {res:?}");
+            summary.push(match res {
+                Ok(p) => format!(
+                    "gfx-J: OK (KIQ escribió {:#x}, RPTR {:#x})",
+                    p.fence, p.rptr
+                ),
+                Err(compute::Error::Timeout {
+                    active,
+                    rptr,
+                    fence,
+                }) => format!(
+                    "gfx-J: FALLA (sin fence: ACTIVE {active:#x} RPTR {rptr:#x} leído {fence:#x})"
+                ),
+                Err(e) => format!("gfx-J: SALTADO ({e:?})"),
+            });
+        }
+        _ => summary.push("gfx-J: SALTADO (doorbells de H no pasaron)".into()),
+    }
+    if bar2.is_ok() {
+        polaris_linux::doorbell::enable_aperture(card, false);
+    }
+
+    // K: GART de VMID 0 con una página del host; SDMA0 escribe ahí por la apertura GART.
+    mark(summary, text, "K");
+    paso("GFX K: GART VMID 0");
+    let _ = writeln!(text, "\n== K: GART VMID 0 (una página del host)");
+    let iova = ih_mem.bus_addr() + 0x10_0000;
+    let page = match vfio.map_dma(iova, 4096) {
+        Ok(p) => p,
+        Err(e) => {
+            summary.push(format!("gfx-K: FALLA (MAP_DMA {iova:#x}: {e})"));
+            return;
+        }
+    };
+    let fb = smu_load::vram_mc_base(card);
+    let g = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, page.iova) {
+        Ok(g) => g,
+        Err(e) => {
+            summary.push(format!("gfx-K: FALLA (GART {e:?})"));
+            return;
+        }
+    };
+    let _ = writeln!(
+        text,
+        "GART: GPU {:#x} -> IOVA {:#x}, tabla MC {:#x}, PTE {:#x}",
+        g.gpu_page,
+        g.iova,
+        g.table_mc,
+        g.pte_value()
+    );
+    if let Err(e) = polaris_linux::gart::enable(card, &g) {
+        summary.push(format!("gfx-K: FALLA (enable {e:?})"));
+        return;
+    }
+    let r = rings::sdma_host_write(card, layout, g.gpu_page, &page, text, &mut |s| paso(s));
+    summary.push(if r.passed {
+        format!(
+            "gfx-K: OK (SDMA0 escribió 0xDEADBEEF en el host por GART {:#x})",
+            g.gpu_page
+        )
+    } else {
+        format!("gfx-K: FALLA (host leído {:#010x})", r.seen)
+    });
+    paso("GFX K: apagar GART antes de desmapear la página");
+    polaris_linux::gart::disable(card);
+    drop(page);
+    save(text, summary);
 }
 
 /// TRAP de SDMA0 y EOP de GFX con el IH encendido; `true` si ambas entradas llegan.
