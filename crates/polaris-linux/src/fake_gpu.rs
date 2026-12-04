@@ -390,6 +390,13 @@ impl Card for FakeGpu {
             self.smc.insert(a, value);
             return;
         }
+        // DOORBELL_HIT es pegajoso: en `20261204-185444` ni escribir 0 (control MMIO)
+        // ni escribir 1 (rmw al detener H) lo limpió.
+        let value = if reg == gfx_8_0::mm::CP_RB_DOORBELL_CONTROL {
+            (value & !(1 << 31)) | (self.reg(reg) & 1 << 31)
+        } else {
+            value
+        };
         self.regs.insert(reg, value);
         match reg {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),
