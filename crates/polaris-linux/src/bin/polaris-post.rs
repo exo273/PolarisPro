@@ -951,7 +951,11 @@ fn extra_stages(
             let _ = writeln!(
                 text,
                 "control MMIO tras doorbells: {}",
-                if ctl.passed { "OK" } else { "FALLA" }
+                if ctl.passed {
+                    "OK"
+                } else {
+                    "no anda (esperado: DOORBELL_HIT queda en 1, por eso I va antes de H)"
+                }
             );
             summary.push(if doorbell_ok {
                 "gfx-H: OK (SDMA0 0x1e0, SDMA1 0x1e1, GFX 0x20 por BAR2)".into()

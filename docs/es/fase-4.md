@@ -252,19 +252,39 @@ Antes de encender queda la marca `gfx-L: EMPEZADA` en disco: si la máquina se c
 - El ventilador obedeció: manual al 50 % dio PWM 126 y 2134 RPM; al volver a
   automático, PWM 51 y 1413 RPM. Temperatura 32-33 °C.
 
-Lo que falta mirar: el sclk medido (`API_GetSclkFrequency`) fue subiendo despacio de
-629 a 782 MHz sin seguir al nivel forzado, mientras el índice sí cambiaba. Ese mensaje da
-un promedio. Con la GPU ociosa y deep sleep, puede que el reloj real no suba hasta que
-haya trabajo. La próxima corrida espera hasta 2 s a que el valor medido llegue a ±3 %
-del nivel, y cuenta como falla el nivel que no llegue.
+### Corrida `20261204-185444`: el sclk sigue a cada nivel
 
-En H, el control GFX por MMIO después de los doorbells falló: `CP_RB_DOORBELL_CONTROL`
-quedó en 0x80000080 (`DOORBELL_HIT` en 1) y el WPTR escrito se releyó 0. El camino MMIO
-ahora limpia `DOORBELL_HIT` también; el fake modela ese comportamiento y la prueba
-`mmio_ring_clears_doorbell_range_left_by_a_doorbell_test` falla sin el arreglo.
+Esta vez `gfx-L` espera a que el reloj medido llegue a ±3 % del nivel forzado. Llegó en
+los 22 cambios:
+
+| Nivel sclk | Pedido | Medido | Tiempo hasta el valor |
+|---|---|---|---|
+| 0 | 300 MHz | 306 | 280 ms |
+| 1 | 751 | 730 | 260 ms |
+| 2 | 1048 | 1018 | 200 ms |
+| 3 | 1158 | 1124 | 120 ms |
+| 4 | 1240 | 1205 | 100 ms |
+| 5 | 1309 | 1277 | 100 ms |
+| 6 | 1364 | 1331 | 80 ms |
+| 7 | 1411 | 1372 | 60 ms |
+
+`API_GetSclkFrequency` es un promedio: el índice cambia al instante y el valor medido
+tarda 60-340 ms en asentarse (queda un 2-3 % abajo al subir y arriba al bajar). En la
+corrida anterior se leía apenas forzado, por eso parecía que no cambiaba. La memoria dio
+300/1000/2000 MHz exactos. La temperatura subió de 33 a 37 °C en sclk 7 y bajó a 34 °C al
+volver; el ventilador automático bajó de 1311 a 1023 RPM y el manual al 50 % dio 2123 RPM.
+
+Con esto queda probado en hardware: cambiar de estado a voluntad (sclk y mclk), leer
+temperatura y controlar el ventilador, sin cuelgues. Falta la prueba de 1 h con carga.
+
+**`DOORBELL_HIT`.** El control MMIO al final de H falló igual en las dos corridas:
+`CP_RB_DOORBELL_CONTROL` queda en 0x80000080 y el WPTR por registro se relee 0. Escribir
+`DOORBELL_HIT` en 0 no lo limpió, y el rmw que lo deja en 1 tampoco. Conclusión: después
+de usar el doorbell GFX, el anillo GFX ya no acepta WPTR por registro en esta sesión. Por
+eso I corre antes de H, que es lo que arregló I en la fase 3. El fake lo modela así, y
+el control ya no se presenta como falla: la próxima corrida anota qué pasa al escribir 1.
 
 ## Pendiente
 
-- Confirmar que el sclk medido sigue al nivel forzado (corrida siguiente).
 - DIDT y AVFS.
 - La prueba de 1 h con carga: requiere un anillo GFX con trabajo continuo además del DPM.

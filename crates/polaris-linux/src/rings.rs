@@ -776,12 +776,26 @@ fn gfx_ring_test_inner(
     } else {
         // Sin doorbell: también vacía el rango que pudo dejar una prueba anterior
         // (hipótesis de I en `20261204-014918`: el CP ignoró el WPTR por registro).
-        // `20261204-184116`: tras H quedó DOORBELL_HIT en 1 (0x80000080) y el CP ignoró
-        // el WPTR por registro (releído 0). Se limpia también HIT (hipótesis).
+        // `20261204-184116` y `-185444`: tras un doorbell GFX queda DOORBELL_HIT en 1
+        // (0x80000080) y el CP ignora el WPTR por registro (releído 0). Escribir 0 o 1
+        // no lo limpia. Por eso I corre antes de H; aquí solo se anota.
         rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
             let v = f::CP_RB_DOORBELL_CONTROL::DOORBELL_HIT.set(v, 0);
             f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
         });
+        let after0 = c.reg_read(g::CP_RB_DOORBELL_CONTROL);
+        if f::CP_RB_DOORBELL_CONTROL::DOORBELL_HIT.get(after0) != 0 {
+            c.reg_write(
+                g::CP_RB_DOORBELL_CONTROL,
+                f::CP_RB_DOORBELL_CONTROL::DOORBELL_HIT.set(after0, 1),
+            );
+            let after1 = c.reg_read(g::CP_RB_DOORBELL_CONTROL);
+            let _ = writeln!(
+                log,
+                "GFX: DOORBELL_HIT quedó en 1: escribir 0 -> {after0:#010x}, \
+                 escribir 1 -> {after1:#010x}"
+            );
+        }
         c.reg_write(g::CP_RB_DOORBELL_RANGE_LOWER, 0);
         c.reg_write(g::CP_RB_DOORBELL_RANGE_UPPER, 0);
     }
@@ -1331,19 +1345,31 @@ mod tests {
         );
     }
 
+    /// Como en el hardware (`20261204-185444`): tras un doorbell GFX, el anillo por MMIO
+    /// ya no anda (DOORBELL_HIT pegajoso). El camino MMIO igual vacía el rango y lo
+    /// anota; el control de H debe salir FALLA, no colgarse.
     #[test]
-    fn mmio_ring_clears_doorbell_range_left_by_a_doorbell_test() {
+    fn mmio_ring_after_doorbell_is_ignored_and_reported() {
         let mut g = FakeGpu::new();
         let l = RingLayout::new(0x8000_0000, MC_BASE);
         let db = g.doorbells();
         let mut log = String::new();
         assert!(gfx_ring_test_doorbell(&mut g, &l, &db, &mut log, &mut |_| {}).passed);
-        assert!(
-            gfx_ring_test(&mut g, &l, &mut log, &mut |_| {}).passed,
-            "{log}"
-        );
+        assert!(!gfx_ring_test(&mut g, &l, &mut log, &mut |_| {}).passed);
+        assert!(log.contains("DOORBELL_HIT quedó en 1"), "{log}");
         assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_RANGE_LOWER), 0);
         assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_RANGE_UPPER), 0);
+    }
+
+    /// Lo que hace `polaris-post`: MMIO (I) antes que doorbell (H).
+    #[test]
+    fn mmio_ring_before_doorbell_works() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        assert!(gfx_ring_test(&mut g, &l, &mut log, &mut |_| {}).passed);
+        assert!(gfx_ring_test_doorbell(&mut g, &l, &db, &mut log, &mut |_| {}).passed);
     }
 
     #[test]
