@@ -8,6 +8,11 @@
 #     sudo bash polaris-linux.sh --sin-reiniciar # igual, pero no reinicia
 #     sudo bash polaris-linux.sh --sin-vfio      # solo las pruebas con amdgpu
 #     sudo bash polaris-linux.sh --sin-post      # todo menos el POST real
+#     sudo bash polaris-linux.sh --carga         # además, 60 min de carga con DPM (fase 4)
+#     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos; probar antes de la hora
+#
+# --carga usa los motores SDMA y la memoria. No carga shaders GFX, por lo que no
+# satisface por sí sola el criterio final de una hora de trabajo del núcleo.
 #
 # Qué hace, en orden:
 #
@@ -23,6 +28,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
+# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida | 4 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -50,15 +56,24 @@ unit=polaris-linux
 reiniciar=1
 vfio=1
 post_real=1
+carga_min=0
 for a in "$@"; do
   case "$a" in
   --sin-reiniciar) reiniciar=0 ;;
   --sin-vfio) vfio=0 ;;
   --sin-post) post_real=0 ;;
+  --carga) carga_min=60 ;;
+  --carga=*) carga_min="${a#--carga=}" ;;
   -h | --help) sed -n '4,41p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
 done
+
+case "$carga_min" in
+'' | *[!0-9]*) echo "--carga=N: N son minutos (número entero)" >&2; exit 2 ;;
+esac
+carga_s=$((carga_min * 60))
+export POLARIS_CARGA_S="$carga_s"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -98,10 +113,12 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
   fi
   systemd-run --unit="$unit" --collect --quiet \
     --setenv=POLARIS_INTERNO=1 --setenv=POLARIS_ORIGEN="$here" \
-    --setenv=POLARIS_LIMITE="${POLARIS_LIMITE:-900}" \
+    --setenv=POLARIS_LIMITE="${POLARIS_LIMITE:-$((900 + carga_s))}" \
+    --setenv=POLARIS_CARGA_S="$carga_s" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
+  [ "$carga_s" -gt 0 ] && echo "Con carga: unos $carga_min min más (gfx-M)."
   [ "$reiniciar" = 1 ] && echo "Al terminar, reinicia solo."
   echo "Ctrl+C solo deja de mostrar el avance; las pruebas siguen."
   echo
@@ -112,7 +129,7 @@ fi
 # Servicio.
 # ---------------------------------------------------------------------------
 export LC_ALL=C.UTF-8
-limite="${POLARIS_LIMITE:-900}"
+limite="${POLARIS_LIMITE:-$((900 + carga_s))}"
 mkdir -p "$here/resultados"
 out="$here/resultados/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
@@ -446,7 +463,8 @@ else
         # Con el firmware del live: MC (3.5) y, en la misma sesión VFIO, microcódigos
         # GFX/SDMA por el SMU y pruebas de anillo SDMA0/GFX (3.6, etapas A-C).
         [ -d /tmp/polaris-fw ] && mc_fw=(--mc-fw /tmp/polaris-fw --gfx /tmp/polaris-fw)
-        run post-real 120 "$bin/polaris-post" --real "$out/post-real" \
+        # Con --carga, la etapa M dura carga_s más.
+        run post-real $((120 + carga_s)) "$bin/polaris-post" --real "$out/post-real" \
           --expect "$out/esperados.txt" "${mc_fw[@]}" --pasos "$out/post-real-pasos.txt"
       fi
     else

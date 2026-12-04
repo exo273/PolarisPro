@@ -276,74 +276,8 @@ fn sdma_ring_test_inner(
     }
     vram.write32(c, l.wb + wb_test, 0xCAFE_DEAD);
 
-    step(&format!("{name}: golden y motor detenido"));
-    // sdma_v3_0_hw_init: golden, luego start (ctx switch off, halt).
-    for &(reg, and, or) in SDMA_GOLDEN {
-        rmw(c, reg, |v| (v & !and) | or);
-    }
     let trap = matches!(test, SdmaTest::Fence { trap: true, .. });
-    rmw(c, r(o::SDMA0_CNTL), |v| {
-        let v = f::SDMA0_CNTL::AUTO_CTXSW_ENABLE.set(v, 0);
-        let v = f::SDMA0_CNTL::ATC_L1_ENABLE.set(v, 1);
-        f::SDMA0_CNTL::TRAP_ENABLE.set(v, u32::from(trap))
-    });
-    sdma_halt(c);
-
-    step(&format!("{name}: registros del anillo"));
-    // sdma_v3_0_gfx_resume para esta instancia.
-    for vmid in 0..16 {
-        c.reg_write(
-            o::SRBM_GFX_CNTL,
-            oss_3_0::fields::SRBM_GFX_CNTL::VMID.set(0, vmid),
-        );
-        c.reg_write(r(o::SDMA0_GFX_VIRTUAL_ADDR), 0);
-        c.reg_write(r(o::SDMA0_GFX_APE1_CNTL), 0);
-    }
-    c.reg_write(o::SRBM_GFX_CNTL, 0);
-    let gb = c.reg_read(gfx_8_0::mm::GB_ADDR_CONFIG);
-    c.reg_write(r(o::SDMA0_TILING_CONFIG), gb & 0x70);
-    c.reg_write(r(o::SDMA0_SEM_WAIT_FAIL_TIMER_CNTL), 0);
-    let rb_bufsz = RING_DW.trailing_zeros();
-    let mut rb = c.reg_read(r(o::SDMA0_GFX_RB_CNTL));
-    rb = f::SDMA0_GFX_RB_CNTL::RB_SIZE.set(rb, rb_bufsz);
-    rb = f::SDMA0_GFX_RB_CNTL::RB_VMID.set(rb, 0);
-    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
-    c.reg_write(r(o::SDMA0_GFX_RB_RPTR), 0);
-    c.reg_write(r(o::SDMA0_GFX_RB_WPTR), 0);
-    c.reg_write(r(o::SDMA0_GFX_IB_RPTR), 0);
-    c.reg_write(r(o::SDMA0_GFX_IB_OFFSET), 0);
-    let rptr_wb = l.mc(l.wb + wb_rptr);
-    c.reg_write(r(o::SDMA0_GFX_RB_RPTR_ADDR_HI), (rptr_wb >> 32) as u32);
-    c.reg_write(
-        r(o::SDMA0_GFX_RB_RPTR_ADDR_LO),
-        rptr_wb as u32 & 0xffff_fffc,
-    );
-    rb = f::SDMA0_GFX_RB_CNTL::RPTR_WRITEBACK_ENABLE.set(rb, 1);
-    let ring = l.mc(ring_off);
-    c.reg_write(r(o::SDMA0_GFX_RB_BASE), (ring >> 8) as u32);
-    c.reg_write(r(o::SDMA0_GFX_RB_BASE_HI), (ring >> 40) as u32);
-    if let Some(_d) = doorbell {
-        let index = if instance == 0 { 0x1e0 } else { 0x1e1 };
-        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
-            let v = f::SDMA0_GFX_DOORBELL::OFFSET.set(v, index);
-            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 1)
-        });
-    } else {
-        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
-            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
-        });
-    }
-    let poll = l.mc(l.wb + WB_POLL);
-    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_LO), poll as u32);
-    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_HI), (poll >> 32) as u32);
-    rmw(c, r(o::SDMA0_GFX_RB_WPTR_POLL_CNTL), |v| {
-        f::SDMA0_GFX_RB_WPTR_POLL_CNTL::ENABLE.set(v, 0)
-    });
-    rb = f::SDMA0_GFX_RB_CNTL::RB_ENABLE.set(rb, 1);
-    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
-    rmw(c, r(o::SDMA0_GFX_IB_CNTL), |v| {
-        f::SDMA0_GFX_IB_CNTL::IB_ENABLE.set(v, 1)
-    });
+    sdma_start(c, l, instance, trap, doorbell.is_some(), step);
     // Paquetes (relleno a 16 dwords como amdgpu_ring_commit).
     let mut buf = [sdma::RING_NOP; 16];
     let mut s = Stream::new(&mut buf);
@@ -464,6 +398,114 @@ fn sdma_ring_test_inner(
     );
     describe(&res, log);
     res
+}
+
+/// `sdma_v3_0_hw_init` + `gfx_resume` para una instancia: golden, anillo en
+/// `l.sdma_ring`/`l.sdma1_ring` con RPTR en el writeback, WPTR por MMIO o doorbell.
+/// Deja el motor detenido (HALT): quien publique WPTR debe deshaltarlo.
+pub fn sdma_start(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    instance: u32,
+    trap: bool,
+    doorbell: bool,
+    step: &mut dyn FnMut(&str),
+) {
+    use oss_3_0::{fields as f, mm as o};
+    let off = if instance == 0 { 0 } else { SDMA1_OFFSET };
+    let r = |reg: u32| reg + off;
+    let name = if instance == 0 { "SDMA0" } else { "SDMA1" };
+    step(&format!("{name}: golden y motor detenido"));
+    // sdma_v3_0_hw_init: golden, luego start (ctx switch off, halt).
+    for &(reg, and, or) in SDMA_GOLDEN {
+        rmw(c, reg, |v| (v & !and) | or);
+    }
+    rmw(c, r(o::SDMA0_CNTL), |v| {
+        let v = f::SDMA0_CNTL::AUTO_CTXSW_ENABLE.set(v, 0);
+        let v = f::SDMA0_CNTL::ATC_L1_ENABLE.set(v, 1);
+        f::SDMA0_CNTL::TRAP_ENABLE.set(v, u32::from(trap))
+    });
+    sdma_halt(c);
+    sdma_program(c, l, instance, trap, doorbell, step);
+}
+
+/// Registros del anillo de una instancia (`sdma_v3_0_gfx_resume`), sin tocar la otra.
+/// Los motores deben estar detenidos (`sdma_halt`), como en amdgpu, que detiene una vez
+/// y programa las dos.
+pub fn sdma_program(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    instance: u32,
+    trap: bool,
+    doorbell: bool,
+    step: &mut dyn FnMut(&str),
+) {
+    use oss_3_0::{fields as f, mm as o};
+    let off = if instance == 0 { 0 } else { SDMA1_OFFSET };
+    let r = |reg: u32| reg + off;
+    let name = if instance == 0 { "SDMA0" } else { "SDMA1" };
+    let (ring_off, wb_rptr) = if instance == 0 {
+        (l.sdma_ring, WB_SDMA_RPTR)
+    } else {
+        (l.sdma1_ring, WB_SDMA1_RPTR)
+    };
+    let _ = trap; // TRAP_ENABLE va en `sdma_start` (SDMA0_CNTL).
+
+    step(&format!("{name}: registros del anillo"));
+    // sdma_v3_0_gfx_resume para esta instancia.
+    for vmid in 0..16 {
+        c.reg_write(
+            o::SRBM_GFX_CNTL,
+            oss_3_0::fields::SRBM_GFX_CNTL::VMID.set(0, vmid),
+        );
+        c.reg_write(r(o::SDMA0_GFX_VIRTUAL_ADDR), 0);
+        c.reg_write(r(o::SDMA0_GFX_APE1_CNTL), 0);
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, 0);
+    let gb = c.reg_read(gfx_8_0::mm::GB_ADDR_CONFIG);
+    c.reg_write(r(o::SDMA0_TILING_CONFIG), gb & 0x70);
+    c.reg_write(r(o::SDMA0_SEM_WAIT_FAIL_TIMER_CNTL), 0);
+    let rb_bufsz = RING_DW.trailing_zeros();
+    let mut rb = c.reg_read(r(o::SDMA0_GFX_RB_CNTL));
+    rb = f::SDMA0_GFX_RB_CNTL::RB_SIZE.set(rb, rb_bufsz);
+    rb = f::SDMA0_GFX_RB_CNTL::RB_VMID.set(rb, 0);
+    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
+    c.reg_write(r(o::SDMA0_GFX_RB_RPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_IB_RPTR), 0);
+    c.reg_write(r(o::SDMA0_GFX_IB_OFFSET), 0);
+    let rptr_wb = l.mc(l.wb + wb_rptr);
+    c.reg_write(r(o::SDMA0_GFX_RB_RPTR_ADDR_HI), (rptr_wb >> 32) as u32);
+    c.reg_write(
+        r(o::SDMA0_GFX_RB_RPTR_ADDR_LO),
+        rptr_wb as u32 & 0xffff_fffc,
+    );
+    rb = f::SDMA0_GFX_RB_CNTL::RPTR_WRITEBACK_ENABLE.set(rb, 1);
+    let ring = l.mc(ring_off);
+    c.reg_write(r(o::SDMA0_GFX_RB_BASE), (ring >> 8) as u32);
+    c.reg_write(r(o::SDMA0_GFX_RB_BASE_HI), (ring >> 40) as u32);
+    if doorbell {
+        let index = if instance == 0 { 0x1e0 } else { 0x1e1 };
+        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+            let v = f::SDMA0_GFX_DOORBELL::OFFSET.set(v, index);
+            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 1)
+        });
+    } else {
+        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
+        });
+    }
+    let poll = l.mc(l.wb + WB_POLL);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_LO), poll as u32);
+    c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_HI), (poll >> 32) as u32);
+    rmw(c, r(o::SDMA0_GFX_RB_WPTR_POLL_CNTL), |v| {
+        f::SDMA0_GFX_RB_WPTR_POLL_CNTL::ENABLE.set(v, 0)
+    });
+    rb = f::SDMA0_GFX_RB_CNTL::RB_ENABLE.set(rb, 1);
+    c.reg_write(r(o::SDMA0_GFX_RB_CNTL), rb);
+    rmw(c, r(o::SDMA0_GFX_IB_CNTL), |v| {
+        f::SDMA0_GFX_IB_CNTL::IB_ENABLE.set(v, 1)
+    });
 }
 
 /// Etapa B: SDMA0 escribe `0xDEADBEEF` en VRAM.

@@ -848,7 +848,8 @@ fn dpm_stage(
     let after = dpm::status(card, &en.header, x);
     let _ = writeln!(text, "después: {after:?}");
     let temp_ok = (5..=110).contains(&after.temp_c);
-    summary.push(if missed.is_empty() && fan_ok && temp_ok {
+    let l_ok = missed.is_empty() && fan_ok && temp_ok;
+    summary.push(if l_ok {
         format!(
             "gfx-L: OK (DPM: {} cambios de nivel, {} °C, ventilador {} RPM)",
             reached.len(),
@@ -862,7 +863,74 @@ fn dpm_stage(
             after.temp_c
         )
     });
+    save(text, summary);
+
+    // Etapa M: carga sostenida (POLARIS_CARGA_S segundos; 0 o sin definir = no).
+    let secs: u32 = std::env::var("POLARIS_CARGA_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if secs == 0 {
+        return;
+    }
+    if !l_ok {
+        summary.push("gfx-M: SALTADO (L no pasó)".into());
+        return;
+    }
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(card));
+    let mut plan = polaris_linux::load::Plan::hour(LOAD_VRAM);
+    plan.seconds = secs;
+    let _ = writeln!(
+        text,
+        "== M: carga {secs} s (SDMA0+SDMA1 copiando {} MiB de VRAM en lotes; DPM cada {} s)",
+        polaris_linux::load::Plan::vram_bytes() >> 20,
+        plan.dpm_every
+    );
+    paso("M: carga (EMPEZADA)");
+    summary.push(format!("gfx-M: EMPEZADA (carga {secs} s)"));
+    save(text, summary);
+    let clock = polaris_linux::load::RealClock::default();
+    let out = polaris_linux::load::run(
+        card,
+        &layout,
+        &en.header,
+        x,
+        (tables.sclk_levels, tables.mclk_levels),
+        &plan,
+        &clock,
+        &mut |l| {
+            let _ = writeln!(text, "{l}");
+            // Guardar cada línea: si se cuelga, queda hasta dónde llegó.
+            save(text, summary);
+        },
+    );
+    summary.pop();
+    let _ = writeln!(text, "M: {out:?}");
+    summary.push(if out.passed() {
+        format!(
+            "gfx-M: OK ({} s de carga, {:.0} GiB copiados, {} cambios de DPM, máx {} °C, \
+             ventilador {}-{} RPM)",
+            out.seconds,
+            out.gib_copied,
+            out.dpm_changes,
+            out.max_temp_c,
+            out.min_fan_rpm,
+            out.max_fan_rpm
+        )
+    } else {
+        format!(
+            "gfx-M: FALLA ({}; {} s; lotes {:?}; {} dwords distintos; {} cambios de DPM sin llegar)",
+            out.stopped.as_deref().unwrap_or("duración/carga insuficiente"),
+            out.seconds,
+            out.batches,
+            out.corrupt,
+            out.dpm_missed
+        )
+    });
 }
+
+/// VRAM de la etapa M: 32 MiB (origen y destino de los dos SDMA), lejos de lo demás.
+const LOAD_VRAM: u64 = 0x1000_0000;
 
 /// VRAM de la etapa K (tabla GART + página de fallo) y de la J (KIQ).
 const GART_TABLE_VRAM: u64 = 0x820_0000;
@@ -1285,6 +1353,14 @@ fn run(
                 vec!["gfx-A: SALTADO (POST o MC no salieron bien)".into()]
             };
             let resumen = lines.join("\n") + "\n";
+            if gfx_failed(
+                &lines,
+                std::env::var("POLARIS_CARGA_S")
+                    .ok()
+                    .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)),
+            ) {
+                ok = false;
+            }
             print!("{gfx_text}{resumen}");
             write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
             write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
@@ -1343,6 +1419,10 @@ fn run(
     write_synced(&out.join("post-accesos.txt"), &log).map_err(|e| e.to_string())?;
     paso("fin de la tarjeta");
     Ok(ok && card.errors == 0)
+}
+
+fn gfx_failed(lines: &[String], requested_load: bool) -> bool {
+    requested_load && !lines.iter().any(|line| line.starts_with("gfx-M: OK"))
 }
 
 fn main() {
@@ -1482,6 +1562,22 @@ mod tests {
                 self.regs.borrow_mut().insert(off, v);
             }
         }
+    }
+
+    #[test]
+    fn requested_load_missing_or_skipped_fails_post() {
+        assert!(gfx_failed(&["gfx-L: FALLA (DPM)".into()], true));
+        assert!(gfx_failed(&["gfx-M: SALTADO (L no pasó)".into()], true));
+        assert!(gfx_failed(&["gfx-L: OK".into()], true));
+        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true));
+        assert!(!gfx_failed(&["gfx-L: OK".into()], false));
+    }
+
+    #[test]
+    fn failed_load_stage_fails_post() {
+        assert!(gfx_failed(&["gfx-M: FALLA (motor detenido)".into()], true));
+        assert!(gfx_failed(&["gfx-M: EMPEZADA (carga)".into()], true));
+        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true));
     }
 
     #[test]
