@@ -25,8 +25,11 @@ use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, PAGE, TIMEOUT_U
 
 pub const RING_BYTES: u64 = 4096;
 const RING_DW: usize = (RING_BYTES / 4) as usize;
-/// Anillo GFX para la prueba con clear state: 916 dwords no caben con margen en 4 KiB.
-pub const GFX_CS_RING_BYTES: u64 = 8192;
+/// Anillo GFX para la prueba con clear state. Con 8 KiB (RB_BUFSZ 10) la corrida
+/// `20261204-012537` dejó WPTR=1024 releído como 0 y nada ejecutado: el CP tomó el
+/// anillo como de 1024 dwords y WPTR dio la vuelta. 16 KiB deja 1024 dentro aunque
+/// el tamaño efectivo sea la mitad del que calcula amdgpu.
+pub const GFX_CS_RING_BYTES: u64 = 16384;
 
 /// Dónde viven anillos y writeback (desplazamientos en VRAM y su dirección MC).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -822,7 +825,12 @@ fn gfx_ring_test_inner(
         step("C: publicar WPTR");
         c.reg_write(g::CP_RB0_WPTR, buf.len() as u32);
     }
-    c.reg_read(g::CP_RB0_WPTR);
+    let back = c.reg_read(g::CP_RB0_WPTR);
+    let _ = writeln!(
+        log,
+        "GFX: WPTR publicado {} dwords, releído {back}; anillo {ring_dw} dwords, RB_BUFSZ {bufsz}",
+        buf.len()
+    );
 
     step("C: sondear SCRATCH_REG0");
     let mut seen = 0;
@@ -1293,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn gfx_clear_state_runs_in_its_own_8k_ring_without_wrapping() {
+    fn gfx_clear_state_runs_in_its_own_16k_ring_without_wrapping() {
         let mut g = FakeGpu::new();
         let l = RingLayout::new(0x8000_0000, MC_BASE);
         let mut log = String::new();
@@ -1306,8 +1314,8 @@ mod tests {
             g.reg(gfx_8_0::mm::CP_RB0_BASE),
             ((MC_BASE + l.gfx_cs_ring) >> 8) as u32
         );
-        // RB_BUFSZ = log2(2048 / 2).
-        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_CNTL) & 0x3f, 10);
+        // RB_BUFSZ = log2(4096 / 2) = 11: el anillo útil (2^11 dwords) contiene WPTR=1024.
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_CNTL) & 0x3f, 11);
         let ring = g.vram_bytes(l.gfx_cs_ring, 8);
         assert_eq!(
             u32::from_le_bytes(ring[..4].try_into().unwrap()),

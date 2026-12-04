@@ -28,7 +28,12 @@ pub enum Error {
     SchedulerBusy(u32),
     ActiveQueue(u32),
     Doorbell(String),
-    Timeout { active: u32, rptr: u32, fence: u32 },
+    Timeout {
+        active: u32,
+        rptr: u32,
+        fence: u32,
+        seen: KiqSeen,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeLayout {
@@ -75,6 +80,26 @@ pub struct Probe {
     pub fence: u32,
     pub active: u32,
 }
+
+/// Lo que dejó la KIQ: WRITE_DATA a VRAM (+8), RELEASE_MEM con vaciado de caché
+/// (+12) y WRITE_DATA a `SCRATCH_REG1`. Distingue "no ejecutó" de "escribió pero
+/// quedó en la L2".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KiqSeen {
+    pub write_data: u32,
+    pub release_mem: u32,
+    pub scratch1: u32,
+    pub rptr_report: u32,
+    pub hqd_error: u32,
+    pub cpc_status: u32,
+    pub cpc_busy: u32,
+}
+
+/// Secuencia de la RELEASE_MEM y valor de SCRATCH_REG1.
+pub const RELEASE_SEQ: u32 = 0x4b49_5122;
+pub const SCRATCH1_PROOF: u32 = 0x4b49_5123;
+/// dwords publicados en el anillo KIQ (3 paquetes rellenados).
+pub const KIQ_WPTR: u32 = 32;
 
 fn select(c: &mut dyn Card, pipe: u32) {
     c.reg_write(o::SRBM_GFX_CNTL, (1 << 2) | pipe);
@@ -212,12 +237,22 @@ pub fn kiq_probe(
     for i in 0..1024 {
         v.write32(c, l.kiq_eop + i * 4, 0);
     }
-    for i in 0..3 {
+    for i in 0..4 {
         v.write32(c, l.kiq_wb + i * 4, 0);
     }
-    let mut packet = [gfx::RING_NOP; 16];
+    c.reg_write(g::SCRATCH_REG1, 0xCAFE_DEAD);
+    let mut packet = [gfx::RING_NOP; KIQ_WPTR as usize];
     let mut stream = Stream::new(&mut packet);
-    gfx::write_data_mem(&mut stream, l.mc(l.kiq_wb + 8), PROOF).expect("16 dwords caben");
+    gfx::write_data_mem(&mut stream, l.mc(l.kiq_wb + 8), PROOF).expect("caben");
+    gfx::write_reg(&mut stream, false, g::SCRATCH_REG1, SCRATCH1_PROOF).expect("caben");
+    // gfx_v8_0_ring_emit_fence_compute: RELEASE_MEM con vaciado de L1/L2.
+    gfx::fence_compute(
+        &mut stream,
+        l.mc(l.kiq_wb + 12),
+        u64::from(RELEASE_SEQ),
+        gfx::FenceFlags::default(),
+    )
+    .expect("caben");
     for (i, &word) in packet.iter().enumerate() {
         v.write32(c, l.kiq_ring + i as u64 * 4, word);
     }
@@ -265,10 +300,10 @@ pub fn kiq_probe(
     let mec = c.reg_read(g::CP_MEC_CNTL);
     c.reg_write(g::CP_MEC_CNTL, f::CP_MEC_CNTL::MEC_ME1_HALT.set(mec, 0));
     c.delay_us(50);
-    step("KIQ: publicar WPTR=16 en VRAM y BAR2[0], sondear fence (10 ms)");
-    v.write32(c, l.kiq_wb + 4, 16);
+    step("KIQ: publicar WPTR=32 en VRAM y BAR2[0], sondear fence (10 ms)");
+    v.write32(c, l.kiq_wb + 4, KIQ_WPTR);
     flush_hdp(c);
-    bar.write32(0, 16).map_err(Error::Doorbell)?;
+    bar.write32(0, KIQ_WPTR).map_err(Error::Doorbell)?;
     let mut elapsed = 0;
     loop {
         invalidate_hdp(c);
@@ -278,7 +313,9 @@ pub fn kiq_probe(
         let rptr = c.reg_read(g::CP_HQD_PQ_RPTR);
         let active = c.reg_read(g::CP_HQD_ACTIVE);
         c.reg_write(o::SRBM_GFX_CNTL, old);
-        if fence == PROOF {
+        let release = v.read32(c, l.kiq_wb + 12);
+        let scratch1 = c.reg_read(g::SCRATCH_REG1);
+        if fence == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF {
             teardown(c, saved, step);
             return Ok(Probe {
                 rptr,
@@ -287,15 +324,36 @@ pub fn kiq_probe(
             });
         }
         if elapsed >= WAIT_US {
+            let seen = seen(c, l);
             teardown(c, saved, step);
             return Err(Error::Timeout {
                 active,
                 rptr,
                 fence,
+                seen,
             });
         }
         c.delay_us(10);
         elapsed += 10;
+    }
+}
+
+/// Estado completo tras la prueba, para el informe.
+pub fn seen(c: &mut dyn Card, l: &ComputeLayout) -> KiqSeen {
+    invalidate_hdp(c);
+    let mut v = Vram::new();
+    let saved = c.reg_read(o::SRBM_GFX_CNTL);
+    select(c, 1);
+    let hqd_error = c.reg_read(g::CP_HQD_ERROR);
+    c.reg_write(o::SRBM_GFX_CNTL, saved);
+    KiqSeen {
+        write_data: v.read32(c, l.kiq_wb + 8),
+        release_mem: v.read32(c, l.kiq_wb + 12),
+        scratch1: c.reg_read(g::SCRATCH_REG1),
+        rptr_report: v.read32(c, l.kiq_wb),
+        hqd_error,
+        cpc_status: c.reg_read(g::CP_CPC_STATUS),
+        cpc_busy: c.reg_read(g::CP_CPC_BUSY_STAT),
     }
 }
 

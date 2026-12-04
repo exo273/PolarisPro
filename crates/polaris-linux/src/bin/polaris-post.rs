@@ -718,16 +718,24 @@ fn extra_stages(
             let res = compute::kiq_probe(card, Some(&mut bell), &l, ucode_status, &mut |s| paso(s));
             let _ = writeln!(text, "KIQ: {res:?}");
             summary.push(match res {
-                Ok(p) => format!(
-                    "gfx-J: OK (KIQ escribió {:#x}, RPTR {:#x})",
-                    p.fence, p.rptr
-                ),
+                Ok(p) => {
+                    let s = compute::seen(card, &l);
+                    let _ = writeln!(text, "KIQ: {s:?}");
+                    format!(
+                        "gfx-J: OK (KIQ: WRITE_DATA {:#x}, RELEASE_MEM {:#x}, SCRATCH_REG1 {:#x}, RPTR {:#x})",
+                        p.fence, s.release_mem, s.scratch1, p.rptr
+                    )
+                }
                 Err(compute::Error::Timeout {
                     active,
                     rptr,
                     fence,
+                    seen,
                 }) => format!(
-                    "gfx-J: FALLA (sin fence: ACTIVE {active:#x} RPTR {rptr:#x} leído {fence:#x})"
+                    "gfx-J: FALLA (sin escritura: ACTIVE {active:#x} RPTR {rptr:#x} \
+                     WRITE_DATA {fence:#x} RELEASE_MEM {:#x} SCRATCH_REG1 {:#x} \
+                     HQD_ERROR {:#x})",
+                    seen.release_mem, seen.scratch1, seen.hqd_error
                 ),
                 Err(e) => format!("gfx-J: SALTADO ({e:?})"),
             });

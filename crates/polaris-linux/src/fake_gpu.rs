@@ -217,10 +217,13 @@ impl FakeGpu {
         }
         let base = (u64::from(self.reg(g::CP_RB0_BASE)) << 8)
             | (u64::from(self.reg(g::CP_RB0_BASE_HI)) << 40);
-        let size_dw = 2u64 << (self.reg(g::CP_RB0_CNTL) & 0x3f);
+        // Como la RX 580 en `20261204-012537`: con RB_BUFSZ n el anillo útil es de
+        // 2^n dwords y WPTR se enmascara a ese tamaño (WPTR=1024 con n=10 releyó 0).
+        let size_dw = 1u64 << (self.reg(g::CP_RB0_CNTL) & 0x3f);
         let ring = Self::mc_to_vram(base);
         let mut rptr = u64::from(self.reg(g::CP_RB0_RPTR));
-        let wptr = u64::from(self.reg(g::CP_RB0_WPTR));
+        let wptr = u64::from(self.reg(g::CP_RB0_WPTR)) % size_dw;
+        self.regs.insert(g::CP_RB0_WPTR, wptr as u32);
         let dw = |s: &Self, i: u64| {
             s.vram
                 .get(&(ring + 4 * (i % size_dw)))

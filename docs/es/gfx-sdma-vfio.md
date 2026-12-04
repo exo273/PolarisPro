@@ -210,3 +210,22 @@ Probado solo offline:
 
 Fuera de esta tanda: colas KCQ mapeadas por `MAP_QUEUES`, VMID 1-15 y GART completa
 de 256 MiB. Son trabajo de las fases 5 (memoria/VM) y del driver.
+
+## Resultado H-K (corrida `20261204-012537`)
+
+Sin cuelgues ni fallos de IOMMU. A-G pasan otra vez.
+
+| Etapa | Resultado | Lectura |
+|---|---|---|
+| H | **OK**: SDMA0 (`0x1e0`), SDMA1 (`0x1e1`) y GFX (`0x20`) ejecutan con WPTR por doorbell en BAR2 (2 MiB) | doorbells probados |
+| I | FALLA: `SCRATCH_REG0` sigue en `0xcafedead`; `CP_RB0_WPTR` releído 0, RPTR 0 | el CP no vio trabajo: con `RB_BUFSZ` 10 (anillo de 8 KiB) el WPTR de 1024 dwords dio la vuelta a 0 |
+| J | FALLA: `ACTIVE 1`, `RPTR 0x10`, `WRITE_DATA` no visible en VRAM | la KIQ quedó activa y **consumió los 16 dwords**: ejecuta, pero la escritura no apareció |
+| K | **OK**: SDMA0 escribió `0xDEADBEEF` en una página del host por la GART (`0xFF_0000_0000` → IOVA `0x40100000`, PTE `0x40100077`) | GART de VMID 0 probada |
+
+Cambios para la próxima corrida:
+
+- **I:** anillo de 16 KiB (`RB_BUFSZ` 11), para que el WPTR de 1024 quepa dentro.
+  - El informe anota el WPTR publicado y el releído.
+  - La GPU simulada ahora enmascara WPTR al tamaño 2^`RB_BUFSZ`; con 8 KiB reproduce el fallo.
+- **J:** la KIQ ejecuta tres comandos, y el informe dice cuál llegó: `WRITE_DATA` a VRAM, `WRITE_DATA` a `SCRATCH_REG1` (registro, sin caché) y `RELEASE_MEM` con vaciado de L1/L2 (`gfx_v8_0_ring_emit_fence_compute`).
+  - El informe incluye además `CP_HQD_ERROR`, `CP_CPC_STATUS` y el RPTR reportado en memoria.
