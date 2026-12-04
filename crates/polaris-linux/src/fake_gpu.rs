@@ -314,6 +314,10 @@ impl FakeGpu {
                     self.run_sdma(0x200);
                 }
                 0x20 if self.reg(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL) & (1 << 30) != 0 => {
+                    // El hardware marca DOORBELL_HIT y lo deja así (`20261204-184116`).
+                    let ctl = self.reg(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL);
+                    self.regs
+                        .insert(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL, ctl | 1 << 31);
                     self.regs.insert(gfx_8_0::mm::CP_RB0_WPTR, value);
                     self.run_cp();
                 }
@@ -396,6 +400,13 @@ impl Card for FakeGpu {
                 && self.reg(gfx_8_0::mm::CP_RB0_CNTL) & (1 << 31) != 0 =>
             {
                 self.regs.insert(gfx_8_0::mm::CP_RB0_RPTR, value);
+            }
+            // Con DOORBELL_HIT en 1 el CP no toma el WPTR por registro: se relee 0
+            // (`20261204-184116`, control MMIO tras H).
+            r if r == gfx_8_0::mm::CP_RB0_WPTR
+                && self.reg(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL) & (1 << 31) != 0 =>
+            {
+                self.regs.insert(gfx_8_0::mm::CP_RB0_WPTR, 0);
             }
             r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
             _ => {}

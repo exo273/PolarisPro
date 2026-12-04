@@ -776,7 +776,10 @@ fn gfx_ring_test_inner(
     } else {
         // Sin doorbell: también vacía el rango que pudo dejar una prueba anterior
         // (hipótesis de I en `20261204-014918`: el CP ignoró el WPTR por registro).
+        // `20261204-184116`: tras H quedó DOORBELL_HIT en 1 (0x80000080) y el CP ignoró
+        // el WPTR por registro (releído 0). Se limpia también HIT (hipótesis).
         rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+            let v = f::CP_RB_DOORBELL_CONTROL::DOORBELL_HIT.set(v, 0);
             f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
         });
         c.reg_write(g::CP_RB_DOORBELL_RANGE_LOWER, 0);

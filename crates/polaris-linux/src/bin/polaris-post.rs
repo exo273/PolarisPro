@@ -790,12 +790,20 @@ fn dpm_stage(
             paso(&format!("L: forzar {kind} {lvl}"));
             let mut log = String::new();
             let waited = dpm::force_level(card, mclk, lvl, 500_000, &mut log);
-            let s = dpm::status(card, &en.header, x);
+            let target = if mclk {
+                tables.mclk_clocks[lvl as usize]
+            } else {
+                tables.sclk_clocks[lvl as usize]
+            };
+            // El índice cambia al instante; la frecuencia medida es un promedio.
+            let (s, settled) = dpm::settle(card, &en.header, x, mclk, target, 3, 2000);
             let _ = writeln!(
                 text,
-                "{kind} {lvl}: {} | sclk {} MHz (índice {}), mclk {} MHz (índice {}), {} °C, \
-                 ventilador {} RPM / PWM {}",
-                waited.map_or("NO LLEGÓ".to_string(), |us| format!("{us} us")),
+                "{kind} {lvl} ({} MHz): índice {} | medido {} | sclk {} MHz (índice {}), \
+                 mclk {} MHz (índice {}), {} °C, ventilador {} RPM / PWM {}",
+                target / 100,
+                waited.map_or("NO LLEGÓ".to_string(), |us| format!("en {us} us")),
+                settled.map_or("NO LLEGÓ en 2 s".to_string(), |ms| format!("en {ms} ms")),
                 s.sclk / 100,
                 s.sclk_index,
                 s.mclk / 100,
@@ -805,9 +813,9 @@ fn dpm_stage(
                 s.fan_pwm
             );
             text.push_str(&log);
-            match waited {
-                Some(_) => reached.push(format!("{kind}{lvl}")),
-                None => missed.push(format!("{kind}{lvl}")),
+            match (waited, settled) {
+                (Some(_), Some(_)) => reached.push(format!("{kind}{lvl}")),
+                _ => missed.push(format!("{kind}{lvl}")),
             }
         }
         // Liberar todos los niveles otra vez.
