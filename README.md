@@ -26,7 +26,7 @@ Detalle y fuentes: [plan técnico](docs/es/plan.md).
 ## Ruta
 
 1. **Plugin MPS para Polaris** sobre el driver actual: GEMM (✅ [polaris-mps](docs/es/polaris-mps.md), [PyTorch MPS](docs/es/pytorch.md)) y convoluciones Winograd 3×3 (experimentales, opt-in).
-2. **Base portable en Rust** ([fase 0](docs/es/fase-0.md), probada en un kext de laboratorio sin reclamar la GPU). La [fase 2](docs/es/fase-2.md) lee VBIOS y registros; la [fase 3](docs/es/fase-3.md) cerró en la RX 580: VFIO, POST, firmware, comandos GFX/SDMA/KIQ con fence e interrupción, doorbells, clear state y GART de VMID 0. Sigue PowerPlay (fase 4) y luego el driver de macOS (PCI, memoria por proceso, pantalla DCE 11.2).
+2. **Base portable en Rust** ([fase 0](docs/es/fase-0.md), probada en un kext de laboratorio sin reclamar la GPU). La [fase 2](docs/es/fase-2.md) lee VBIOS y registros; la [fase 3](docs/es/fase-3.md) cerró en la RX 580: VFIO, POST, firmware, comandos GFX/SDMA/KIQ con fence e interrupción, doorbells, clear state y GART de VMID 0. En la [fase 4](docs/es/fase-4.md) (PowerPlay) el DPM ya cambia de nivel a voluntad en la RX 580 y un shader gfx803 ya corre por el anillo GFX; falta la hora de carga de shaders. Después viene el driver de macOS (PCI, memoria por proceso, pantalla DCE 11.2).
 3. RADV + ACO en macOS (Vulkan nativo).
 4. Plugin Metal: Metal 3 (mesh y ray tracing emulados), luego Metal 4.
 
@@ -69,7 +69,7 @@ Open driver for AMD Polaris (RX 470/480/570/580/590, `gfx803`) on macOS, aiming 
 - MPS uses driver kernels when the `MTLDevice` responds to `newMatrixMultiplicationWithTransposeLeft:…` (or `newCNNConvolutionWithDescriptor:convolutionData:`) and its name contains "AMD" or "Intel". Apple's Navi driver does this with ROCm Tensile embedded; the Polaris driver has no plugin.
 - fp32 GEMM on the RX 580 today: MPS 2.0–3.0 TFLOPS; a simple LDS-tiled Metal GEMM reaches 3.5 TFLOPS at N=8192. Measured FMA ceiling 5.8 TFLOPS (6.5 theoretical).
 
-**Route:** (1) MPS plugin for Polaris on the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) [portable Rust base](docs/es/fase-0.md) tested in a lab kext without claiming the GPU, followed by [Linux VFIO tests](docs/es/fase-3.md): POST, firmware loading, GFX/SDMA/KIQ commands with fences, MSI, doorbells, clear state and VMID 0 GART work on the RX 580 (phase 3 complete); (3) macOS kernel driver (PCI, memory, PowerPlay, DCE 11.2), then RADV + ACO; (4) Metal plugin, targeting Metal 3 before Metal 4.
+**Route:** (1) MPS plugin for Polaris on the current driver ([GEMM and PyTorch MPS](docs/es/pytorch.md) working, 3×3 Winograd experimental/opt-in); (2) [portable Rust base](docs/es/fase-0.md) tested in a lab kext without claiming the GPU, followed by [Linux VFIO tests](docs/es/fase-3.md): POST, firmware loading, GFX/SDMA/KIQ commands with fences, MSI, doorbells, clear state and VMID 0 GART work on the RX 580 (phase 3 complete); in [phase 4](docs/es/fase-4.md) DPM switches levels on demand and a gfx803 shader runs from the GFX ring, with a one-hour shader load still to run; (3) macOS kernel driver (PCI, memory, PowerPlay, DCE 11.2), then RADV + ACO; (4) Metal plugin, targeting Metal 3 before Metal 4.
 
 The detailed plan is currently in Spanish: [docs/es/plan.md](docs/es/plan.md). Probes are in [`research/probes/`](research/probes/).
 

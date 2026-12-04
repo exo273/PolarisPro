@@ -26,6 +26,7 @@ mod fake_gpu;
 pub mod gart;
 pub mod gfx_sdma_firmware;
 pub mod load;
+pub mod load_gfx;
 pub mod mc_fw;
 pub mod rings;
 pub mod smu_load;

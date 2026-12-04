@@ -394,29 +394,65 @@ esperado para la RX 580). El CP sí programa los registros: `COMPUTE_PGM_LO`
 `TCP_ADDR_CONFIG`, `TCC_CTRL`, reservas de CU en el SPI, etc.) el SPI no lanza waves.
 La GPU simulada modela esto: sin `SQ_CONFIG` del golden, ninguna variante escribe.
 
-### Escalera para la próxima corrida
+### Corrida `20261204-233315`: primer shader ejecutado en la RX 580
 
-| Variante | Qué prueba |
+| Variante | Resultado |
 |---|---|
-| N1 flat | control sin cambios (debe fallar igual) |
-| N2 golden flat | golden de Polaris10 + `CG_ACLK_CNTL` + `constants_init` (VMID 0, FIFO del SC, prioridad del SPI) |
-| N3 golden mubuf | igual, con `buffer_store` |
-| N4 golden smem | igual, con `s_store` |
-| N5 bucle | una wave que no termina: se busca por `SQ_IND_INDEX` (VALID, PC, HW_ID) en SE 0-3 / CU 0-15 / SIMD 0-3 y luego se mata con `SQ_CMD` |
+| N1 flat, sin golden | fence `0x51`, sin firma (igual que antes: control) |
+| N2 golden flat | **firma `0x4b495100`**, guarda intacta, fence `0x52`, RPTR 256 |
+| N3 golden mubuf | **firma `0x4b495101`**, fence `0x53` |
+| N4 golden smem | **firma `0x4b495102`**, fence `0x54` |
+| N5 bucle | 2 waves vistas en SE0/CU1/SIMD2, PC en el código (`0xf409008000`/`…004`) |
 
-N5 separa los casos: si aparece la wave con PC en el código, el SPI la lanzó y el
-problema está en la escritura; si no aparece ninguna, el SPI no lanza waves. Los
-valores de cada registro golden se registran antes y después. Además se registran
-`SPI_CSQ_WF_ACTIVE_*`, `RLC_PG_CNTL` y el control de clock gating.
+**Queda demostrado en esta RX 580:** con el golden de GFX de Polaris10
+(`golden_settings_polaris10_a11` + `polaris10_golden_common_all`, `CG_ACLK_CNTL` y
+`constants_init` para VMID 0), un shader gfx803 lanzado por el anillo GFX escribe en VRAM
+por las tres rutas: FLAT, MUBUF y SMEM. Sin el golden (N1) no escribe. Lo único que
+cambió entre N1 y N2 fue el golden: lo que faltaba estaba ahí. Qué registro concreto lo
+destraba (posiblemente `SQ_CONFIG` `0x01180000` -> `0x07180000` o las reservas de CU del
+SPI) no se aisló; se aplica el golden completo, como amdgpu.
 
-Comando en CachyOS live:
+N5 mostró que la wave existe y corre (`STATUS.VALID`, PC dentro del bucle). Su
+`HW_ID.VM_ID` vale 7, aunque el anillo usa VMID 0, y el `SQ_CMD` KILL de
+`gfx_v8_0_ring_soft_recovery` (CHECK_VMID=1, VM_ID=0) no la mató: el CP quedó esperando
+el `CS_PARTIAL_FLUSH` (`CP_STAT 0x80030000`) y no llegó el fence de N5. Ahora el kill va
+sin filtro de VMID y se vuelven a buscar waves después; N5 se corre al final, como
+diagnóstico (`gfx-N5: DIAG`), y no cuenta para el resultado.
+
+## Etapa O: carga GFX sostenida (pendiente de hardware)
+
+`--carga-gfx` (60 min; `--carga-gfx=N` para N minutos) añade la etapa O tras N. Es el
+criterio de cierre de la fase 4: shaders en todos los CU, con el DPM recorriendo cada
+nivel de sclk y mclk, como en M.
+
+- Shader `load-gfx803.s`: cada hilo itera un LCG de 32 bits (`x*1664525+1013904223`)
+  `iters` veces (`v_mul_lo_u32` + `v_add_u32`) y escribe el resultado en `out[gid]`.
+- Lote: 2304 grupos de 64 hilos (36 CU x 64 waves), 65536 vueltas por hilo; el lote
+  cierra con un fence de GFX. Ocho lotes en el anillo, cada uno con su sal, y un solo
+  lote en vuelo publicado por doorbell.
+- Al ver cada fence, el host compara tres resultados con el cálculo en la CPU
+  (`lcg^n` en O(log n)) antes de publicar el siguiente lote. Un fence sin el cómputo
+  correcto corta la prueba. También la cortan una guarda tras la salida modificada,
+  un fence que no llega en 2 s o una temperatura fuera de rango o por encima de 80 °C.
+- La GPU simulada ejecuta el shader de carga y tiene un modo que da el fence sin
+  guardar el resultado: la prueba lo detecta.
+
+Orden en `polaris-post`: N1-N4, O y por último N5 (la wave en bucle podría quedar viva).
+
+Comando en CachyOS live, primero una corrida corta:
 
 ```sh
-sudo bash polaris-linux.sh --shader-probe
+sudo bash polaris-linux.sh --carga-gfx=10
+```
+
+y si pasa, la hora completa:
+
+```sh
+sudo bash polaris-linux.sh --carga-gfx
 ```
 
 ## Pendiente
 
-- Correr la nueva escalera N1-N5: comprobar si el golden de GFX basta y si el SPI lanza waves (N5).
-- Convertir N en una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
+- Correr la etapa O: 10 minutos y luego 1 h de shaders GFX con DPM (cierre de la fase 4).
+- Confirmar en N5 que el kill sin filtro de VMID detiene la wave.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).

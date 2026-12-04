@@ -608,7 +608,7 @@ fn gfx_stages<M: Mmio>(
         }
     }
     drop(ih_mem);
-    dpm_stage(
+    let dpm_ready = dpm_stage(
         &mut card,
         &image_for_dpm(vfio),
         dev,
@@ -643,7 +643,9 @@ fn gfx_stages<M: Mmio>(
                         &layout,
                         &b,
                         SHADER_PROBE_VRAM,
-                        &rings::SHADER_LADDER,
+                        // N5 (bucle) va al final, después de O: en 20261204-233315 la
+                        // wave no murió y bloquearía la carga.
+                        &rings::SHADER_LADDER[..4],
                         text,
                         &mut |s| paso(s),
                     );
@@ -666,6 +668,15 @@ fn gfx_stages<M: Mmio>(
             summary.push(result);
         }
         save(text, &summary);
+        gfx_load_stage(
+            vfio,
+            &mut card,
+            dpm_ready.as_ref(),
+            text,
+            &mut summary,
+            &save,
+        );
+        loop_diag_stage(vfio, &mut card, text, &mut summary, &save);
     }
     paso("GFX: fin");
     summary
@@ -733,7 +744,7 @@ fn dpm_stage(
     text: &mut String,
     summary: &mut Vec<String>,
     save: &dyn Fn(&str, &[String]),
-) {
+) -> Option<DpmReady> {
     use polaris_atombios::smu74::dpm::{build, System};
     use polaris_atombios::smu74::fan::{core_reference_clock, xclk, FanHardware};
     use polaris_atombios::AtomBios;
@@ -743,17 +754,17 @@ fn dpm_stage(
     let _ = writeln!(text, "== L: PowerPlay (DPM, temperatura y ventilador)");
     if !summary.iter().any(|l| l.starts_with("gfx-A: OK")) {
         summary.push("gfx-L: SALTADO (el SMC no cargó en A)".into());
-        return;
+        return None;
     }
     paso("L: tablas desde la VBIOS");
     let Ok(bios) = AtomBios::new(image) else {
         summary.push("gfx-L: FALLA (ROM por VFIO)".into());
-        return;
+        return None;
     };
     let mut scratch = vec![0u32; 5 * 1024];
     let Ok(mut it) = Interpreter::new(image, &mut scratch) else {
         summary.push("gfx-L: FALLA (intérprete)".into());
-        return;
+        return None;
     };
     it.max_ops = MAX_OPS;
     // Los fusibles se leen ahora, por SMC_IND_*_11.
@@ -798,7 +809,7 @@ fn dpm_stage(
         Ok(t) => t,
         Err(e) => {
             summary.push(format!("gfx-L: FALLA (tablas: {e:?})"));
-            return;
+            return None;
         }
     };
     let _ = writeln!(
@@ -826,7 +837,7 @@ fn dpm_stage(
         Ok(en) => en,
         Err(e) => {
             summary.push(format!("gfx-L: FALLA ({e})"));
-            return;
+            return None;
         }
     };
     let _ = writeln!(text, "DPM encendido: {en:x?}");
@@ -927,12 +938,17 @@ fn dpm_stage(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let ready = l_ok.then_some(DpmReady {
+        header: en.header,
+        xclk: x,
+        levels: (tables.sclk_levels, tables.mclk_levels),
+    });
     if secs == 0 {
-        return;
+        return ready;
     }
     if !l_ok {
         summary.push("gfx-M: SALTADO (L no pasó)".into());
-        return;
+        return None;
     }
     let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(card));
     let mut plan = polaris_linux::load::Plan::hour(LOAD_VRAM);
@@ -984,7 +1000,156 @@ fn dpm_stage(
             out.dpm_missed
         )
     });
+    ready
 }
+
+/// Etapa O (fase 4): carga de shaders GFX con DPM durante POLARIS_CARGA_GFX_S segundos.
+/// Requiere N (algún shader escribió) y L (DPM encendido).
+fn gfx_load_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    dpm: Option<&DpmReady>,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_linux::load_gfx;
+    let secs: u32 = std::env::var("POLARIS_CARGA_GFX_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if secs == 0 {
+        return;
+    }
+    let Some(dpm) = dpm else {
+        summary.push("gfx-O: SALTADO (L no pasó)".into());
+        return;
+    };
+    if !summary.iter().any(|l| l.starts_with("gfx-N: OK")) {
+        summary.push("gfx-O: SALTADO (N no pasó)".into());
+        return;
+    }
+    let bar = match vfio.map_bar2() {
+        Ok(b) => b,
+        Err(e) => {
+            summary.push(format!("gfx-O: FALLA (BAR2: {e})"));
+            return;
+        }
+    };
+    let work = load_gfx::Work::rx580();
+    let mut plan = polaris_linux::load::Plan::hour(GFX_LOAD_VRAM);
+    plan.seconds = secs;
+    let _ = writeln!(
+        text,
+        "\n== O: carga GFX {secs} s ({} grupos x {} hilos, {} vueltas de LCG por hilo; DPM cada {} s)",
+        work.groups,
+        load_gfx::THREADS,
+        work.iters,
+        plan.dpm_every
+    );
+    paso("O: carga GFX (EMPEZADA)");
+    summary.push(format!("gfx-O: EMPEZADA (carga GFX {secs} s)"));
+    save(text, summary);
+    let old = polaris_linux::doorbell::enable_aperture(card, true);
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(card));
+    let clock = polaris_linux::load::RealClock::default();
+    let out = load_gfx::run(
+        card,
+        &layout,
+        &bar,
+        &dpm.header,
+        dpm.xclk,
+        dpm.levels,
+        &plan,
+        &work,
+        &clock,
+        &mut |l| {
+            let _ = writeln!(text, "{l}");
+            save(text, summary);
+        },
+    );
+    polaris_linux::doorbell::enable_aperture(card, old != 0);
+    summary.pop();
+    let _ = writeln!(text, "O: {out:?}");
+    summary.push(if out.passed() {
+        format!(
+            "gfx-O: OK ({} s de carga GFX, {} lotes de {} hilos, {} resultados comprobados, \\
+             {} cambios de DPM, máx {} °C, ventilador {}-{} RPM)",
+            out.seconds,
+            out.batches,
+            out.threads_per_batch,
+            out.checked,
+            out.dpm_changes,
+            out.max_temp_c,
+            out.min_fan_rpm,
+            out.max_fan_rpm
+        )
+    } else {
+        format!(
+            "gfx-O: FALLA ({}; {} s; {} lotes; {} resultados incorrectos; guarda {:#x}; \\
+             {} cambios de DPM sin llegar)",
+            out.stopped
+                .as_deref()
+                .unwrap_or("duración/carga insuficiente"),
+            out.seconds,
+            out.batches,
+            out.wrong,
+            out.guard,
+            out.dpm_missed
+        )
+    });
+    save(text, summary);
+}
+
+/// N5, diagnóstico al final: una wave que no termina, vista por SQ_IND_INDEX y matada
+/// con SQ_CMD sin filtro de VMID. No decide el resultado de la corrida (DIAG).
+fn loop_diag_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    if !summary.iter().any(|l| l.starts_with("gfx-N: OK")) {
+        return;
+    }
+    let Ok(bar) = vfio.map_bar2() else {
+        summary.push("gfx-N5: DIAG (sin BAR2)".into());
+        return;
+    };
+    paso("N5: bucle (EMPEZADA)");
+    summary.push("gfx-N5: EMPEZADA (wave en bucle y kill)".into());
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== N5: wave en bucle, SQ_IND_INDEX y SQ_CMD (diagnóstico)"
+    );
+    let old = polaris_linux::doorbell::enable_aperture(card, true);
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(card));
+    let proof = rings::gfx_shader_probe(
+        card,
+        &layout,
+        &bar,
+        SHADER_PROBE_VRAM,
+        &rings::SHADER_LADDER[4..],
+        text,
+        &mut |s| paso(s),
+    );
+    polaris_linux::doorbell::enable_aperture(card, old != 0);
+    summary.pop();
+    summary.push(format!("gfx-N5: DIAG ({})", proof.brief()));
+    save(text, summary);
+}
+
+/// Lo que la etapa O necesita del DPM encendido en L.
+struct DpmReady {
+    header: polaris_linux::dpm::Header,
+    xclk: u32,
+    levels: (u8, u8),
+}
+
+/// VRAM de la etapa O: código, salida (36 CU × 64 × 64 hilos × 4 B) y guarda.
+const GFX_LOAD_VRAM: u64 = 0xa00_0000;
 
 /// VRAM de la etapa M: 32 MiB (origen y destino de los dos SDMA), lejos de lo demás.
 const LOAD_VRAM: u64 = 0x1000_0000;
@@ -1416,6 +1581,9 @@ fn run(
                     .ok()
                     .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)),
                 std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1"),
+                std::env::var("POLARIS_CARGA_GFX_S")
+                    .ok()
+                    .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)),
             ) {
                 ok = false;
             }
@@ -1479,9 +1647,16 @@ fn run(
     Ok(ok && card.errors == 0)
 }
 
-fn gfx_failed(lines: &[String], requested_load: bool, requested_shader: bool) -> bool {
-    let shader_failed = requested_shader && !lines.iter().any(|line| line.starts_with("gfx-N: OK"));
-    shader_failed || (requested_load && !lines.iter().any(|line| line.starts_with("gfx-M: OK")))
+fn gfx_failed(
+    lines: &[String],
+    requested_load: bool,
+    requested_shader: bool,
+    requested_gfx_load: bool,
+) -> bool {
+    let ok = |p: &str| lines.iter().any(|line| line.starts_with(p));
+    (requested_shader && !ok("gfx-N: OK"))
+        || (requested_load && !ok("gfx-M: OK"))
+        || (requested_gfx_load && !ok("gfx-O: OK"))
 }
 
 fn main() {
@@ -1628,28 +1803,75 @@ mod tests {
         assert!(gfx_failed(
             &["gfx-N: FALLA (firma ausente)".into()],
             false,
-            true
+            true,
+            false
         ));
-        assert!(gfx_failed(&["gfx-N: EMPEZADA".into()], false, true));
-        assert!(gfx_failed(&["gfx-L: OK".into()], false, true));
+        assert!(gfx_failed(&["gfx-N: EMPEZADA".into()], false, true, false));
+        assert!(gfx_failed(&["gfx-L: OK".into()], false, true, false));
         assert!(!gfx_failed(
             &["gfx-N: OK (firma y fence)".into()],
             false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn requested_gfx_load_must_pass() {
+        let n = "gfx-N: OK (N2)".to_string();
+        assert!(gfx_failed(std::slice::from_ref(&n), false, true, true));
+        assert!(gfx_failed(
+            &[n.clone(), "gfx-O: EMPEZADA (carga)".into()],
+            false,
+            true,
             true
+        ));
+        assert!(gfx_failed(
+            &[n.clone(), "gfx-O: FALLA (x)".into()],
+            false,
+            true,
+            true
+        ));
+        assert!(!gfx_failed(
+            &[n.clone(), "gfx-O: OK (3600 s)".into()],
+            false,
+            true,
+            true
+        ));
+        // N5 es diagnóstico: no cambia el resultado.
+        assert!(!gfx_failed(
+            &[
+                n,
+                "gfx-N5: DIAG (N5 bucle=sin-fence tras matar (2 waves))".into()
+            ],
+            false,
+            true,
+            false
         ));
     }
 
     #[test]
     fn requested_load_missing_or_skipped_fails_post() {
-        assert!(gfx_failed(&["gfx-L: FALLA (DPM)".into()], true, false));
+        assert!(gfx_failed(
+            &["gfx-L: FALLA (DPM)".into()],
+            true,
+            false,
+            false
+        ));
         assert!(gfx_failed(
             &["gfx-M: SALTADO (L no pasó)".into()],
             true,
+            false,
             false
         ));
-        assert!(gfx_failed(&["gfx-L: OK".into()], true, false));
-        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true, false));
-        assert!(!gfx_failed(&["gfx-L: OK".into()], false, false));
+        assert!(gfx_failed(&["gfx-L: OK".into()], true, false, false));
+        assert!(!gfx_failed(
+            &["gfx-M: OK (600 s)".into()],
+            true,
+            false,
+            false
+        ));
+        assert!(!gfx_failed(&["gfx-L: OK".into()], false, false, false));
     }
 
     #[test]
@@ -1657,10 +1879,21 @@ mod tests {
         assert!(gfx_failed(
             &["gfx-M: FALLA (motor detenido)".into()],
             true,
+            false,
             false
         ));
-        assert!(gfx_failed(&["gfx-M: EMPEZADA (carga)".into()], true, false));
-        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true, false));
+        assert!(gfx_failed(
+            &["gfx-M: EMPEZADA (carga)".into()],
+            true,
+            false,
+            false
+        ));
+        assert!(!gfx_failed(
+            &["gfx-M: OK (600 s)".into()],
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]

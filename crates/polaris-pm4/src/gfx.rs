@@ -178,6 +178,42 @@ pub fn dispatch_gfx803(
     s.emit(&[packet3_compute(0x46, 0), 0x407])
 }
 
+/// Un dispatch gfx803 general: `groups` grupos de `threads` hilos en X, hasta 4
+/// dwords de datos de usuario en SGPR0.. y TGID.x en el SGPR siguiente.
+/// `rsrc1` es `COMPUTE_PGM_RSRC1` (VGPRs/SGPRs del código); los demás registros de
+/// cómputo quedan como en [`dispatch_gfx803`]. Sin CLEAR_STATE: el estado SH se fija
+/// entero aquí y el anillo lo repite en cada lote.
+pub fn dispatch_gfx803_groups(
+    s: &mut Stream,
+    code: u64,
+    rsrc1: u32,
+    user: &[u32],
+    groups: u32,
+    threads: u32,
+) -> Result<(), Full> {
+    debug_assert!(code.is_multiple_of(256) && !user.is_empty() && user.len() <= 4);
+    let mut sh = |reg: u32, values: &[u32]| {
+        let mut words = [0u32; 6];
+        words[0] = packet3_compute(0x76, values.len() as u32);
+        words[1] = reg - SH_REG_START;
+        words[2..2 + values.len()].copy_from_slice(values);
+        s.emit(&words[..2 + values.len()])
+    };
+    // RSRC2: USER_SGPR = user.len(), TGID_X_EN.
+    let rsrc2 = ((user.len() as u32) << 1) | (1 << 7);
+    sh(0x2e0c, &[(code >> 8) as u32, (code >> 40) as u32])?;
+    sh(0x2e12, &[rsrc1, rsrc2])?;
+    sh(0x2e18, &[0])?;
+    sh(0x2e15, &[0])?;
+    sh(0x2e16, &[u32::MAX, u32::MAX])?;
+    sh(0x2e19, &[u32::MAX, u32::MAX])?;
+    sh(0x2e04, &[0, 0, 0])?;
+    sh(0x2e07, &[threads, 1, 1])?;
+    sh(0x2e40, user)?;
+    s.emit(&[packet3_compute(0x15, 3), groups, 1, 1, 0x45])?;
+    s.emit(&[packet3_compute(0x46, 0), 0x407])
+}
+
 /// Fence del anillo de GFX (`gfx_v8_0_ring_emit_fence_gfx`): un EOP falso con `seq - 1`
 /// (arreglo de amdgpu para el vaciado de cachés) y luego el real.
 pub fn fence_gfx(s: &mut Stream, addr: u64, seq: u64, f: FenceFlags) -> Result<(), Full> {
@@ -260,6 +296,24 @@ mod tests {
             .any(|w| w == [0xc002_7602, 0x219, 0xffff_ffff, 0xffff_ffff]));
         let go = d.iter().position(|&w| w == 0xc003_1502).unwrap();
         assert!(sync < se0 && se0 < go);
+    }
+
+    #[test]
+    fn dispatch_groups_sets_user_sgprs_tgid_and_size() {
+        let mut buf = [0u32; 96];
+        let mut s = Stream::new(&mut buf);
+        let code = 0xf4_0a00_0000;
+        dispatch_gfx803_groups(&mut s, code, 0x002c_0041, &[1, 2, 3, 4], 2304, 64).unwrap();
+        let d = s.as_slice();
+        // RSRC1 y RSRC2 = USER_SGPR 4 (<<1) | TGID_X_EN.
+        assert!(d
+            .windows(4)
+            .any(|w| w == [0xc002_7602, 0x212, 0x002c_0041, 0x88]));
+        assert!(d.windows(6).any(|w| w == [0xc004_7602, 0x240, 1, 2, 3, 4]));
+        assert!(d.windows(5).any(|w| w == [0xc003_7602, 0x207, 64, 1, 1]));
+        assert!(d.windows(5).any(|w| w == [0xc003_1502, 2304, 1, 1, 0x45]));
+        assert!(!d.contains(&packet3(0x12, 0)), "sin CLEAR_STATE");
+        assert_eq!(&d[d.len() - 2..], &[0xc000_4602, 0x407]);
     }
 
     #[test]
