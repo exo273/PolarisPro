@@ -406,3 +406,26 @@ El siguiente tramo concreto está desglosado en [GFX/SDMA por VFIO](gfx-sdma-vfi
 con interrupción, y el IH entregó `SDMA_TRAP` (0xe0) y `CP_EOP` (0xb5) como MSI a
 VFIO. Es la versión mínima: VMID 0, anillos en VRAM, WPTR por MMIO, sin GART ni
 doorbells. Detalle y límites en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).
+
+## Fase cerrada (corrida `20261204-022420`)
+
+Las 11 etapas pasaron en un solo arranque del live, y `revisar-linux.sh` dio 0
+diferencias:
+
+| Etapas | Qué quedó probado |
+|---|---|
+| A | Microcódigos por el SMU |
+| B-D | Anillos SDMA0, GFX y SDMA1 |
+| E | Fences por sondeo |
+| F-G | Entradas en el IH y MSI |
+| H | WPTR por doorbell en BAR2 |
+| I | Clear state GFX8 completo |
+| J | KIQ en MEC1: `WRITE_DATA`, `RELEASE_MEM`, escritura de registro |
+| K | GART de VMID 0 hacia una página del host |
+
+Lo que no es de esta fase:
+
+- Colas KCQ por `MAP_QUEUES` y VMID 1-15: memoria por proceso, fase 5.
+- Volver del modo doorbell a WPTR por registro en el mismo anillo GFX: no hace
+  falta; el driver usa doorbells.
+- Detalle en [GFX/SDMA por VFIO](gfx-sdma-vfio.md).

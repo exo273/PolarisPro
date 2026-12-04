@@ -241,3 +241,14 @@ Próxima corrida:
 - H repite la prueba C por MMIO justo después de los doorbells, como control.
 - El volcado incluye `CP_RB_DOORBELL_CONTROL` y `CP_RB_DOORBELL_RANGE_*`; el camino por registro ahora pone el rango en 0 (el control de H prueba si basta).
 - Si I pasa antes de H y el control falla, el problema es el estado de los doorbells, no el clear state.
+
+## Resultado final (corrida `20261204-022420`): A-K OK
+
+- **I: OK** al correr antes de H: el clear state (916 dwords) se ejecutó y luego `SCRATCH_REG0` = `0xDEADBEEF`, con WPTR 1024 releído 1024.
+- **J: OK**: `WRITE_DATA` a VRAM `0x4b495121`, `RELEASE_MEM` `0x4b495122` y `SCRATCH_REG1` `0x4b495123`.
+- **H y K: OK** de nuevo.
+- **El control de H explicó las fallas anteriores de I.** Después de usar el doorbell de GFX, la misma prueba por registro falló: WPTR 256 releído 0.
+  - Quedó `CP_RB_DOORBELL_CONTROL` en `0x80000080`: `DOORBELL_EN` apagado, pero `DOORBELL_HIT` (bit 31) quedó puesto.
+  - Con el doorbell ya usado, el CP no acepta el WPTR escrito por registro.
+  - El clear state nunca fue el problema.
+  - Para el driver basta usar un solo modo por anillo; volver del doorbell al registro necesitaría limpiar `DOORBELL_HIT` o reiniciar el CP, y no se usa.
