@@ -48,6 +48,7 @@ const VFIO_NOIOMMU_IOMMU: u64 = 8;
 const VFIO_GROUP_FLAGS_VIABLE: u32 = 1;
 
 /// Índices de región de `vfio-pci`.
+pub const REGION_BAR2: u32 = 2;
 pub const REGION_BAR5: u32 = 5;
 pub const REGION_ROM: u32 = 6;
 pub const REGION_CONFIG: u32 = 7;
@@ -413,12 +414,21 @@ impl VfioDevice {
         self.device.read_exact_at(buf, region.offset + offset)
     }
 
+    /// Mapea una región BAR de VFIO. Los doorbells de Polaris10 viven en BAR2.
+    pub fn map_bar2(&self) -> io::Result<VfioBar> {
+        self.map_bar(REGION_BAR2)
+    }
+
     /// Mapea el BAR de registros para leer y escribir.
     pub fn map_bar5(&self) -> io::Result<VfioBar> {
-        let r = self.region(REGION_BAR5)?;
-        if r.flags & REGION_FLAG_MMAP == 0 || r.size == 0 {
+        self.map_bar(REGION_BAR5)
+    }
+
+    fn map_bar(&self, index: u32) -> io::Result<VfioBar> {
+        let r = self.region(index)?;
+        if r.flags & REGION_FLAG_MMAP == 0 || r.flags & REGION_FLAG_WRITE == 0 || r.size == 0 {
             return Err(io::Error::other(format!(
-                "BAR5 sin mmap (flags {:#x}, tamaño {})",
+                "BAR{index} sin mmap/escritura (flags {:#x}, tamaño {})",
                 r.flags, r.size
             )));
         }
@@ -725,6 +735,17 @@ impl Drop for VfioBar {
     }
 }
 
+impl crate::doorbell::DoorbellBar for VfioBar {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
+        // SAFETY: BAR2 mapeado RW por VFIO, offset alineado y acotado.
+        unsafe { core::ptr::write_volatile(self.base.add(offset / 4), value) };
+    }
+}
+
 impl polaris_pro_core::Mmio for VfioBar {
     fn read32(&self, byte_offset: u32) -> u32 {
         // SAFETY: RegisterWindow comprobó alineación y límite.
@@ -742,7 +763,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ioctl_numbers() {
+    fn doorbell_region_is_bar2() {
+        assert_eq!(REGION_BAR2, 2);
+    }
+
+    #[test]
+    fn vfio_ioctl_numbers() {
         // Valores de _IO(';', 100 + n) en vfio.h.
         assert_eq!(VFIO_GET_API_VERSION, 0x3b64);
         assert_eq!(VFIO_GROUP_GET_DEVICE_FD, 0x3b6a);

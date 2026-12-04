@@ -16,9 +16,13 @@ use std::path::{Path, PathBuf};
 use polaris_regs::{bif_5_0, gfx_8_0, gmc_8_1, oss_3_0, smu_7_1_3};
 
 pub mod atom_card;
+pub mod clear_state;
+pub mod compute;
 pub mod dma_layout;
+pub mod doorbell;
 #[cfg(test)]
 mod fake_gpu;
+pub mod gart;
 pub mod gfx_sdma_firmware;
 pub mod mc_fw;
 pub mod rings;
