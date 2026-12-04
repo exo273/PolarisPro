@@ -25,6 +25,8 @@ use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, PAGE, TIMEOUT_U
 
 pub const RING_BYTES: u64 = 4096;
 const RING_DW: usize = (RING_BYTES / 4) as usize;
+/// Anillo GFX para la prueba con clear state: 916 dwords no caben con margen en 4 KiB.
+pub const GFX_CS_RING_BYTES: u64 = 8192;
 
 /// Dónde viven anillos y writeback (desplazamientos en VRAM y su dirección MC).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +35,8 @@ pub struct RingLayout {
     pub sdma_ring: u64,
     pub sdma1_ring: u64,
     pub gfx_ring: u64,
+    /// Anillo GFX de 8 KiB para la etapa con clear state.
+    pub gfx_cs_ring: u64,
     /// Página de writeback: dword 0 RPTR de SDMA0, 4 la prueba de SDMA0, 8 RPTR de GFX,
     /// 12 WPTR de sondeo (sin usar).
     pub wb: u64,
@@ -48,7 +52,8 @@ impl RingLayout {
             gfx_ring: b + RING_BYTES,
             wb: b + 2 * RING_BYTES,
             sdma1_ring: b + 2 * RING_BYTES + PAGE,
-            end: b + 3 * RING_BYTES + PAGE,
+            gfx_cs_ring: b + 3 * RING_BYTES + PAGE,
+            end: b + 3 * RING_BYTES + PAGE + GFX_CS_RING_BYTES,
         }
     }
     pub fn mc(&self, off: u64) -> u64 {
@@ -216,6 +221,8 @@ pub enum SdmaTest {
     /// `WRITE_LINEAR` y luego FENCE con `seq` y TRAP (como `sdma_v3_0_ring_emit_fence`).
     /// `trap` enciende `SDMA0_CNTL.TRAP_ENABLE` para que el TRAP llegue al IH.
     Fence { seq: u32, trap: bool },
+    /// Escribe un dword en la apertura GART de VMID0 (la dirección GPU, no IOVA).
+    HostWrite { gpu_addr: u64 },
 }
 
 /// Etapa B (SDMA0), D (SDMA1) y E/F (fences). `instance` es 0 o 1.
@@ -227,7 +234,29 @@ pub fn sdma_ring_test(
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> RingResult {
+    sdma_ring_test_inner(c, l, instance, test, Via::default(), log, step)
+}
+
+/// Por dónde ve el motor la memoria y cómo recibe WPTR (por defecto: VRAM y MMIO).
+#[derive(Clone, Copy, Default)]
+struct Via<'a> {
+    /// Búfer del host para `SdmaTest::HostWrite` (se lee aquí el resultado).
+    host: Option<&'a dyn HostMem>,
+    /// BAR2: WPTR por doorbell en vez de MMIO.
+    doorbell: Option<&'a dyn crate::doorbell::DoorbellBar>,
+}
+
+fn sdma_ring_test_inner(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    instance: u32,
+    test: SdmaTest,
+    via: Via<'_>,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
     use oss_3_0::{fields as f, mm as o};
+    let Via { host, doorbell } = via;
     let off = if instance == 0 { 0 } else { SDMA1_OFFSET };
     let r = |reg: u32| reg + off;
     let name = if instance == 0 { "SDMA0" } else { "SDMA1" };
@@ -292,9 +321,17 @@ pub fn sdma_ring_test(
     let ring = l.mc(ring_off);
     c.reg_write(r(o::SDMA0_GFX_RB_BASE), (ring >> 8) as u32);
     c.reg_write(r(o::SDMA0_GFX_RB_BASE_HI), (ring >> 40) as u32);
-    rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
-        f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
-    });
+    if let Some(_d) = doorbell {
+        let index = if instance == 0 { 0x1e0 } else { 0x1e1 };
+        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+            let v = f::SDMA0_GFX_DOORBELL::OFFSET.set(v, index);
+            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 1)
+        });
+    } else {
+        rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+            f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
+        });
+    }
     let poll = l.mc(l.wb + WB_POLL);
     c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_LO), poll as u32);
     c.reg_write(r(o::SDMA0_GFX_RB_WPTR_POLL_ADDR_HI), (poll >> 32) as u32);
@@ -309,7 +346,10 @@ pub fn sdma_ring_test(
     // Paquetes (relleno a 16 dwords como amdgpu_ring_commit).
     let mut buf = [sdma::RING_NOP; 16];
     let mut s = Stream::new(&mut buf);
-    let target = l.mc(l.wb + wb_test);
+    let target = match test {
+        SdmaTest::HostWrite { gpu_addr } => gpu_addr,
+        _ => l.mc(l.wb + wb_test),
+    };
     let _ = sdma::write_linear(&mut s, target, &[0xDEAD_BEEF]);
     let fence_addr = l.mc(l.wb + wb_fence);
     if let SdmaTest::Fence { seq, .. } = test {
@@ -323,19 +363,33 @@ pub fn sdma_ring_test(
     rmw(c, r(o::SDMA0_F32_CNTL), |v| {
         f::SDMA0_F32_CNTL::HALT.set(v, 0)
     });
-    c.reg_write(r(o::SDMA0_GFX_RB_WPTR), (buf.len() * 4) as u32);
+    let wp = (buf.len() * 4) as u32;
+    if let Some(db) = doorbell {
+        step(&format!("{name}: WPTR por BAR2 doorbell"));
+        db.write32(if instance == 0 { 0x1e0 * 4 } else { 0x1e1 * 4 }, wp);
+    } else {
+        c.reg_write(r(o::SDMA0_GFX_RB_WPTR), wp);
+    }
 
     step(&format!("{name}: sondear el resultado"));
     let (want_off, want) = match test {
-        SdmaTest::Write => (wb_test, 0xDEAD_BEEF),
+        SdmaTest::Write | SdmaTest::HostWrite { .. } => (wb_test, 0xDEAD_BEEF),
         SdmaTest::Fence { seq, .. } => (wb_fence, seq),
     };
     let mut seen = 0;
-    let waited = wait_for(c, TIMEOUT_US, |c| {
-        invalidate_hdp(c);
-        seen = Vram::new().read32(c, l.wb + want_off);
-        seen == want
-    });
+    let waited = if let SdmaTest::HostWrite { .. } = test {
+        let h = host.expect("HostWrite necesita un búfer host");
+        wait_for(c, TIMEOUT_US, |_| {
+            seen = h.read32(0);
+            seen == 0xDEAD_BEEF
+        })
+    } else {
+        wait_for(c, TIMEOUT_US, |c| {
+            invalidate_hdp(c);
+            seen = Vram::new().read32(c, l.wb + want_off);
+            seen == want
+        })
+    };
     step(&format!("{name}: leer estado"));
     let names: [[&'static str; 7]; 2] = [
         [
@@ -377,6 +431,9 @@ pub fn sdma_ring_test(
     // Siempre se deja SDMA detenido al terminar: la tarjeta se resetea al cerrar VFIO.
     // TRAP_ENABLE se apaga para no dejar interrupciones pendientes.
     sdma_halt(c);
+    rmw(c, r(o::SDMA0_GFX_DOORBELL), |v| {
+        f::SDMA0_GFX_DOORBELL::ENABLE.set(v, 0)
+    });
     rmw(c, r(o::SDMA0_CNTL), |v| {
         f::SDMA0_CNTL::TRAP_ENABLE.set(v, 0)
     });
@@ -388,6 +445,7 @@ pub fn sdma_ring_test(
     };
     let what = match test {
         SdmaTest::Write => "0xDEADBEEF".to_string(),
+        SdmaTest::HostWrite { .. } => "0xDEADBEEF en host".to_string(),
         SdmaTest::Fence { seq, .. } => format!("fence {seq:#x}"),
     };
     let _ = writeln!(
@@ -415,6 +473,66 @@ pub fn sdma0_ring_test(
     step: &mut dyn FnMut(&str),
 ) -> RingResult {
     sdma_ring_test(c, l, 0, SdmaTest::Write, log, step)
+}
+
+/// Prueba SDMA por el BAR2 doorbell en vez de publicar WPTR por MMIO.
+pub fn sdma_ring_test_doorbell(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    instance: u32,
+    doorbell: &dyn crate::doorbell::DoorbellBar,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    let index = if instance == 0 { 0x1e0 } else { 0x1e1 };
+    if doorbell.len() < (index + 1) * 4 {
+        let _ = writeln!(log, "BAR2 demasiado pequeño para SDMA{instance}");
+        return RingResult::default();
+    }
+    sdma_ring_test_inner(
+        c,
+        l,
+        instance,
+        SdmaTest::Write,
+        Via {
+            host: None,
+            doorbell: Some(doorbell),
+        },
+        log,
+        step,
+    )
+}
+
+/// VMID0: SDMA0 escribe en una página host a través de la GART y VFIO.
+/// No confundir `gpu_addr` (apertura GMC) con `target.bus_addr()` (IOVA PCIe).
+pub fn sdma_host_write(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    gpu_addr: u64,
+    target: &dyn HostMem,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    target.write32(0, 0xCAFE_DEAD);
+    let r = sdma_ring_test_inner(
+        c,
+        l,
+        0,
+        SdmaTest::HostWrite { gpu_addr },
+        Via {
+            host: Some(target),
+            doorbell: None,
+        },
+        log,
+        step,
+    );
+    let _ = writeln!(
+        log,
+        "GART host: GPU {gpu_addr:#x}, IOVA {:#x}, leído {:#x}",
+        target.bus_addr(),
+        r.seen
+    );
+    r
 }
 
 /// `gfx_v8_0_rlc_stop` + `_reset` + `_start` (sin `init_pg`: PG queda apagado).
@@ -493,11 +611,107 @@ pub fn gfx_ring_test_with(
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> RingResult {
+    gfx_ring_test_inner(
+        c,
+        l,
+        GfxRun {
+            fence,
+            ..GfxRun::new(l)
+        },
+        log,
+        step,
+    )
+}
+
+/// Índice de doorbell de GFX0 (`AMDGPU_DOORBELL_GFX_RING0`).
+pub const DOORBELL_GFX0: u32 = 0x20;
+
+/// Como [`gfx_ring_test`], pero publica WPTR por el doorbell de BAR2
+/// (`gfx_v8_0_set_cpg_door_bell` + `gfx_v8_0_ring_set_wptr_gfx`).
+pub fn gfx_ring_test_doorbell(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    doorbell: &dyn crate::doorbell::DoorbellBar,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4 {
+        let _ = writeln!(log, "BAR2 demasiado pequeño para GFX0");
+        return RingResult::default();
+    }
+    gfx_ring_test_inner(
+        c,
+        l,
+        GfxRun {
+            doorbell: Some(doorbell),
+            ..GfxRun::new(l)
+        },
+        log,
+        step,
+    )
+}
+
+/// Como [`gfx_ring_test`], pero primero el clear state completo de
+/// `gfx_v8_0_cp_gfx_start` (CSB + SET_BASE), en un anillo de 8 KiB.
+/// `raster` son `PA_SC_RASTER_CONFIG`/`_1` leídos de la tarjeta.
+pub fn gfx_ring_test_clear_state(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    raster: (u32, u32),
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    let run = GfxRun {
+        ring: l.gfx_cs_ring,
+        ring_bytes: GFX_CS_RING_BYTES,
+        clear_state: Some(raster),
+        ..GfxRun::new(l)
+    };
+    gfx_ring_test_inner(c, l, run, log, step)
+}
+
+/// Qué anillo usa la prueba GFX y qué va antes de `SCRATCH_REG0`.
+#[derive(Clone, Copy)]
+struct GfxRun<'a> {
+    ring: u64,
+    ring_bytes: u64,
+    fence: Option<(u32, bool)>,
+    doorbell: Option<&'a dyn crate::doorbell::DoorbellBar>,
+    clear_state: Option<(u32, u32)>,
+}
+
+impl GfxRun<'_> {
+    fn new(l: &RingLayout) -> Self {
+        Self {
+            ring: l.gfx_ring,
+            ring_bytes: RING_BYTES,
+            fence: None,
+            doorbell: None,
+            clear_state: None,
+        }
+    }
+}
+
+fn gfx_ring_test_inner(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    run: GfxRun<'_>,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
     use gfx_8_0::{fields as f, mm as g};
+    let GfxRun {
+        ring: ring_off,
+        ring_bytes,
+        fence,
+        doorbell,
+        clear_state,
+    } = run;
+    let ring_dw = (ring_bytes / 4) as usize;
     let mut vram = Vram::new();
-    let nops = vec![gfx::RING_NOP; RING_DW];
+    let nops = vec![gfx::RING_NOP; ring_dw];
     let bytes: Vec<u8> = nops.iter().flat_map(|d| d.to_le_bytes()).collect();
-    vram.write_bytes(c, l.gfx_ring, &bytes);
+    vram.write_bytes(c, ring_off, &bytes);
     vram.write32(c, l.wb + WB_GFX_RPTR, 0);
     vram.write32(c, l.wb + WB_FENCE_GFX, 0);
     vram.write32(c, l.wb + WB_FENCE_GFX + 4, 0);
@@ -524,7 +738,7 @@ pub fn gfx_ring_test_with(
     // gfx_v8_0_cp_gfx_resume, sin doorbell.
     c.reg_write(g::CP_RB_WPTR_DELAY, 0);
     c.reg_write(g::CP_RB_VMID, 0);
-    let bufsz = (RING_DW as u32 / 2).trailing_zeros();
+    let bufsz = (ring_dw as u32 / 2).trailing_zeros();
     let mut cntl = f::CP_RB0_CNTL::RB_BUFSZ.set(0, bufsz);
     cntl = f::CP_RB0_CNTL::RB_BLKSZ.set(cntl, bufsz - 2);
     cntl = f::CP_RB0_CNTL::MTYPE.set(cntl, 3);
@@ -540,21 +754,51 @@ pub fn gfx_ring_test_with(
     c.reg_write(g::CP_RB_WPTR_POLL_ADDR_HI, (poll >> 32) as u32);
     c.delay_us(1000);
     c.reg_write(g::CP_RB0_CNTL, cntl);
-    let ring = l.mc(l.gfx_ring) >> 8;
+    let ring = l.mc(ring_off) >> 8;
     c.reg_write(g::CP_RB0_BASE, ring as u32);
     c.reg_write(g::CP_RB0_BASE_HI, (ring >> 32) as u32);
-    rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
-        f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
-    });
+    if doorbell.is_some() {
+        step("C: doorbell GFX0 en BAR2");
+        rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+            let v = f::CP_RB_DOORBELL_CONTROL::DOORBELL_OFFSET.set(v, DOORBELL_GFX0);
+            let v = f::CP_RB_DOORBELL_CONTROL::DOORBELL_HIT.set(v, 0);
+            f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 1)
+        });
+        c.reg_write(
+            g::CP_RB_DOORBELL_RANGE_LOWER,
+            f::CP_RB_DOORBELL_RANGE_LOWER::DOORBELL_RANGE_LOWER.set(0, DOORBELL_GFX0),
+        );
+        c.reg_write(
+            g::CP_RB_DOORBELL_RANGE_UPPER,
+            f::CP_RB_DOORBELL_RANGE_UPPER::DOORBELL_RANGE_UPPER.mask,
+        );
+    } else {
+        rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+            f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
+        });
+    }
     // gfx_v8_0_cp_gfx_start (sin clear state).
     c.reg_write(g::CP_MAX_CONTEXT, 7);
     c.reg_write(g::CP_ENDIAN_SWAP, 0);
     c.reg_write(g::CP_DEVICE_ID, 1);
 
     c.reg_write(g::SCRATCH_REG0, 0xCAFE_DEAD);
-    // Prueba, rellenada a 256 dwords (align_mask 0xff).
-    let mut buf = vec![gfx::RING_NOP; 256];
+    // Prueba, rellenada a múltiplo de 256 dwords (align_mask 0xff).
+    let pre = if clear_state.is_some() {
+        crate::clear_state::CLEAR_STATE_DW
+    } else {
+        0
+    };
+    let mut buf = vec![gfx::RING_NOP; (pre + 3 + 32).div_ceil(256) * 256];
     let mut s = Stream::new(&mut buf);
+    if let Some((r0, r1)) = clear_state {
+        step("C: clear state (CSB 912 dw + SET_BASE)");
+        let _ = writeln!(
+            log,
+            "clear state: PA_SC_RASTER_CONFIG {r0:#010x}, _1 {r1:#010x}"
+        );
+        let _ = crate::clear_state::emit(&mut s, r0, r1);
+    }
     let _ = gfx::set_uconfig_reg(&mut s, g::SCRATCH_REG0, 0xDEAD_BEEF);
     if let Some((seq, irq)) = fence {
         let flags = gfx::FenceFlags {
@@ -567,12 +811,17 @@ pub fn gfx_ring_test_with(
         });
     }
     let pkt: Vec<u8> = buf.iter().flat_map(|d| d.to_le_bytes()).collect();
-    vram.write_bytes(c, l.gfx_ring, &pkt);
+    vram.write_bytes(c, ring_off, &pkt);
     flush_hdp(c);
     step("C: arrancar el CP");
     cp_gfx_enable(c, true);
-    step("C: publicar WPTR");
-    c.reg_write(g::CP_RB0_WPTR, buf.len() as u32);
+    if let Some(db) = doorbell {
+        step("C: publicar WPTR por doorbell");
+        db.write32(DOORBELL_GFX0 as usize * 4, buf.len() as u32);
+    } else {
+        step("C: publicar WPTR");
+        c.reg_write(g::CP_RB0_WPTR, buf.len() as u32);
+    }
     c.reg_read(g::CP_RB0_WPTR);
 
     step("C: sondear SCRATCH_REG0");
@@ -611,6 +860,9 @@ pub fn gfx_ring_test_with(
     regs.extend(dump(c, VM_REGS));
     step("C: detener el CP");
     cp_gfx_enable(c, false);
+    rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
+        f::CP_RB_DOORBELL_CONTROL::DOORBELL_EN.set(v, 0)
+    });
     rmw(c, g::CP_INT_CNTL_RING0, |v| {
         f::CP_INT_CNTL_RING0::TIME_STAMP_INT_ENABLE.set(v, 0)
     });
@@ -933,6 +1185,137 @@ mod tests {
     }
 
     #[test]
+    fn sdma_writes_into_host_via_gart_not_raw_iova() {
+        use crate::gart::{self, GartLayout};
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 4096);
+        let mapping = GartLayout::new(0x8002_0000, MC_BASE, host.bus_addr()).unwrap();
+        gart::enable(&mut g, &mapping).unwrap();
+        let mut log = String::new();
+        let r = sdma_host_write(&mut g, &l, mapping.gpu_page, &host, &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        assert_eq!(host.read32(0), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn gart_host_write_is_blocked_without_valid_pte() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 4096);
+        let mut log = String::new();
+        let r = sdma_host_write(
+            &mut g,
+            &l,
+            crate::gart::GART_START,
+            &host,
+            &mut log,
+            &mut |_| {},
+        );
+        assert!(!r.passed);
+        assert_eq!(host.read32(0), 0xCAFE_DEAD);
+    }
+
+    #[test]
+    fn host_write_must_not_report_success_when_engine_never_runs() {
+        use crate::gart::{self, GartLayout};
+        let mut g = FakeGpu::new();
+        g.engines_run = false;
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 4096);
+        let map = GartLayout::new(0x8002_0000, MC_BASE, host.bus_addr()).unwrap();
+        gart::enable(&mut g, &map).unwrap();
+        let mut log = String::new();
+        let r = sdma_host_write(&mut g, &l, map.gpu_page, &host, &mut log, &mut |_| {});
+        assert!(!r.passed);
+        assert_eq!(r.seen, 0xCAFE_DEAD);
+        assert_eq!(g.reg(oss_3_0::mm::SDMA0_F32_CNTL) & 1, 1);
+    }
+
+    #[test]
+    fn host_write_never_sends_raw_iova_to_sdma() {
+        use crate::gart::{self, GartLayout};
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 4096);
+        let map = GartLayout::new(0x8002_0000, MC_BASE, host.bus_addr()).unwrap();
+        gart::enable(&mut g, &map).unwrap();
+        let mut log = String::new();
+        let _ = sdma_host_write(&mut g, &l, map.gpu_page, &host, &mut log, &mut |_| {});
+        let bytes = g.vram_bytes(l.sdma_ring, 16);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            map.gpu_page as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            (map.gpu_page >> 32) as u32
+        );
+    }
+
+    #[test]
+    fn sdma_doorbell_publishes_wptr_without_mmio_wptr_write() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let r = sdma_ring_test_doorbell(&mut g, &l, 0, &db, &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        assert_eq!(db.get(0x1e0), 64);
+        assert_eq!(g.reg(oss_3_0::mm::SDMA0_GFX_RB_WPTR), 64);
+        assert_eq!(g.vram.get(&(l.wb + WB_SDMA_TEST)), Some(&0xDEAD_BEEF));
+        assert_eq!(g.reg(oss_3_0::mm::SDMA0_GFX_DOORBELL) & (1 << 28), 0);
+    }
+
+    #[test]
+    fn sdma1_doorbell_publishes_its_own_wptr() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let r = sdma_ring_test_doorbell(&mut g, &l, 1, &db, &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        assert_eq!(db.get(0x1e1), 64);
+        assert_eq!(g.reg(oss_3_0::mm::SDMA0_GFX_RB_WPTR), 0);
+    }
+
+    #[test]
+    fn gfx_doorbell_publishes_dword_wptr_without_mmio() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let db = g.doorbells();
+        let mut log = String::new();
+        let r = gfx_ring_test_doorbell(&mut g, &l, &db, &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        assert_eq!(db.get(0x20), 256);
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_WPTR), 256);
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL) & (1 << 30), 0);
+    }
+
+    #[test]
+    fn gfx_clear_state_runs_in_its_own_8k_ring_without_wrapping() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x8000_0000, MC_BASE);
+        let mut log = String::new();
+        let r = gfx_ring_test_clear_state(&mut g, &l, (0x1600_0012, 0x2a), &mut log, &mut |_| {});
+        assert!(r.passed, "{log}");
+        // 916 de clear state + 3 de la prueba, rellenado a 256: 1024, sin dar la vuelta.
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_WPTR), 1024);
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_RPTR), 1024);
+        assert_eq!(
+            g.reg(gfx_8_0::mm::CP_RB0_BASE),
+            ((MC_BASE + l.gfx_cs_ring) >> 8) as u32
+        );
+        // RB_BUFSZ = log2(2048 / 2).
+        assert_eq!(g.reg(gfx_8_0::mm::CP_RB0_CNTL) & 0x3f, 10);
+        let ring = g.vram_bytes(l.gfx_cs_ring, 8);
+        assert_eq!(
+            u32::from_le_bytes(ring[..4].try_into().unwrap()),
+            polaris_pm4::gfx::packet3(0x4a, 0)
+        );
+    }
+
+    #[test]
     fn decode_iv_like_tonga() {
         let e = decode_iv([0x0000_00e0, 0xf000_0001, 0x0003_0102, 0]);
         assert_eq!((e.src_id, e.src_data, e.ring_id, e.vmid), (0xe0, 1, 2, 1));
@@ -946,11 +1329,12 @@ mod tests {
             (l.gfx_ring, RING_BYTES),
             (l.wb, PAGE),
             (l.sdma1_ring, RING_BYTES),
+            (l.gfx_cs_ring, GFX_CS_RING_BYTES),
         ];
         v.sort();
         for w in v.windows(2) {
             assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
         }
-        assert_eq!(v[3].0 + v[3].1, l.end);
+        assert_eq!(v[4].0 + v[4].1, l.end);
     }
 }

@@ -29,6 +29,9 @@ pub struct FakeGpu {
     pub ih_works: bool,
     /// Memoria del host por dirección de bus (lo que el IH escribe por PCIe).
     pub host: Rc<RefCell<BTreeMap<u64, u32>>>,
+    /// Puertas BAR2, compartidas con el objeto de prueba.
+    pub doorbell_values: Rc<RefCell<BTreeMap<u32, u32>>>,
+    pub pending_doorbells: Rc<RefCell<Vec<(u32, u32)>>>,
     smu_dram: u64,
     drv_dram: u64,
 }
@@ -104,6 +107,29 @@ impl FakeGpu {
         self.regs.insert(smu_7_1_3::mm::SMC_RESP_0, 1);
     }
 
+    fn mc_write(&mut self, addr: u64, value: u32) {
+        if (MC_BASE..MC_BASE + (8 << 30)).contains(&addr) {
+            self.vram.insert(Self::mc_to_vram(addr), value);
+        } else {
+            use gmc_8_1::mm as m;
+            let start = u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_START_ADDR)) << 12;
+            let end = (u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_END_ADDR)) + 1) << 12;
+            if addr >= start && addr < end {
+                let table = u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR)) << 12;
+                let idx = (addr - start) / 4096;
+                let t = Self::mc_to_vram(table) + idx * 8;
+                let lo = u64::from(self.vram.get(&t).copied().unwrap_or(0));
+                let hi = u64::from(self.vram.get(&(t + 4)).copied().unwrap_or(0));
+                let pte = lo | (hi << 32);
+                if pte & 0x43 == 0x43 {
+                    self.host
+                        .borrow_mut()
+                        .insert((pte & !0xfff) + (addr & 0xfff), value);
+                }
+            }
+        }
+    }
+
     /// Agrega una entrada al anillo IH si está habilitado.
     fn ih_push(&mut self, src_id: u32, ring_id: u32) {
         use oss_3_0::mm as o;
@@ -156,7 +182,7 @@ impl FakeGpu {
                     let n = u64::from(dw(self, rptr + 3));
                     for k in 0..n {
                         let v = dw(self, rptr + 4 + k);
-                        self.vram.insert(Self::mc_to_vram(a) + 4 * k, v);
+                        self.mc_write(a + 4 * k, v);
                     }
                     rptr += 4 + n;
                 }
@@ -230,6 +256,57 @@ impl FakeGpu {
     }
 }
 
+pub struct FakeDoorbell {
+    values: Rc<RefCell<BTreeMap<u32, u32>>>,
+    pending: Rc<RefCell<Vec<(u32, u32)>>>,
+}
+
+impl FakeDoorbell {
+    pub fn get(&self, index: u32) -> u32 {
+        self.values.borrow().get(&index).copied().unwrap_or(0)
+    }
+}
+
+impl crate::doorbell::DoorbellBar for FakeDoorbell {
+    fn len(&self) -> usize {
+        2 * 1024 * 1024
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        let index = (offset / 4) as u32;
+        self.values.borrow_mut().insert(index, value);
+        self.pending.borrow_mut().push((index, value));
+    }
+}
+
+impl FakeGpu {
+    pub fn doorbells(&self) -> FakeDoorbell {
+        FakeDoorbell {
+            values: self.doorbell_values.clone(),
+            pending: self.pending_doorbells.clone(),
+        }
+    }
+    pub fn flush_doorbells(&mut self) {
+        let pending: Vec<_> = self.pending_doorbells.borrow_mut().drain(..).collect();
+        for (index, value) in pending {
+            match index {
+                0x1e0 => {
+                    self.regs.insert(oss_3_0::mm::SDMA0_GFX_RB_WPTR, value);
+                    self.run_sdma(0);
+                }
+                0x1e1 => {
+                    self.regs.insert(oss_3_0::mm::SDMA1_GFX_RB_WPTR, value);
+                    self.run_sdma(0x200);
+                }
+                0x20 if self.reg(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL) & (1 << 30) != 0 => {
+                    self.regs.insert(gfx_8_0::mm::CP_RB0_WPTR, value);
+                    self.run_cp();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Memoria del host simulada, compartida con [`FakeGpu::host`].
 pub struct FakeHost {
     map: Rc<RefCell<BTreeMap<u64, u32>>>,
@@ -268,6 +345,10 @@ impl FakeGpu {
 
 impl Card for FakeGpu {
     fn reg_read(&mut self, reg: u32) -> u32 {
+        // Las escrituras a BAR2 llegan asincrónicamente al motor antes del sondeo.
+        if !self.pending_doorbells.borrow().is_empty() {
+            self.flush_doorbells();
+        }
         if reg == bif_5_0::mm::MM_DATA {
             return self.vram.get(&self.vram_pos()).copied().unwrap_or(0);
         }
