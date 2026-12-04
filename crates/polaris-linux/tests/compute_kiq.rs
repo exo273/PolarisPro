@@ -109,8 +109,11 @@ fn kiq_commits_ordered_hqd_and_times_out_bounded() {
     f.regs.insert(g::CP_MEC_CNTL, 0);
     let (result, steps) = run(&mut f, true);
     assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
-    assert_eq!(*f.bells.lock().unwrap(), vec![(0, 16)]);
-    assert_eq!(f.vram[&layout().kiq_wb.saturating_add(4)], 16);
+    assert_eq!(*f.bells.lock().unwrap(), vec![(0, compute::KIQ_WPTR)]);
+    assert_eq!(
+        f.vram[&layout().kiq_wb.saturating_add(4)],
+        compute::KIQ_WPTR
+    );
     // offsetof(struct vi_mqd, compute_static_thread_mgmt_se0..3), compilado de
     // vi_structs.h: 23, 24, 26, 27 (25 es compute_tmpring_size).
     for i in [23u64, 24, 26, 27] {
@@ -152,7 +155,7 @@ fn kiq_fence_success_reports_observed_values() {
     };
     let (result, _) = run(&mut f, true);
     assert_eq!(result.unwrap().fence, 0x4b49_5121);
-    assert_eq!(*f.bells.lock().unwrap(), vec![(0, 16)]);
+    assert_eq!(*f.bells.lock().unwrap(), vec![(0, compute::KIQ_WPTR)]);
 }
 #[test]
 fn kcq_snapshot_does_not_write_hqd() {
