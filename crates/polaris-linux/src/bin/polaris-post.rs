@@ -644,6 +644,26 @@ fn extra_stages(
         summary.pop();
     };
 
+    // I: clear state completo (gfx_v8_0_cp_gfx_start) y luego la prueba SCRATCH_REG0.
+    // Va antes de H: en las corridas 012537 y 014918 corrió después de los doorbells y
+    // el WPTR por MMIO se releyó 0. Así se separa "clear state" de "estado de H".
+    mark(summary, text, "I");
+    paso("GFX I: clear state");
+    let _ = writeln!(text, "\n== I: clear state GFX8 (CSB 912 dw + SET_BASE)");
+    match polaris_linux::clear_state::polaris10_raster_config(card) {
+        Err(active) => summary.push(format!(
+            "gfx-I: SALTADO (RB recortados, máscara {active:#x}: harvested no portado)"
+        )),
+        Ok(raster) => {
+            let r = rings::gfx_ring_test_clear_state(card, layout, raster, text, &mut |s| paso(s));
+            summary.push(if r.passed {
+                "gfx-I: OK (clear state ejecutado, SCRATCH_REG0 después)".into()
+            } else {
+                format!("gfx-I: FALLA (SCRATCH_REG0 {:#010x})", r.seen)
+            });
+        }
+    }
+
     // H: doorbells por BAR2 (SDMA0, SDMA1, GFX0).
     mark(summary, text, "H");
     paso("GFX H: mapear BAR2 (doorbells)");
@@ -664,6 +684,16 @@ fn extra_stages(
             let s1 = rings::sdma_ring_test_doorbell(card, layout, 1, b, text, &mut |s| paso(s));
             let g0 = rings::gfx_ring_test_doorbell(card, layout, b, text, &mut |s| paso(s));
             doorbell_ok = s0.passed && s1.passed && g0.passed;
+            // Control: el mismo C por MMIO después de usar doorbells. Si falla, H deja
+            // al CP ignorando el WPTR por registro (lo que se vio en I).
+            paso("GFX H: control MMIO después de los doorbells");
+            let _ = writeln!(text, "control: anillo GFX por MMIO tras doorbells");
+            let ctl = rings::gfx_ring_test(card, layout, text, &mut |s| paso(s));
+            let _ = writeln!(
+                text,
+                "control MMIO tras doorbells: {}",
+                if ctl.passed { "OK" } else { "FALLA" }
+            );
             summary.push(if doorbell_ok {
                 "gfx-H: OK (SDMA0 0x1e0, SDMA1 0x1e1, GFX 0x20 por BAR2)".into()
             } else {
@@ -671,24 +701,6 @@ fn extra_stages(
                     "gfx-H: FALLA (SDMA0 {}, SDMA1 {}, GFX {})",
                     s0.passed, s1.passed, g0.passed
                 )
-            });
-        }
-    }
-
-    // I: clear state completo (gfx_v8_0_cp_gfx_start) y luego la prueba SCRATCH_REG0.
-    mark(summary, text, "I");
-    paso("GFX I: clear state");
-    let _ = writeln!(text, "\n== I: clear state GFX8 (CSB 912 dw + SET_BASE)");
-    match polaris_linux::clear_state::polaris10_raster_config(card) {
-        Err(active) => summary.push(format!(
-            "gfx-I: SALTADO (RB recortados, máscara {active:#x}: harvested no portado)"
-        )),
-        Ok(raster) => {
-            let r = rings::gfx_ring_test_clear_state(card, layout, raster, text, &mut |s| paso(s));
-            summary.push(if r.passed {
-                "gfx-I: OK (clear state ejecutado, SCRATCH_REG0 después)".into()
-            } else {
-                format!("gfx-I: FALLA (SCRATCH_REG0 {:#010x})", r.seen)
             });
         }
     }
@@ -722,8 +734,8 @@ fn extra_stages(
                     let s = compute::seen(card, &l);
                     let _ = writeln!(text, "KIQ: {s:?}");
                     format!(
-                        "gfx-J: OK (KIQ: WRITE_DATA {:#x}, RELEASE_MEM {:#x}, SCRATCH_REG1 {:#x}, RPTR {:#x})",
-                        p.fence, s.release_mem, s.scratch1, p.rptr
+                            "gfx-J: OK (KIQ: WRITE_DATA {:#x}, RELEASE_MEM {:#x}, SCRATCH_REG1 {:#x}, RPTR {:#x})",
+                        s.write_data, s.release_mem, s.scratch1, p.rptr
                     )
                 }
                 Err(compute::Error::Timeout {

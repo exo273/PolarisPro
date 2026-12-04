@@ -217,9 +217,8 @@ impl FakeGpu {
         }
         let base = (u64::from(self.reg(g::CP_RB0_BASE)) << 8)
             | (u64::from(self.reg(g::CP_RB0_BASE_HI)) << 40);
-        // Como la RX 580 en `20261204-012537`: con RB_BUFSZ n el anillo útil es de
-        // 2^n dwords y WPTR se enmascara a ese tamaño (WPTR=1024 con n=10 releyó 0).
-        let size_dw = 1u64 << (self.reg(g::CP_RB0_CNTL) & 0x3f);
+        // gfx_v8_0_cp_gfx_resume: RB_BUFSZ = log2(bytes / 8), es decir 2 * 2^n dwords.
+        let size_dw = 2u64 << (self.reg(g::CP_RB0_CNTL) & 0x3f);
         let ring = Self::mc_to_vram(base);
         let mut rptr = u64::from(self.reg(g::CP_RB0_RPTR));
         let wptr = u64::from(self.reg(g::CP_RB0_WPTR)) % size_dw;
@@ -378,6 +377,12 @@ impl Card for FakeGpu {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),
             r if r == oss_3_0::mm::SDMA0_GFX_RB_WPTR => self.run_sdma(0),
             r if r == oss_3_0::mm::SDMA1_GFX_RB_WPTR => self.run_sdma(0x200),
+            // Con RB_RPTR_WR_ENA, escribir WPTR también fija RPTR (cp_gfx_resume).
+            r if r == gfx_8_0::mm::CP_RB0_WPTR
+                && self.reg(gfx_8_0::mm::CP_RB0_CNTL) & (1 << 31) != 0 =>
+            {
+                self.regs.insert(gfx_8_0::mm::CP_RB0_RPTR, value);
+            }
             r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
             _ => {}
         }

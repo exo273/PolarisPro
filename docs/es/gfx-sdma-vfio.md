@@ -224,8 +224,20 @@ Sin cuelgues ni fallos de IOMMU. A-G pasan otra vez.
 
 Cambios para la próxima corrida:
 
-- **I:** anillo de 16 KiB (`RB_BUFSZ` 11), para que el WPTR de 1024 quepa dentro.
-  - El informe anota el WPTR publicado y el releído.
-  - La GPU simulada ahora enmascara WPTR al tamaño 2^`RB_BUFSZ`; con 8 KiB reproduce el fallo.
-- **J:** la KIQ ejecuta tres comandos, y el informe dice cuál llegó: `WRITE_DATA` a VRAM, `WRITE_DATA` a `SCRATCH_REG1` (registro, sin caché) y `RELEASE_MEM` con vaciado de L1/L2 (`gfx_v8_0_ring_emit_fence_compute`).
-  - El informe incluye además `CP_HQD_ERROR`, `CP_CPC_STATUS` y el RPTR reportado en memoria.
+- **I:** anillo de 16 KiB; el informe anota el WPTR publicado y el releído.
+- **J:** tres pruebas en la KIQ: `WRITE_DATA` a VRAM, `WRITE_DATA` a `SCRATCH_REG1` y `RELEASE_MEM` con vaciado (`gfx_v8_0_ring_emit_fence_compute`), con `CP_HQD_ERROR` y `CP_CPC_STATUS`.
+
+## Resultado (corrida `20261204-014918`)
+
+- **J: OK.** La KIQ (MEC1/pipe1/q0, WPTR por doorbell 0) ejecutó los tres comandos: `WRITE_DATA` a VRAM (`0x4b495121`), `RELEASE_MEM` (`0x4b495122`) y `SCRATCH_REG1` (`0x4b495123`); `RPTR` 0x20, `HQD_ERROR` 0. La primera lectura de la VRAM se hizo antes de que llegara la escritura; el resumen ahora toma el valor del diagnóstico final.
+- **I: falla igual** con el anillo de 16 KiB: WPTR publicado 1024 por MMIO, releído 0, RPTR 0.
+  - La explicación anterior (WPTR que da la vuelta) era **errónea**: según `gfx_v8_0_cp_gfx_resume` el anillo tiene `2 * 2^RB_BUFSZ` dwords, así que con 8 KiB ya cabía.
+  - Lo común a las dos fallas es que I corrió justo después de H, que dejó configurado el doorbell de GFX (`CP_RB_DOORBELL_RANGE_*`).
+  - Hipótesis: tras usar doorbells, el CP ignora el WPTR escrito por registro.
+
+Próxima corrida:
+
+- I pasa a correr antes de H.
+- H repite la prueba C por MMIO justo después de los doorbells, como control.
+- El volcado incluye `CP_RB_DOORBELL_CONTROL` y `CP_RB_DOORBELL_RANGE_*`; el camino por registro ahora pone el rango en 0 (el control de H prueba si basta).
+- Si I pasa antes de H y el control falla, el problema es el estado de los doorbells, no el clear state.
