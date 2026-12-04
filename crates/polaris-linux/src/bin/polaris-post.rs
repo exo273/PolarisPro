@@ -355,6 +355,8 @@ fn smc_firmware(dev: &PciDevice, dir: &Path, hard_key: bool) -> Result<Vec<u8>, 
 /// (la prueba de VRAM del POST).
 const GFX_FW_VRAM: u64 = 0x400_0000;
 const GFX_RINGS_VRAM: u64 = 0x800_0000;
+/// Código ISA de la etapa N, fuera de los rangos usados por A-M.
+const SHADER_PROBE_VRAM: u64 = 0x900_0000;
 const GFX_SCRATCH_VRAM: u64 = 0x7ff_f000;
 
 /// Fase 3.6, etapas A-G. Devuelve las líneas de resumen.
@@ -376,6 +378,11 @@ fn gfx_stages<M: Mmio>(
     let mut card = MmioCard::new(window, bar_len, false);
     card.log_limit = 0;
     let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
+    if std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1")
+        && memsize < SHADER_PROBE_VRAM + 8192
+    {
+        return vec!["gfx-N: FALLA (VRAM insuficiente para shader)".into()];
+    }
     paso("GFX A: aperturas del MC");
     let _ = writeln!(text, "== A: aperturas del MC y microcódigos por el SMU");
     rings::mc_program(&mut card, memsize, GFX_SCRATCH_VRAM, text);
@@ -610,6 +617,49 @@ fn gfx_stages<M: Mmio>(
         &save,
     );
     save(text, &summary);
+    if std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1") {
+        paso("GFX N: prueba de shader gfx803 (EMPEZADA)");
+        summary.push("gfx-N: EMPEZADA (shader gfx803, firma + fence)".into());
+        save(text, &summary);
+        let _ = writeln!(text, "\n== N: shader gfx803 (un hilo, firma en VRAM)");
+        if !summary.iter().any(|line| line.starts_with("gfx-L: OK"))
+            || !summary.iter().any(|line| line.starts_with("gfx-I: OK"))
+            || !summary.iter().any(|line| line.starts_with("gfx-H: OK"))
+        {
+            summary.pop();
+            summary.push("gfx-N: SALTADO (requiere I, H y L OK)".into());
+        } else {
+            let bar2 = vfio.map_bar2();
+            let result = match bar2 {
+                Err(e) => format!("gfx-N: FALLA (BAR2: {e})"),
+                Ok(b) => {
+                    let old = polaris_linux::doorbell::enable_aperture(&mut card, true);
+                    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
+                    let proof = rings::gfx_shader_probe(
+                        &mut card,
+                        &layout,
+                        &b,
+                        SHADER_PROBE_VRAM,
+                        text,
+                        &mut |s| paso(s),
+                    );
+                    polaris_linux::doorbell::enable_aperture(&mut card, old != 0);
+                    if proof.passed() {
+                        format!(
+                            "gfx-N: OK (firma {:#x}, fence {:#x}, RPTR {})",
+                            proof.signature, proof.ring.seen, proof.rptr
+                        )
+                    } else {
+                        format!("gfx-N: FALLA (firma {:#x}, guarda {:#x}, fence {:#x}, RPTR {} WPTR {})",
+                            proof.signature, proof.guard, proof.ring.seen, proof.rptr, proof.wptr)
+                    }
+                }
+            };
+            summary.pop();
+            summary.push(result);
+        }
+        save(text, &summary);
+    }
     paso("GFX: fin");
     summary
 }
@@ -1358,6 +1408,7 @@ fn run(
                 std::env::var("POLARIS_CARGA_S")
                     .ok()
                     .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)),
+                std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1"),
             ) {
                 ok = false;
             }
@@ -1421,8 +1472,9 @@ fn run(
     Ok(ok && card.errors == 0)
 }
 
-fn gfx_failed(lines: &[String], requested_load: bool) -> bool {
-    requested_load && !lines.iter().any(|line| line.starts_with("gfx-M: OK"))
+fn gfx_failed(lines: &[String], requested_load: bool, requested_shader: bool) -> bool {
+    let shader_failed = requested_shader && !lines.iter().any(|line| line.starts_with("gfx-N: OK"));
+    shader_failed || (requested_load && !lines.iter().any(|line| line.starts_with("gfx-M: OK")))
 }
 
 fn main() {
@@ -1565,19 +1617,43 @@ mod tests {
     }
 
     #[test]
+    fn shader_probe_failure_fails_post_even_without_long_load() {
+        assert!(gfx_failed(
+            &["gfx-N: FALLA (firma ausente)".into()],
+            false,
+            true
+        ));
+        assert!(gfx_failed(&["gfx-N: EMPEZADA".into()], false, true));
+        assert!(gfx_failed(&["gfx-L: OK".into()], false, true));
+        assert!(!gfx_failed(
+            &["gfx-N: OK (firma y fence)".into()],
+            false,
+            true
+        ));
+    }
+
+    #[test]
     fn requested_load_missing_or_skipped_fails_post() {
-        assert!(gfx_failed(&["gfx-L: FALLA (DPM)".into()], true));
-        assert!(gfx_failed(&["gfx-M: SALTADO (L no pasó)".into()], true));
-        assert!(gfx_failed(&["gfx-L: OK".into()], true));
-        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true));
-        assert!(!gfx_failed(&["gfx-L: OK".into()], false));
+        assert!(gfx_failed(&["gfx-L: FALLA (DPM)".into()], true, false));
+        assert!(gfx_failed(
+            &["gfx-M: SALTADO (L no pasó)".into()],
+            true,
+            false
+        ));
+        assert!(gfx_failed(&["gfx-L: OK".into()], true, false));
+        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true, false));
+        assert!(!gfx_failed(&["gfx-L: OK".into()], false, false));
     }
 
     #[test]
     fn failed_load_stage_fails_post() {
-        assert!(gfx_failed(&["gfx-M: FALLA (motor detenido)".into()], true));
-        assert!(gfx_failed(&["gfx-M: EMPEZADA (carga)".into()], true));
-        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true));
+        assert!(gfx_failed(
+            &["gfx-M: FALLA (motor detenido)".into()],
+            true,
+            false
+        ));
+        assert!(gfx_failed(&["gfx-M: EMPEZADA (carga)".into()], true, false));
+        assert!(!gfx_failed(&["gfx-M: OK (600 s)".into()], true, false));
     }
 
     #[test]
