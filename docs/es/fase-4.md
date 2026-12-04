@@ -332,17 +332,58 @@ transiciones DPM, sin cuelgues ni errores en las posiciones muestreadas. No es u
 prueba de shaders GFX ni una verificación exhaustiva de todos los bytes de VRAM; la
 fase 4 todavía requiere una hora de carga del núcleo gráfico.
 
-## Etapa N: primer shader GFX (pendiente de hardware)
+## Etapa N: primer shader GFX
 
-`--shader-probe` añade la etapa N a `polaris-post`. Ejecuta un único hilo gfx803
-desde VRAM: el código está en `crates/polaris-linux/src/shaders/probe-gfx803.s` y se
-ensambló con LLVM 20 (`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx803`). El shader
-recibe la dirección MC de salida en SGPR0/1 y escribe `0x4b495100`.
+`--shader-probe` añade la etapa N a `polaris-post`: un hilo gfx803 desde VRAM que
+recibe la dirección MC de salida en SGPR0/1 y escribe una firma. Los shaders están en
+`crates/polaris-linux/src/shaders/` y se ensamblaron con LLVM 20
+(`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx803`).
 
-Solo cuenta como aprobada si coinciden la firma, una guarda contigua sin cambios, el
-fence y `RPTR == WPTR == 256`. Un fence solo no basta: la simulación distingue entre
-PM4 consumido y shader ejecutado. N requiere H, I y L en estado OK, y no se mezcla
-con `--carga` hasta validar el despacho.
+Una variante solo cuenta como aprobada si coinciden la firma, una guarda contigua sin
+cambios, el fence y `RPTR` igual al WPTR publicado. Un fence solo no basta.
+
+### Corrida `20261204-220700`: el CP procesa, el shader no escribe
+
+| Señal | Valor |
+|---|---|
+| fence | `0x51`: el CP llegó al final del anillo |
+| RPTR / WPTR | 256 / 256 |
+| firma y guarda | `0xcafedead` en ambas: no hubo escritura |
+| `VM_CONTEXT0_PROTECTION_FAULT_STATUS` | 0: no hubo fallo de memoria |
+| `CP_STAT`, `GRBM_STATUS` | `0x0`, `0x3028`: todo en reposo |
+| resto (A-L) | OK, sin cambios |
+
+El CP consumió `DISPATCH_DIRECT`, el `EVENT_WRITE` y el fence, pero no hay rastro de
+la wave. Sin fallo de VM y con todo en reposo, falta algo en la configuración, no hay
+un cuelgue.
+
+**Hipótesis (sin confirmar):** amdgpu y Mesa siempre escriben
+`COMPUTE_STATIC_THREAD_MGMT_SE0..3` (máscara de CU de cómputo) antes de despachar; si
+tras el reset vale 0, ningún CU acepta la wave. Otras candidatas: cachés de shader
+sin invalidar (`SURFACE_SYNC`), `SH_MEM_CONFIG` de VMID 0 (que
+`gfx_v8_0_constants_init` programa y aquí no) o la ruta FLAT. La GPU simulada modela
+solo la primera hipótesis, para que el test base reproduzca la falla.
+
+### Escalera para la próxima corrida
+
+Todas las variantes van en el mismo anillo; cada una suma algo a la anterior y deja su
+propia línea:
+
+| Variante | Qué añade |
+|---|---|
+| N1 flat | la base que falló |
+| N2 flat+cu+sync | máscara de CU `0xffffffff` en SE0-3 y `SURFACE_SYNC` (I$, K$, TC) |
+| N3 flat+cu+sync+shmem | `SH_MEM_CONFIG`/`BASES`/`APE1` de VMID 0 y `SH_STATIC_MEM_CONFIG` |
+| N4 mubuf | `buffer_store_dword` con el descriptor de libdrm, sin FLAT |
+| N5 smem | `s_store_dword` escalar, sin VGPR ni FLAT |
+
+Antes y después de cada variante quedan registrados: los CU activos por SE
+(`CC_GC_SHADER_ARRAY_CONFIG`/`GC_USER`), `COMPUTE_STATIC_THREAD_MGMT_SE0..3`, los
+registros `COMPUTE_PGM_*`, `SH_MEM_*`, `CP_STAT`, `CP_CPC_STATUS` y `GRBM_STATUS_SE0..3`.
+Si una variante no llega al fence, la escalera se detiene ahí.
+
+N aprueba si al menos una variante ejecuta; el resumen indica cuál. La primera que
+pase es lo mínimo necesario, y eso decide cómo seguir.
 
 Comando en CachyOS live:
 
@@ -350,10 +391,8 @@ Comando en CachyOS live:
 sudo bash polaris-linux.sh --shader-probe
 ```
 
-**Aún no queda demostrado:** la etapa N todavía no corrió en la RX 580.
-
 ## Pendiente
 
-- Validar en hardware la etapa N con `--shader-probe`.
+- Correr la escalera N1-N5 y averiguar qué faltaba para que el shader escriba.
 - Convertir N en una carga de shaders GFX sostenida durante 1 h, junto con las transiciones DPM.
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).

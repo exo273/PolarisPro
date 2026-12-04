@@ -10,7 +10,7 @@
 #     sudo bash polaris-linux.sh --sin-post      # todo menos el POST real
 #     sudo bash polaris-linux.sh --carga         # además, 60 min de carga con DPM (fase 4)
 #     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos
-#     sudo bash polaris-linux.sh --shader-probe  # un despacho gfx803 con firma; sin estrés
+#     sudo bash polaris-linux.sh --shader-probe  # escalera de shaders gfx803 N1-N5; sin estrés
 #
 # --carga usa los motores SDMA y la memoria. No carga shaders GFX, por lo que no
 # satisface por sí sola el criterio final de una hora de trabajo del núcleo.
@@ -29,7 +29,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
-# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida; N (con --shader-probe): un shader gfx803 | 4 |
+# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida; N (con --shader-probe): escalera de shaders gfx803 N1-N5 | 4 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la

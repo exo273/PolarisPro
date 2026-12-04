@@ -379,7 +379,7 @@ fn gfx_stages<M: Mmio>(
     card.log_limit = 0;
     let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
     if std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1")
-        && memsize < SHADER_PROBE_VRAM + 8192
+        && memsize < SHADER_PROBE_VRAM + 0x1_0000
     {
         return vec!["gfx-N: FALLA (VRAM insuficiente para shader)".into()];
     }
@@ -619,9 +619,12 @@ fn gfx_stages<M: Mmio>(
     save(text, &summary);
     if std::env::var("POLARIS_SHADER_PROBE").ok().as_deref() == Some("1") {
         paso("GFX N: prueba de shader gfx803 (EMPEZADA)");
-        summary.push("gfx-N: EMPEZADA (shader gfx803, firma + fence)".into());
+        summary.push("gfx-N: EMPEZADA (escalera de shaders gfx803 N1-N5)".into());
         save(text, &summary);
-        let _ = writeln!(text, "\n== N: shader gfx803 (un hilo, firma en VRAM)");
+        let _ = writeln!(
+            text,
+            "\n== N: shaders gfx803 (un hilo por variante, firma en VRAM)"
+        );
         if !summary.iter().any(|line| line.starts_with("gfx-L: OK"))
             || !summary.iter().any(|line| line.starts_with("gfx-I: OK"))
             || !summary.iter().any(|line| line.starts_with("gfx-H: OK"))
@@ -640,18 +643,22 @@ fn gfx_stages<M: Mmio>(
                         &layout,
                         &b,
                         SHADER_PROBE_VRAM,
+                        &rings::SHADER_LADDER,
                         text,
                         &mut |s| paso(s),
                     );
                     polaris_linux::doorbell::enable_aperture(&mut card, old != 0);
-                    if proof.passed() {
-                        format!(
-                            "gfx-N: OK (firma {:#x}, fence {:#x}, RPTR {})",
-                            proof.signature, proof.ring.seen, proof.rptr
-                        )
-                    } else {
-                        format!("gfx-N: FALLA (firma {:#x}, guarda {:#x}, fence {:#x}, RPTR {} WPTR {})",
-                            proof.signature, proof.guard, proof.ring.seen, proof.rptr, proof.wptr)
+                    match proof.first_pass() {
+                        Some(v) => format!(
+                            "gfx-N: OK (primera variante que ejecutó: {}, firma {:#x}; {})",
+                            v.name,
+                            v.signature,
+                            proof.brief()
+                        ),
+                        None => format!(
+                            "gfx-N: FALLA (ninguna variante escribió: {})",
+                            proof.brief()
+                        ),
                     }
                 }
             };

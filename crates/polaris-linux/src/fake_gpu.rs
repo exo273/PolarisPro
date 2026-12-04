@@ -276,22 +276,33 @@ impl FakeGpu {
                 }
             }
             if h >> 30 == 3 && op == 0x15 {
+                // Hipótesis de la corrida 20261204-220700: tras el reset la máscara
+                // de CU de cómputo vale 0 y ningún CU acepta la wave; el CP sigue.
+                let cus = self.reg(g::COMPUTE_STATIC_THREAD_MGMT_SE0);
                 let code = (u64::from(self.reg(g::COMPUTE_PGM_LO))
                     | (u64::from(self.reg(g::COMPUTE_PGM_HI)) << 32))
                     << 8;
                 let out = u64::from(self.reg(g::COMPUTE_USER_DATA_0))
                     | (u64::from(self.reg(g::COMPUTE_USER_DATA_1)) << 32);
-                let expected = [
-                    0x7e000200, 0x7e020201, 0x7e0402ff, 0x4b495100, 0xdc700000, 0x200, 0xbf8c0f70,
-                    0xbf810000,
-                ];
-                if dw(self, rptr + 4) & 1 != 0
-                    && (0..8).all(|i| {
-                        self.vram.get(&(Self::mc_to_vram(code) + i * 4))
-                            == Some(&expected[i as usize])
+                let at = Self::mc_to_vram(code);
+                let matches = |s: &Self, isa: &[u8]| {
+                    isa.chunks(4).enumerate().all(|(i, w)| {
+                        let w = u32::from_le_bytes(w.try_into().unwrap());
+                        s.vram.get(&(at + 4 * i as u64)) == Some(&w)
                     })
+                };
+                use crate::rings as r;
+                let signature = [
+                    (&r::SHADER_PROBE[..], r::SHADER_SIGNATURE),
+                    (&r::SHADER_PROBE_MUBUF[..], r::SHADER_SIGNATURE_MUBUF),
+                    (&r::SHADER_PROBE_SMEM[..], r::SHADER_SIGNATURE_SMEM),
+                ]
+                .into_iter()
+                .find(|(isa, _)| matches(self, isa))
+                .map(|(_, sig)| sig);
+                if let (Some(sig), true, true) = (signature, dw(self, rptr + 4) & 1 != 0, cus != 0)
                 {
-                    self.mc_write(out, 0x4b495100);
+                    self.mc_write(out, sig);
                 }
             }
             if h >> 30 == 3 && op == 0x79 {
