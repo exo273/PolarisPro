@@ -100,6 +100,48 @@ pub struct FanTable {
     pub minimum_pwm_limit: u8,
 }
 
+/// Campos de `ATOM_Polaris_PowerTune_Table` (revisión >= 4) que usa
+/// `polaris10_init_smc_table`. Temperaturas en °C, potencias en W.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PowerTune {
+    pub revision: u8,
+    pub tdp: u16,
+    pub tdc: u16,
+    pub low_cac_leakage: u16,
+    pub high_cac_leakage: u16,
+    pub maximum_power_delivery_limit: u16,
+    /// `usTjMax`: también `usTargetOperatingTemp` al cargar la tabla.
+    pub tj_max: u16,
+    pub data_set_id: u16,
+    pub software_shutdown_temp: u16,
+    pub clock_stretch_amount: u16,
+    pub temperature_limit_hotspot: u16,
+    pub cks_ldo_refsel: u8,
+}
+
+/// Fila de `ATOM_Tonga_MM_Dependency_Record` (relojes en 10 kHz).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MmLevel {
+    pub vddc_index: u8,
+    pub dclk: u32,
+    pub vclk: u32,
+    pub eclk: u32,
+    pub aclk: u32,
+    pub samclk: u32,
+}
+
+/// Lo que agrega `ATOM_Polaris_Fan_Table` (revisión >= 9) a [`FanTable`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FanExtra {
+    pub output_sensitivity: u16,
+    pub rpm_max: u16,
+    pub gain_edge: u16,
+    pub gain_hotspot: u16,
+    pub zero_rpm: u8,
+    pub stop_temperature: u8,
+    pub start_temperature: u8,
+}
+
 /// Lo que usa amdgpu de `ATOM_Tonga_Thermal_Controller`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ThermalController {
@@ -165,6 +207,8 @@ const PCIE_TABLE_OFFSET: usize = 61;
 const FAN_TABLE_OFFSET: usize = 37;
 const THERMAL_CONTROLLER_OFFSET: usize = 39;
 const POWERTUNE_TABLE_OFFSET: usize = 57;
+const MM_DEP_OFFSET: usize = 51;
+const GPIO_TABLE_OFFSET: usize = 63;
 /// `usClockStretchAmount` en `ATOM_Tonga/Fiji/Polaris_PowerTune_Table`.
 const POWERTUNE_CLOCK_STRETCH: usize = 0x19;
 
@@ -183,6 +227,17 @@ fn read_sclk(rom: Rom<'_>, at: usize, rev: u8) -> Result<SclkLevel, Error> {
         } else {
             Some(rom.u32(at + 11)?)
         },
+    })
+}
+
+fn read_mm(rom: Rom<'_>, at: usize, _rev: u8) -> Result<MmLevel, Error> {
+    Ok(MmLevel {
+        vddc_index: rom.u8(at)?,
+        dclk: rom.u32(at + 3)?,
+        vclk: rom.u32(at + 7)?,
+        eclk: rom.u32(at + 11)?,
+        aclk: rom.u32(at + 15)?,
+        samclk: rom.u32(at + 19)?,
     })
 }
 
@@ -339,6 +394,74 @@ impl<'a> PowerPlay<'a> {
         Ok(Some(ThermalController {
             kind: self.rom.u8(at + 1)?,
             fan_parameters: self.rom.u8(at + 4)?,
+        }))
+    }
+
+    /// `ATOM_Polaris_PowerTune_Table`. `None` sin tabla; las revisiones viejas (Tonga,
+    /// Fiji) tienen otro formato y dan error.
+    pub fn power_tune(&self) -> Result<Option<PowerTune>, Error> {
+        let Some(at) = self.subtable(POWERTUNE_TABLE_OFFSET)? else {
+            return Ok(None);
+        };
+        let r = self.rom;
+        let revision = r.u8(at)?;
+        if revision < 4 {
+            return Err(Error::UnsupportedRevision(
+                DataTable::PowerPlayInfo,
+                revision,
+                0,
+            ));
+        }
+        Ok(Some(PowerTune {
+            revision,
+            tdp: r.u16(at + 1)?,
+            tdc: r.u16(at + 5)?,
+            low_cac_leakage: r.u16(at + 11)?,
+            high_cac_leakage: r.u16(at + 13)?,
+            maximum_power_delivery_limit: r.u16(at + 15)?,
+            tj_max: r.u16(at + 17)?,
+            data_set_id: r.u16(at + 19)?,
+            software_shutdown_temp: r.u16(at + 23)?,
+            clock_stretch_amount: r.u16(at + 25)?,
+            temperature_limit_hotspot: r.u16(at + 27)?,
+            cks_ldo_refsel: r.u8(at + 48)?,
+        }))
+    }
+
+    /// `usMMDependencyTableOffset` (UVD/VCE/SAMU). `None` si no hay.
+    pub fn mm_levels(&self) -> Result<Option<Records<'a, MmLevel>>, Error> {
+        if self.subtable(MM_DEP_OFFSET)?.is_none() {
+            return Ok(None);
+        }
+        self.records(MM_DEP_OFFSET, |_| 23, read_mm).map(Some)
+    }
+
+    /// `ucVRHotTriggeredSclkDpmIndex` de `ATOM_Tonga_GPIO_Table`.
+    pub fn vrhot_sclk_level(&self) -> Result<Option<u8>, Error> {
+        match self.subtable(GPIO_TABLE_OFFSET)? {
+            Some(at) => Ok(Some(self.rom.u8(at + 1)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Campos de `ATOM_Polaris_Fan_Table` (revisión >= 9). `None` sin tabla o si es
+    /// de otra revisión.
+    pub fn fan_extra(&self) -> Result<Option<FanExtra>, Error> {
+        let Some(at) = self.subtable(FAN_TABLE_OFFSET)? else {
+            return Ok(None);
+        };
+        let r = self.rom;
+        if r.u8(at)? < 9 {
+            return Ok(None);
+        }
+        Ok(Some(FanExtra {
+            output_sensitivity: r.u16(at + 19)?,
+            rpm_max: r.u16(at + 21)?,
+            gain_edge: r.u16(at + 29)?,
+            gain_hotspot: r.u16(at + 31)?,
+            zero_rpm: r.u8(at + 43)?,
+            stop_temperature: r.u8(at + 44)?,
+            start_temperature: r.u8(at + 45)?,
         }))
     }
 

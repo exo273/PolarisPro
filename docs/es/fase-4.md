@@ -178,8 +178,71 @@ defecto, 1150 mV. `polaris-smcdump` ahora guarda los 128 dwords de `SMU_EFUSE_*`
 cargo run -p polaris-atombios --example pp-tables -- <rom> <dir-smc> <facts.txt>
 ```
 
+## DpmTable completa (`smu74::dpm`)
+
+`smu74::dpm::build` arma toda la `SMU74_Discrete_DpmTable` igual que
+`polaris10_init_smc_table`, y además las tablas que amdgpu sube con ella: los tiempos de
+memoria, `PmFuses`, AVFS (`meanNsigma` y `SclkOffset`) y el ventilador. Usa la VBIOS más lo
+que solo sabe el sistema (`System`): fusibles, enlace PCIe, `BIOS_SCRATCH_4`, tipo y ancho de
+memoria, y tres registros del ventilador. Agrega a lo de arriba:
+
+- UVD, VCE y SAMU, desde la tabla MM de PowerPlay (8 niveles);
+- BAPM: TDP 180 W, límites de 87 °C (borde) y 105 °C (hotspot) y los coeficientes
+  `BAPMTI_R`/`BAPMTI_RC` de Polaris10;
+- clock stretcher: el offset de voltaje por nivel sale del fusible de velocidad del silicio
+  (`ReadEfuseValue` de la VBIOS, bits 2168-2175), y `LdoRefSel` es 6;
+- AVFS: los coeficientes de `ASIC_ProfilingInfo` v3.6, con los arreglos de amdgpu para P20;
+- `VRConfig` 0x05030001 (VDDC por SVI2 plano 1, VDDCI por GPIO, MVDD fijo), los GPIO de
+  VRHot (bit 5) y la tabla SMIO de VDDCI.
+
+La prueba `crates/polaris-atombios/tests/dpm_vs_amdgpu.rs` compara byte a byte con el
+volcado de la corrida `20261204-022420` (en `target/smc-fixture/`, no versionado):
+
+| Contra el SMC de amdgpu | Resultado |
+|---|---|
+| `DpmTable` desde `SystemFlags` (1776 bytes) | igual, salvo 4 campos de estado |
+| `MCArbDramTimingTable` | igual |
+| `FanTable` (sin los 6 bytes que escribe el firmware) | igual |
+| `PmFuses` (84 bytes subidos) | igual |
+| AVFS `meanNsigma` y `SclkOffset` | iguales |
+
+Los 4 campos que difieren no son de la VBIOS: `MasterDeepSleepControl` (lo pone el
+firmware), `StutterEnable` del nivel 0 de memoria y `DisplayWatermark` (los dos dependen de
+las pantallas que maneja amdgpu) y `CurrSclkPllRange` (lo escribe el firmware). La prueba
+falla si cambia un solo byte de lo demás.
+
+## Encendido en hardware (etapa `gfx-L` de `polaris-post`)
+
+`polaris_linux::dpm::enable` sigue `smu7_enable_dpm_tasks` y
+`smu7_start_thermal_controller`: protección térmica, clientes de votación, cambio del
+árbitro de memoria a F1, subida de tablas (y relectura: si un byte no quedó, se detiene),
+`Voltage_Cntl_Enable`, ULV, `DPM_Enable`, `MCLKDPM_Enable`, CAC, límites de potencia
+(175 W), alertas térmicas hasta 91 °C y ventilador por tabla.
+
+Diferencias con amdgpu, a propósito:
+
+- no programa DIDT (unos 130 registros de limitación de di/dt), que no cambia los
+  niveles;
+- no enciende AVFS: amdgpu lo hace tras un BTC que corre al cargar el firmware del SMC. Sin
+  AVFS, el SMC usa los voltajes EVV de la tabla;
+- `NoDisplay`, porque por VFIO no hay pantallas.
+
+En el live, `polaris-post` corre L después de K, en la misma sesión VFIO:
+
+1. enciende el DPM;
+2. fuerza cada nivel de sclk (0 a 7 y de vuelta) y luego cada nivel de mclk, y espera a
+   que el SMC informe ese índice;
+3. lee la frecuencia (`API_GetSclkFrequency`), la temperatura y el ventilador;
+4. pone el ventilador manual al 50 % durante 3 s y lo devuelve al automático.
+
+Pasa si llegó a todos los niveles, el ventilador obedeció y la temperatura es razonable.
+Antes de encender queda la marca `gfx-L: EMPEZADA` en disco: si la máquina se cuelga ahí,
+`revisar-linux.sh` lo cuenta como falla.
+
+**Sin probar todavía en hardware.**
+
 ## Pendiente
 
-Integrar el control de potencia en un driver que pueda cambiar estados en hardware.
-Las comparaciones actuales verifican tablas y voltajes; no prueban transiciones DPM,
-protecciones térmicas ni estabilidad bajo carga.
+- Correr `gfx-L` en el live.
+- DIDT y AVFS.
+- La prueba de 1 h con carga: requiere un anillo GFX con trabajo continuo además del DPM.
