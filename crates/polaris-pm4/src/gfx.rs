@@ -121,12 +121,33 @@ pub const fn packet3_compute(op: u8, count: u32) -> u32 {
     packet3(op, count) | 2
 }
 
-/// Primer intento de dispatch gfx803 por el anillo GFX0. Usa una sola wave y un
-/// shader sin scratch ni LDS que toma la dirección de salida en SGPR0/1 y escribe
-/// una firma. Los valores de recursos corresponden al código ISA en
-/// `polaris-linux/src/shaders/probe-gfx803.s` (8 SGPRs, 3 VGPRs).
+/// `SURFACE_SYNC` de `gfx_v8_0_emit_mem_sync`: invalida I$/K$ y TC antes de un dispatch.
+pub fn mem_sync(s: &mut Stream) -> Result<(), Full> {
+    const TC_WB: u32 = 1 << 18;
+    const TCL1: u32 = 1 << 22;
+    const TC: u32 = 1 << 23;
+    const SH_KCACHE: u32 = 1 << 27;
+    const SH_ICACHE: u32 = 1 << 29;
+    s.emit(&[
+        packet3(0x43, 3),
+        TCL1 | TC | SH_KCACHE | SH_ICACHE | TC_WB,
+        0xffff_ffff,
+        0,
+        0xa,
+    ])
+}
+
+/// Un dispatch gfx803 de un hilo por el anillo GFX0, como `amdgpu_dispatch_test` de
+/// libdrm. El shader toma la dirección de salida en SGPR0/1. Con `cu_mask`, escribe
+/// antes `COMPUTE_STATIC_THREAD_MGMT_SE0..3` (Mesa siempre lo hace; el valor tras el
+/// reset no está confirmado). La sincronización de cachés ([`mem_sync`]) va aparte.
 /// `code` está alineado a 256 B y `out` a 4 B, ambos son direcciones MC de VRAM.
-pub fn dispatch_gfx803_probe(s: &mut Stream, code: u64, out: u64) -> Result<(), Full> {
+pub fn dispatch_gfx803(
+    s: &mut Stream,
+    code: u64,
+    out: u64,
+    cu_mask: Option<u32>,
+) -> Result<(), Full> {
     debug_assert!(code.is_multiple_of(256) && out.is_multiple_of(4));
     let sh = |reg: u32, values: &[u32], s: &mut Stream| {
         let mut words = [0u32; 5];
@@ -142,6 +163,10 @@ pub fn dispatch_gfx803_probe(s: &mut Stream, code: u64, out: u64) -> Result<(), 
         packet3(0x12, 0),
         0,
     ])?;
+    if let Some(mask) = cu_mask {
+        sh(0x2e16, &[mask, mask], s)?;
+        sh(0x2e19, &[mask, mask], s)?;
+    }
     sh(0x2e0c, &[(code >> 8) as u32, (code >> 40) as u32], s)?;
     sh(0x2e12, &[0x002c_0040, 0x0000_0004], s)?;
     sh(0x2e18, &[0], s)?;
@@ -215,12 +240,35 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_with_cu_mask_enables_all_cus_and_syncs_caches() {
+        let mut buf = [0u32; 96];
+        let mut s = Stream::new(&mut buf);
+        mem_sync(&mut s).unwrap();
+        dispatch_gfx803(&mut s, 0xf4_0900_0000, 0xf4_0901_0000, Some(0xffff_ffff)).unwrap();
+        let d = s.as_slice();
+        let sync = d
+            .iter()
+            .position(|&w| w == 0xc003_4300)
+            .expect("SURFACE_SYNC");
+        assert_eq!(d[sync + 1], 0x28c4_0000);
+        let se0 = d
+            .windows(4)
+            .position(|w| w == [0xc002_7602, 0x216, 0xffff_ffff, 0xffff_ffff])
+            .expect("SE0/SE1");
+        assert!(d
+            .windows(4)
+            .any(|w| w == [0xc002_7602, 0x219, 0xffff_ffff, 0xffff_ffff]));
+        let go = d.iter().position(|&w| w == 0xc003_1502).unwrap();
+        assert!(sync < se0 && se0 < go);
+    }
+
+    #[test]
     fn dispatch_one_gfx803_wave_from_vram() {
         let mut buf = [0u32; 64];
         let mut s = Stream::new(&mut buf);
         let code = 0xf4_0900_0000;
         let out = 0xf4_0900_1000;
-        dispatch_gfx803_probe(&mut s, code, out).unwrap();
+        dispatch_gfx803(&mut s, code, out, None).unwrap();
         let d = s.as_slice();
         assert_eq!(
             &d[..5],

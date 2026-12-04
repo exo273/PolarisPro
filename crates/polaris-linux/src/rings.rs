@@ -669,91 +669,231 @@ pub fn gfx_ring_test_with(
 /// Índice de doorbell de GFX0 (`AMDGPU_DOORBELL_GFX_RING0`).
 pub const DOORBELL_GFX0: u32 = 0x20;
 
-/// Shader gfx803 ensamblado con LLVM 20 (`shaders/probe-gfx803.s`), 32 bytes.
+/// Shaders gfx803 ensamblados con LLVM 20 (`shaders/probe-gfx803*.s`). Cada uno
+/// recibe la dirección MC de salida en SGPR0/1 y escribe su propia firma.
 pub const SHADER_PROBE: &[u8; 32] = include_bytes!("shaders/probe-gfx803.bin");
+pub const SHADER_PROBE_MUBUF: &[u8; 36] = include_bytes!("shaders/probe-gfx803-mubuf.bin");
+pub const SHADER_PROBE_SMEM: &[u8; 32] = include_bytes!("shaders/probe-gfx803-smem.bin");
 pub const SHADER_SIGNATURE: u32 = 0x4b49_5100;
+pub const SHADER_SIGNATURE_MUBUF: u32 = 0x4b49_5101;
+pub const SHADER_SIGNATURE_SMEM: u32 = 0x4b49_5102;
+const SHADER_GUARD: u32 = 0xcafe_dead;
+/// Dwords del anillo para cada variante (8 por anillo de 4 KiB).
+const SHADER_SLOT_DW: u32 = 128;
+
+/// `SH_MEM_CONFIG` de VMID 0 en `gfx_v8_0_constants_init`: MTYPE UC, sin alinear.
+pub const SH_MEM_CONFIG_VMID0: u32 = (3 << 5) | (3 << 8) | (3 << 3);
+/// `SH_STATIC_MEM_CONFIG`: SWIZZLE_ENABLE 1, ELEMENT_SIZE 1, INDEX_STRIDE 3.
+pub const SH_STATIC_MEM_CONFIG_AMDGPU: u32 = 1 | (1 << 1) | (3 << 3);
+
+/// Una variante de la escalera de la etapa N. Cada una añade algo a la anterior.
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderVariant {
+    pub name: &'static str,
+    pub code: &'static [u8],
+    pub signature: u32,
+    /// `SURFACE_SYNC` (I$, K$, TC) antes del dispatch.
+    pub mem_sync: bool,
+    /// Escribe `COMPUTE_STATIC_THREAD_MGMT_SE0..3` en el anillo.
+    pub cu_mask: Option<u32>,
+    /// Programa por MMIO `SH_MEM_*` de VMID 0 como `gfx_v8_0_constants_init`.
+    pub sh_mem: bool,
+}
+
+/// Escalera de la etapa N: la base que falló en hardware y luego cada candidato.
+pub const SHADER_LADDER: [ShaderVariant; 5] = [
+    ShaderVariant {
+        name: "N1 flat",
+        code: SHADER_PROBE,
+        signature: SHADER_SIGNATURE,
+        mem_sync: false,
+        cu_mask: None,
+        sh_mem: false,
+    },
+    ShaderVariant {
+        name: "N2 flat+cu+sync",
+        code: SHADER_PROBE,
+        signature: SHADER_SIGNATURE,
+        mem_sync: true,
+        cu_mask: Some(0xffff_ffff),
+        sh_mem: false,
+    },
+    ShaderVariant {
+        name: "N3 flat+cu+sync+shmem",
+        code: SHADER_PROBE,
+        signature: SHADER_SIGNATURE,
+        mem_sync: true,
+        cu_mask: Some(0xffff_ffff),
+        sh_mem: true,
+    },
+    ShaderVariant {
+        name: "N4 mubuf",
+        code: SHADER_PROBE_MUBUF,
+        signature: SHADER_SIGNATURE_MUBUF,
+        mem_sync: true,
+        cu_mask: Some(0xffff_ffff),
+        sh_mem: true,
+    },
+    ShaderVariant {
+        name: "N5 smem",
+        code: SHADER_PROBE_SMEM,
+        signature: SHADER_SIGNATURE_SMEM,
+        mem_sync: true,
+        cu_mask: Some(0xffff_ffff),
+        sh_mem: true,
+    },
+];
 
 #[derive(Clone, Debug, Default)]
-pub struct ShaderProof {
-    pub ring: RingResult,
+pub struct VariantResult {
+    pub name: &'static str,
+    pub fence: bool,
     pub signature: u32,
+    pub expected: u32,
     pub guard: u32,
     pub rptr: u32,
-    pub wptr: u32,
+    pub published: u32,
 }
-impl ShaderProof {
+impl VariantResult {
     pub fn passed(&self) -> bool {
-        self.ring.passed
-            && self.signature == SHADER_SIGNATURE
-            && self.guard == 0xcafe_dead
-            && self.rptr == self.wptr
-            && self.rptr == 256
+        self.fence
+            && self.signature == self.expected
+            && self.guard == SHADER_GUARD
+            && self.rptr == self.published
     }
 }
 
-/// Primero prueba un único hilo de shader gfx803 y su escritura en VRAM, no solo PM4.
-/// Requiere el BAR2 de GFX0; aún no se ha comprobado el despacho en hardware.
-/// El doorbell es necesario tras H porque el WPTR por MMIO deja de funcionar.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderProof {
+    pub variants: Vec<VariantResult>,
+}
+impl ShaderProof {
+    /// La primera variante que ejecutó su shader (firma, guarda, fence y RPTR).
+    pub fn first_pass(&self) -> Option<&VariantResult> {
+        self.variants.iter().find(|v| v.passed())
+    }
+    pub fn passed(&self) -> bool {
+        self.first_pass().is_some()
+    }
+    /// Línea corta por variante para el resumen: `N1 flat=no N2 ...=OK`.
+    pub fn brief(&self) -> String {
+        self.variants
+            .iter()
+            .map(|v| {
+                let r = if v.passed() {
+                    "OK"
+                } else if !v.fence {
+                    "sin-fence"
+                } else {
+                    "sin-firma"
+                };
+                format!("{}={r}", v.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn shader_diag(c: &mut dyn Card, log: &mut String, when: &str) {
+    use gfx_8_0::mm as g;
+    let mut regs = vec![
+        (
+            "COMPUTE_STATIC_THREAD_MGMT_SE0",
+            g::COMPUTE_STATIC_THREAD_MGMT_SE0,
+        ),
+        (
+            "COMPUTE_STATIC_THREAD_MGMT_SE1",
+            g::COMPUTE_STATIC_THREAD_MGMT_SE1,
+        ),
+        (
+            "COMPUTE_STATIC_THREAD_MGMT_SE2",
+            g::COMPUTE_STATIC_THREAD_MGMT_SE2,
+        ),
+        (
+            "COMPUTE_STATIC_THREAD_MGMT_SE3",
+            g::COMPUTE_STATIC_THREAD_MGMT_SE3,
+        ),
+        ("COMPUTE_PGM_LO", g::COMPUTE_PGM_LO),
+        ("COMPUTE_PGM_RSRC1", g::COMPUTE_PGM_RSRC1),
+        ("COMPUTE_PGM_RSRC2", g::COMPUTE_PGM_RSRC2),
+        ("COMPUTE_USER_DATA_0", g::COMPUTE_USER_DATA_0),
+        ("SH_MEM_CONFIG", g::SH_MEM_CONFIG),
+        ("SH_MEM_BASES", g::SH_MEM_BASES),
+        ("SH_STATIC_MEM_CONFIG", g::SH_STATIC_MEM_CONFIG),
+        ("SPI_CONFIG_CNTL", g::SPI_CONFIG_CNTL),
+        ("CP_STAT", g::CP_STAT),
+        ("CP_CPC_STATUS", g::CP_CPC_STATUS),
+        ("GRBM_STATUS", g::GRBM_STATUS),
+        ("GRBM_STATUS_SE0", g::GRBM_STATUS_SE0),
+        ("GRBM_STATUS_SE1", g::GRBM_STATUS_SE1),
+        ("GRBM_STATUS_SE2", g::GRBM_STATUS_SE2),
+        ("GRBM_STATUS_SE3", g::GRBM_STATUS_SE3),
+    ];
+    regs.push((
+        "VM_CONTEXT0_PROTECTION_FAULT_STATUS",
+        gmc_8_1::mm::VM_CONTEXT0_PROTECTION_FAULT_STATUS,
+    ));
+    for (name, reg) in regs {
+        let _ = writeln!(log, "  {when} {name:<36} {:#010x}", c.reg_read(reg));
+    }
+}
+
+/// CU activos por SE/SH (`gfx_v8_0_get_cu_active_bitmap`), para el registro.
+fn shader_cu_map(c: &mut dyn Card, log: &mut String) {
+    use gfx_8_0::{fields::GRBM_GFX_INDEX as gi, mm as g};
+    for se in 0..4 {
+        let sel = gi::INSTANCE_BROADCAST_WRITES.set(gi::SE_INDEX.set(0, se), 1);
+        c.reg_write(g::GRBM_GFX_INDEX, sel);
+        let cc = c.reg_read(g::CC_GC_SHADER_ARRAY_CONFIG);
+        let user = c.reg_read(g::GC_USER_SHADER_ARRAY_CONFIG);
+        let active = !((cc | user) >> 16) & 0xffff;
+        let _ = writeln!(
+            log,
+            "  SE{se}: CC_GC_SHADER_ARRAY_CONFIG {cc:#010x} GC_USER {user:#010x} CU activos {active:#06x}"
+        );
+    }
+    c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
+}
+
+/// Etapa N: lanza un hilo gfx803 por cada variante de `variants` y comprueba que el
+/// shader (no solo el CP) escribió. Cada variante usa su propio tramo de
+/// `SHADER_SLOT_DW` dwords en el anillo; el WPTR avanza sin reiniciar el anillo,
+/// porque tras H el CP ignora los WPTR por MMIO. Requiere el BAR2 de GFX0.
 pub fn gfx_shader_probe(
     c: &mut dyn Card,
     l: &RingLayout,
     doorbell: &dyn crate::doorbell::DoorbellBar,
     code_off: u64,
+    variants: &[ShaderVariant],
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> ShaderProof {
     use gfx_8_0::{fields as f, mm as g};
     let mut proof = ShaderProof::default();
+    let ring_dw = (RING_BYTES / 4) as u32;
     if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4
         || !code_off.is_multiple_of(256)
         || code_off < l.end
+        || variants.len() as u32 * SHADER_SLOT_DW >= ring_dw
     {
-        let _ = writeln!(log, "shader: BAR2/código inválido");
+        let _ = writeln!(log, "shader: BAR2/código/variantes inválido");
         return proof;
     }
-    let out_off = code_off + PAGE;
-    let mut vram = Vram::new();
     if c.reg_read(g::RLC_CNTL) & 1 == 0 {
         let _ = writeln!(log, "shader: RLC no activo");
         return proof;
     }
-    step("shader: escribir ISA gfx803 y guardas en VRAM");
-    vram.write_bytes(c, code_off, SHADER_PROBE);
-    vram.write32(c, out_off, 0xcafe_dead);
-    vram.write32(c, out_off + 4, 0xcafe_dead);
+    let mut vram = Vram::new();
+    shader_cu_map(c, log);
+    shader_diag(c, log, "antes");
+
+    step("shader: anillo GFX nuevo con doorbell");
+    let nops = vec![gfx::RING_NOP; ring_dw as usize];
+    let bytes: Vec<u8> = nops.iter().flat_map(|w| w.to_le_bytes()).collect();
+    vram.write_bytes(c, l.gfx_ring, &bytes);
     vram.write32(c, l.wb + WB_FENCE_GFX, 0);
-    // Configurar un nuevo anillo de 4 KiB con el doorbell, tras H.
-    let ring_dw = (RING_BYTES / 4) as usize;
-    let mut buf = vec![gfx::RING_NOP; 256];
-    let mut s = Stream::new(&mut buf);
-    if gfx::dispatch_gfx803_probe(&mut s, l.mc(code_off), l.mc(out_off)).is_err()
-        || gfx::fence_gfx(
-            &mut s,
-            l.mc(l.wb + WB_FENCE_GFX),
-            0x51,
-            gfx::FenceFlags::default(),
-        )
-        .is_err()
-    {
-        return proof;
-    }
-    let nops = vec![gfx::RING_NOP; ring_dw];
-    vram.write_bytes(
-        c,
-        l.gfx_ring,
-        &nops
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>(),
-    );
-    vram.write_bytes(
-        c,
-        l.gfx_ring,
-        &buf.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
-    );
-    step("shader: programar CP/VMID0 y publicar WPTR por doorbell");
     cp_gfx_enable(c, false);
-    let bufsz = (ring_dw as u32 / 2).trailing_zeros();
+    let bufsz = (ring_dw / 2).trailing_zeros();
     let mut cntl = f::CP_RB0_CNTL::RB_BUFSZ.set(0, bufsz);
     cntl = f::CP_RB0_CNTL::RB_BLKSZ.set(cntl, bufsz - 2);
     cntl = f::CP_RB0_CNTL::MTYPE.set(cntl, 3);
@@ -763,9 +903,9 @@ pub fn gfx_shader_probe(
     c.reg_write(g::CP_RB0_CNTL, cntl);
     c.reg_write(g::CP_RB0_CNTL, cntl | f::CP_RB0_CNTL::RB_RPTR_WR_ENA.mask);
     c.reg_write(g::CP_RB0_WPTR, 0);
-    let rptr = l.mc(l.wb + WB_GFX_RPTR);
-    c.reg_write(g::CP_RB0_RPTR_ADDR, rptr as u32);
-    c.reg_write(g::CP_RB0_RPTR_ADDR_HI, (rptr >> 32) as u32 & 0xff);
+    let rptr_wb = l.mc(l.wb + WB_GFX_RPTR);
+    c.reg_write(g::CP_RB0_RPTR_ADDR, rptr_wb as u32);
+    c.reg_write(g::CP_RB0_RPTR_ADDR_HI, (rptr_wb >> 32) as u32 & 0xff);
     c.delay_us(1000);
     c.reg_write(g::CP_RB0_CNTL, cntl);
     let ring = l.mc(l.gfx_ring) >> 8;
@@ -786,38 +926,82 @@ pub fn gfx_shader_probe(
     c.reg_write(g::CP_MAX_CONTEXT, 7);
     c.reg_write(g::CP_ENDIAN_SWAP, 0);
     c.reg_write(g::CP_DEVICE_ID, 1);
-    flush_hdp(c);
     cp_gfx_enable(c, true);
-    doorbell.write32(DOORBELL_GFX0 as usize * 4, 256);
-    let waited = wait_for(c, TIMEOUT_US, |c| {
+    let start_rptr = c.reg_read(g::CP_RB0_RPTR);
+    let _ = writeln!(log, "shader: RPTR inicial {start_rptr}");
+
+    for (k, v) in variants.iter().enumerate() {
+        let k = k as u32;
+        let code = code_off + u64::from(k) * 2 * PAGE;
+        let out = code + PAGE;
+        let seq = 0x51 + k;
+        let _ = writeln!(log, "\n-- {} (EMPEZADA)", v.name);
+        step(&format!("shader: {} EMPEZADA", v.name));
+        if v.sh_mem {
+            // gfx_v8_0_constants_init, VMID 0 (SRBM_GFX_CNTL ya en 0).
+            c.reg_write(oss_3_0::mm::SRBM_GFX_CNTL, 0);
+            c.reg_write(g::SH_MEM_CONFIG, SH_MEM_CONFIG_VMID0);
+            c.reg_write(g::SH_MEM_BASES, 0);
+            c.reg_write(g::SH_MEM_APE1_BASE, 1);
+            c.reg_write(g::SH_MEM_APE1_LIMIT, 0);
+            c.reg_write(g::SH_STATIC_MEM_CONFIG, SH_STATIC_MEM_CONFIG_AMDGPU);
+        }
+        vram.write_bytes(c, code, v.code);
+        vram.write32(c, out, SHADER_GUARD);
+        vram.write32(c, out + 4, SHADER_GUARD);
+        let mut buf = vec![gfx::RING_NOP; SHADER_SLOT_DW as usize];
+        let mut s = Stream::new(&mut buf);
+        let built = (!v.mem_sync || gfx::mem_sync(&mut s).is_ok())
+            && gfx::dispatch_gfx803(&mut s, l.mc(code), l.mc(out), v.cu_mask).is_ok()
+            && gfx::fence_gfx(
+                &mut s,
+                l.mc(l.wb + WB_FENCE_GFX),
+                u64::from(seq),
+                gfx::FenceFlags::default(),
+            )
+            .is_ok();
+        if !built {
+            let _ = writeln!(log, "  paquetes no caben en {SHADER_SLOT_DW} dwords");
+            return proof;
+        }
+        let slot = (start_rptr + k * SHADER_SLOT_DW) % ring_dw;
+        let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_le_bytes()).collect();
+        vram.write_bytes(c, l.gfx_ring + u64::from(slot) * 4, &bytes);
+        flush_hdp(c);
+        let published = (slot + SHADER_SLOT_DW) % ring_dw;
+        doorbell.write32(DOORBELL_GFX0 as usize * 4, published);
+        let waited = wait_for(c, TIMEOUT_US, |c| {
+            invalidate_hdp(c);
+            Vram::new().read32(c, l.wb + WB_FENCE_GFX) == seq
+        });
         invalidate_hdp(c);
-        Vram::new().read32(c, l.wb + WB_FENCE_GFX) == 0x51
-    });
-    invalidate_hdp(c);
-    proof.signature = vram.read32(c, out_off);
-    proof.guard = vram.read32(c, out_off + 4);
-    proof.rptr = c.reg_read(g::CP_RB0_RPTR);
-    proof.wptr = c.reg_read(g::CP_RB0_WPTR);
-    proof.ring = RingResult {
-        passed: waited.is_some(),
-        waited_us: waited,
-        seen: vram.read32(c, l.wb + WB_FENCE_GFX),
-        regs: Vec::new(),
-    };
-    let _ = writeln!(
-        log,
-        "shader: fence {:#x}, firma {:#x}, guarda {:#x}, RPTR {} WPTR {}",
-        proof.ring.seen, proof.signature, proof.guard, proof.rptr, proof.wptr
-    );
-    for (name, reg) in [
-        ("CP_STAT", g::CP_STAT),
-        ("GRBM_STATUS", g::GRBM_STATUS),
-        (
-            "VM_CONTEXT0_PROTECTION_FAULT_STATUS",
-            polaris_regs::gmc_8_1::mm::VM_CONTEXT0_PROTECTION_FAULT_STATUS,
-        ),
-    ] {
-        let _ = writeln!(log, "shader: {name} {:#010x}", c.reg_read(reg));
+        let r = VariantResult {
+            name: v.name,
+            fence: waited.is_some(),
+            signature: vram.read32(c, out),
+            expected: v.signature,
+            guard: vram.read32(c, out + 4),
+            rptr: c.reg_read(g::CP_RB0_RPTR),
+            published,
+        };
+        let _ = writeln!(
+            log,
+            "  fence {:#x} (esperado {seq:#x}), firma {:#x} (esperada {:#x}), guarda {:#x}, RPTR {} WPTR {}: {}",
+            vram.read32(c, l.wb + WB_FENCE_GFX),
+            r.signature,
+            r.expected,
+            r.guard,
+            r.rptr,
+            published,
+            if r.passed() { "OK" } else { "FALLA" }
+        );
+        shader_diag(c, log, "después");
+        let stalled = !r.fence;
+        proof.variants.push(r);
+        if stalled {
+            let _ = writeln!(log, "  sin fence: no se lanzan más variantes");
+            break;
+        }
     }
     cp_gfx_enable(c, false);
     rmw(c, g::CP_RB_DOORBELL_CONTROL, |v| {
@@ -1560,21 +1744,82 @@ mod tests {
         assert_eq!(g.reg(gfx_8_0::mm::CP_RB_DOORBELL_RANGE_UPPER), 0);
     }
 
-    /// Lo que hace `polaris-post`: MMIO (I) antes que doorbell (H).
-    #[test]
-    fn shader_probe_rejects_fence_without_shader_signature() {
+    fn shader_fake() -> (FakeGpu, RingLayout) {
         let mut g = FakeGpu::new();
         g.regs.insert(gfx_8_0::mm::RLC_CNTL, 1);
-        let l = RingLayout::new(0x800_0000, MC_BASE);
+        (g, RingLayout::new(0x800_0000, MC_BASE))
+    }
+
+    /// Lo que pasó en la RX 580 (`20261204-220700`): fence y RPTR bien, sin firma,
+    /// porque sin máscara de CU ningún CU acepta la wave (hipótesis modelada).
+    #[test]
+    fn baseline_without_cu_mask_reproduces_hardware_fence_without_signature() {
+        let (mut g, l) = shader_fake();
         let db = g.doorbells();
         let mut log = String::new();
-        let mut proof = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &mut log, &mut |_| {});
-        assert!(proof.passed());
-        proof.signature = 0xcafe_dead;
-        assert!(!proof.passed());
-        proof.signature = SHADER_SIGNATURE;
-        proof.guard = 0;
-        assert!(!proof.passed());
+        let p = gfx_shader_probe(
+            &mut g,
+            &l,
+            &db,
+            0x900_0000,
+            &SHADER_LADDER[..1],
+            &mut log,
+            &mut |_| {},
+        );
+        let v = &p.variants[0];
+        assert!(v.fence, "{log}");
+        assert_eq!(v.rptr, v.published, "{log}");
+        assert_eq!(v.signature, SHADER_GUARD, "{log}");
+        assert!(!p.passed());
+        assert_eq!(p.brief(), "N1 flat=sin-firma");
+    }
+
+    #[test]
+    fn ladder_reports_each_variant_and_first_that_runs() {
+        let (mut g, l) = shader_fake();
+        let db = g.doorbells();
+        let mut log = String::new();
+        let p = gfx_shader_probe(
+            &mut g,
+            &l,
+            &db,
+            0x900_0000,
+            &SHADER_LADDER,
+            &mut log,
+            &mut |_| {},
+        );
+        assert_eq!(p.variants.len(), 5, "{log}");
+        assert_eq!(p.first_pass().unwrap().name, "N2 flat+cu+sync", "{log}");
+        assert!(p.variants[3].passed() && p.variants[4].passed(), "{log}");
+        assert_eq!(p.variants[4].signature, SHADER_SIGNATURE_SMEM);
+        assert_eq!(g.reg(gfx_8_0::mm::SH_MEM_CONFIG), SH_MEM_CONFIG_VMID0);
+        assert!(log.contains("CU activos"), "{log}");
+        assert!(
+            log.contains("después COMPUTE_STATIC_THREAD_MGMT_SE0"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn shader_probe_rejects_fence_without_shader_signature() {
+        let mut v = VariantResult {
+            name: "x",
+            fence: true,
+            signature: SHADER_SIGNATURE,
+            expected: SHADER_SIGNATURE,
+            guard: SHADER_GUARD,
+            rptr: 128,
+            published: 128,
+        };
+        assert!(v.passed());
+        v.signature = SHADER_GUARD;
+        assert!(!v.passed());
+        v.signature = SHADER_SIGNATURE;
+        v.guard = 0;
+        assert!(!v.passed());
+        v.guard = SHADER_GUARD;
+        v.rptr = 0;
+        assert!(!v.passed());
     }
 
     #[test]
@@ -1583,23 +1828,36 @@ mod tests {
         let l = RingLayout::new(0x800_0000, MC_BASE);
         let db = g.doorbells();
         let mut log = String::new();
-        let p = gfx_shader_probe(&mut g, &l, &db, l.end - 256, &mut log, &mut |_| {});
+        let p = gfx_shader_probe(
+            &mut g,
+            &l,
+            &db,
+            l.end - 256,
+            &SHADER_LADDER,
+            &mut log,
+            &mut |_| {},
+        );
         assert!(!p.passed());
         assert!(g.vram.is_empty());
     }
 
     #[test]
-    fn fake_distinguishes_shader_execution_from_pm4_fence() {
-        let mut g = FakeGpu::new();
-        g.regs.insert(gfx_8_0::mm::RLC_CNTL, 1);
-        let l = RingLayout::new(0x800_0000, MC_BASE);
+    fn stalled_variant_stops_the_ladder() {
+        let (mut g, l) = shader_fake();
+        g.engines_run = false;
         let db = g.doorbells();
         let mut log = String::new();
-        let proof = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &mut log, &mut |_| {});
-        assert!(proof.ring.passed, "PM4/fence: {log}");
-        assert_eq!(proof.signature, 0x4b49_5100, "shader no escribió: {log}");
-        assert_eq!(proof.guard, 0xcafe_dead, "shader salió del destino: {log}");
-        assert!(proof.passed(), "{log}");
+        let p = gfx_shader_probe(
+            &mut g,
+            &l,
+            &db,
+            0x900_0000,
+            &SHADER_LADDER,
+            &mut log,
+            &mut |_| {},
+        );
+        assert_eq!(p.variants.len(), 1, "{log}");
+        assert_eq!(p.brief(), "N1 flat=sin-fence");
     }
 
     #[test]

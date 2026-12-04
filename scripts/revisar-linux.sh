@@ -115,7 +115,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   fi
   # Fase 3.6: A-G (microcódigos, anillos, fences, IH, MSI); H-K: doorbells, clear
   # state, KIQ y GART; L (fase 4): DPM/ventilador; M (--carga): 1 h de DMA con DPM;
-  # N (--shader-probe): un hilo gfx803 con firma y fence.
+  # N (--shader-probe): escalera N1-N5 de shaders gfx803 (firma, guarda y fence).
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
