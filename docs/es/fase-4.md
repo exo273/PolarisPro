@@ -239,10 +239,32 @@ Pasa si llegó a todos los niveles, el ventilador obedeció y la temperatura es 
 Antes de encender queda la marca `gfx-L: EMPEZADA` en disco: si la máquina se cuelga ahí,
 `revisar-linux.sh` lo cuenta como falla.
 
-**Sin probar todavía en hardware.**
+### Resultado en hardware (corrida `20261204-184116`)
+
+`gfx-L: OK`, 11/11 etapas de 3.x más L, `0 comparación(es) con diferencias`.
+
+- Tabla releída del SMC: 0 bytes distintos. Todos los mensajes respondieron 0x1, salvo
+  `DisableEDCController` (0xfe, "comando desconocido" para este firmware; amdgpu ignora
+  esa respuesta igual).
+- `FEATURE_STATUS` 0xe003: DPM de sclk y mclk encendidos.
+- 16 cambios de sclk (0→7→0) y 6 de mclk (0→2→0): el índice del SMC llegó al instante en
+  todos. La memoria midió 300, 1000 y 2000 MHz, justo los niveles.
+- El ventilador obedeció: manual al 50 % dio PWM 126 y 2134 RPM; al volver a
+  automático, PWM 51 y 1413 RPM. Temperatura 32-33 °C.
+
+Lo que falta mirar: el sclk medido (`API_GetSclkFrequency`) fue subiendo despacio de
+629 a 782 MHz sin seguir al nivel forzado, mientras el índice sí cambiaba. Ese mensaje da
+un promedio. Con la GPU ociosa y deep sleep, puede que el reloj real no suba hasta que
+haya trabajo. La próxima corrida espera hasta 2 s a que el valor medido llegue a ±3 %
+del nivel, y cuenta como falla el nivel que no llegue.
+
+En H, el control GFX por MMIO después de los doorbells falló: `CP_RB_DOORBELL_CONTROL`
+quedó en 0x80000080 (`DOORBELL_HIT` en 1) y el WPTR escrito se releyó 0. El camino MMIO
+ahora limpia `DOORBELL_HIT` también; el fake modela ese comportamiento y la prueba
+`mmio_ring_clears_doorbell_range_left_by_a_doorbell_test` falla sin el arreglo.
 
 ## Pendiente
 
-- Correr `gfx-L` en el live.
+- Confirmar que el sclk medido sigue al nivel forzado (corrida siguiente).
 - DIDT y AVFS.
 - La prueba de 1 h con carga: requiere un anillo GFX con trabajo continuo además del DPM.

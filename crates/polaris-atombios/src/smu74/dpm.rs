@@ -398,6 +398,9 @@ pub struct DpmTables {
     /// aplica el estado de rendimiento; aquí se activan todos).
     pub sclk_levels: u8,
     pub mclk_levels: u8,
+    /// Relojes de cada nivel (10 kHz).
+    pub sclk_clocks: [u32; 8],
+    pub mclk_clocks: [u32; 4],
     pub ulv: bool,
     pub avfs: Option<Avfs>,
     pub leakage: [Leakage; 8],
@@ -894,6 +897,8 @@ pub fn build(
         fan: fan_table(&pp, &sys.fan)?,
         sclk_levels: sclk.len() as u8,
         mclk_levels: mclk.len() as u8,
+        sclk_clocks: core::array::from_fn(|i| sclk.get(i).copied().unwrap_or(0)),
+        mclk_clocks: core::array::from_fn(|i| mclk.get(i).copied().unwrap_or(0)),
         ulv: ulv_state.is_some(),
         avfs: avfs_out,
         leakage,

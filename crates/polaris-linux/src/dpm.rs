@@ -596,6 +596,34 @@ pub fn force_level(
     })
 }
 
+/// Espera a que el reloj medido (`API_GetSclkFrequency` / `GetMclkFrequency`) quede a
+/// menos de `tol_pct` % de `target` (10 kHz). Esos mensajes dan un promedio que tarda
+/// cientos de ms en asentarse (corrida `20261204-184116`), así que se sondea cada 20 ms.
+/// Devuelve el último estado y los ms esperados si llegó.
+pub fn settle(
+    c: &mut dyn Card,
+    h: &Header,
+    xclk: u32,
+    mclk: bool,
+    target: u32,
+    tol_pct: u32,
+    timeout_ms: u32,
+) -> (Status, Option<u32>) {
+    let mut waited = 0;
+    loop {
+        let s = status(c, h, xclk);
+        let got = if mclk { s.mclk } else { s.sclk };
+        if got.abs_diff(target) * 100 <= target * tol_pct {
+            return (s, Some(waited));
+        }
+        if waited >= timeout_ms {
+            return (s, None);
+        }
+        c.delay_us(20_000);
+        waited += 20;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +668,17 @@ mod tests {
             f::TARGET_AND_CURRENT_PROFILE_INDEX::CURR_MCLK_INDEX.get(idx),
             2
         );
+    }
+
+    #[test]
+    fn settle_waits_for_measured_clock() {
+        let mut g = FakeGpu::new();
+        let h = Header::default();
+        g.sclk_reply = 70_300;
+        let (s, w) = settle(&mut g, &h, 2500, false, 141_100, 3, 100);
+        assert_eq!((s.sclk, w), (70_300, None));
+        g.sclk_reply = 140_000;
+        assert_eq!(settle(&mut g, &h, 2500, false, 141_100, 3, 100).1, Some(0));
     }
 
     #[test]

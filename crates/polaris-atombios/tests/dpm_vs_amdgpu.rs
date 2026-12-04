@@ -188,6 +188,8 @@ fn dpm_table_matches_amdgpu() {
         "AVFS SclkOffset"
     );
     assert_eq!((t.sclk_levels, t.mclk_levels), (8, 3));
+    assert_eq!(t.sclk_clocks[7], 141_100);
+    assert_eq!(t.mclk_clocks[..3], [30_000, 100_000, 200_000]);
     assert!(t.ulv);
     assert_eq!(t.avfs.unwrap().vdroop_override(), 0b0101);
 }
