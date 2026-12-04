@@ -38,6 +38,8 @@ pub struct FakeGpu {
     pub sclk_reply: u32,
     smu_dram: u64,
     drv_dram: u64,
+    /// Una wave de bucle corriendo (PC), visible por `SQ_IND_INDEX` hasta `SQ_CMD`.
+    pub loop_wave: Option<u64>,
 }
 
 pub const MC_BASE: u64 = 0xF4_0000_0000;
@@ -276,9 +278,10 @@ impl FakeGpu {
                 }
             }
             if h >> 30 == 3 && op == 0x15 {
-                // Hipótesis de la corrida 20261204-220700: tras el reset la máscara
-                // de CU de cómputo vale 0 y ningún CU acepta la wave; el CP sigue.
-                let cus = self.reg(g::COMPUTE_STATIC_THREAD_MGMT_SE0);
+                // `20261204-224700`: con la máscara de CU ya en 0xffffffff, ninguna
+                // ruta (FLAT, MUBUF, SMEM) escribió. Hipótesis modelada: sin el golden
+                // de GFX (SQ_CONFIG y compañía) el SPI no lanza waves; el CP sigue.
+                let golden = self.reg(g::SQ_CONFIG) & 0x07f8_0000 == 0x0718_0000;
                 let code = (u64::from(self.reg(g::COMPUTE_PGM_LO))
                     | (u64::from(self.reg(g::COMPUTE_PGM_HI)) << 32))
                     << 8;
@@ -292,18 +295,26 @@ impl FakeGpu {
                     })
                 };
                 use crate::rings as r;
-                let signature = [
-                    (&r::SHADER_PROBE[..], r::SHADER_SIGNATURE),
-                    (&r::SHADER_PROBE_MUBUF[..], r::SHADER_SIGNATURE_MUBUF),
-                    (&r::SHADER_PROBE_SMEM[..], r::SHADER_SIGNATURE_SMEM),
-                ]
-                .into_iter()
-                .find(|(isa, _)| matches(self, isa))
-                .map(|(_, sig)| sig);
-                if let (Some(sig), true, true) = (signature, dw(self, rptr + 4) & 1 != 0, cus != 0)
-                {
-                    self.mc_write(out, sig);
+                let launch = dw(self, rptr + 4) & 1 != 0 && golden;
+                if launch && matches(self, &r::SHADER_PROBE_LOOP[..]) {
+                    self.loop_wave = Some(code);
+                } else if launch {
+                    let signature = [
+                        (&r::SHADER_PROBE[..], r::SHADER_SIGNATURE),
+                        (&r::SHADER_PROBE_MUBUF[..], r::SHADER_SIGNATURE_MUBUF),
+                        (&r::SHADER_PROBE_SMEM[..], r::SHADER_SIGNATURE_SMEM),
+                    ]
+                    .into_iter()
+                    .find(|(isa, _)| matches(self, isa))
+                    .map(|(_, sig)| sig);
+                    if let Some(sig) = signature {
+                        self.mc_write(out, sig);
+                    }
                 }
+            }
+            // CS_PARTIAL_FLUSH espera a que terminen las waves de cómputo.
+            if h >> 30 == 3 && op == 0x46 && self.loop_wave.is_some() {
+                break;
             }
             if h >> 30 == 3 && op == 0x79 {
                 let reg = dw(self, rptr + 1) + 0xc000;
@@ -430,6 +441,18 @@ impl Card for FakeGpu {
         if reg == bif_5_0::mm::MM_DATA {
             return self.vram.get(&self.vram_pos()).copied().unwrap_or(0);
         }
+        if reg == gfx_8_0::mm::SQ_IND_DATA {
+            // Una sola wave, en SE0/CU0/SIMD0/wave0.
+            let idx = self.reg(gfx_8_0::mm::SQ_IND_INDEX);
+            let sel = self.reg(gfx_8_0::mm::GRBM_GFX_INDEX);
+            let here = sel & 0x00ff_00ff == 0 && idx & 0x3f == 0;
+            return match (self.loop_wave, here, idx >> 16) {
+                (Some(_), true, 0x12) => 0x0001_0000,
+                (Some(pc), true, 0x18) => pc as u32,
+                (Some(pc), true, 0x19) => (pc >> 32) as u32,
+                _ => 0,
+            };
+        }
         if reg == smu_7_1_3::mm::SMC_IND_DATA_11 {
             let a = self.reg(smu_7_1_3::mm::SMC_IND_INDEX_11);
             return self.smc.get(&a).copied().unwrap_or(0);
@@ -474,6 +497,11 @@ impl Card for FakeGpu {
                 self.regs.insert(gfx_8_0::mm::CP_RB0_WPTR, 0);
             }
             r if r == gfx_8_0::mm::CP_RB0_WPTR => self.run_cp(),
+            // SQ_CMD CMD=3 (kill): la wave termina y el CP sigue tras el flush.
+            r if r == gfx_8_0::mm::SQ_CMD && value & 7 == 3 && self.loop_wave.is_some() => {
+                self.loop_wave = None;
+                self.run_cp();
+            }
             _ => {}
         }
     }

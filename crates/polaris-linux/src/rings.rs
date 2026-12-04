@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 
 use polaris_atombios::atom::Card;
 use polaris_pm4::{gfx, sdma, Stream};
-use polaris_regs::{gfx_8_0, gmc_8_1, oss_3_0};
+use polaris_regs::{dce_11_2, gfx_8_0, gmc_8_1, oss_3_0, smu_7_1_3};
 
 use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, PAGE, TIMEOUT_US};
 
@@ -670,10 +670,12 @@ pub fn gfx_ring_test_with(
 pub const DOORBELL_GFX0: u32 = 0x20;
 
 /// Shaders gfx803 ensamblados con LLVM 20 (`shaders/probe-gfx803*.s`). Cada uno
-/// recibe la dirección MC de salida en SGPR0/1 y escribe su propia firma.
+/// recibe la dirección MC de salida en SGPR0/1 y escribe su propia firma, salvo el
+/// bucle, que no termina y sirve para ver la wave por `SQ_IND_INDEX`.
 pub const SHADER_PROBE: &[u8; 32] = include_bytes!("shaders/probe-gfx803.bin");
 pub const SHADER_PROBE_MUBUF: &[u8; 36] = include_bytes!("shaders/probe-gfx803-mubuf.bin");
 pub const SHADER_PROBE_SMEM: &[u8; 32] = include_bytes!("shaders/probe-gfx803-smem.bin");
+pub const SHADER_PROBE_LOOP: &[u8; 8] = include_bytes!("shaders/probe-gfx803-loop.bin");
 pub const SHADER_SIGNATURE: u32 = 0x4b49_5100;
 pub const SHADER_SIGNATURE_MUBUF: u32 = 0x4b49_5101;
 pub const SHADER_SIGNATURE_SMEM: u32 = 0x4b49_5102;
@@ -686,21 +688,110 @@ pub const SH_MEM_CONFIG_VMID0: u32 = (3 << 5) | (3 << 8) | (3 << 3);
 /// `SH_STATIC_MEM_CONFIG`: SWIZZLE_ENABLE 1, ELEMENT_SIZE 1, INDEX_STRIDE 3.
 pub const SH_STATIC_MEM_CONFIG_AMDGPU: u32 = 1 | (1 << 1) | (3 << 3);
 
-/// Una variante de la escalera de la etapa N. Cada una añade algo a la anterior.
+/// `golden_settings_polaris10_a11` + `polaris10_golden_common_all` de `gfx_v8_0.c`
+/// (registro, and_mask, or_mask). En VI, con and_mask distinto de todo-unos,
+/// `tmp = (tmp & !and) | or`.
+pub const GFX_GOLDEN_POLARIS10: &[(u32, u32, u32)] = {
+    use gfx_8_0::mm as g;
+    &[
+        (gmc_8_1::mm::ATC_MISC_CG, 0x000c_0fc0, 0x000c_0200),
+        (g::CB_HW_CONTROL, 0x0001_f3cf, 0x0000_7208),
+        (g::CB_HW_CONTROL_2, 0x0f00_0000, 0x0f00_0000),
+        (g::CB_HW_CONTROL_3, 0x0000_01ff, 0x0000_0040),
+        (g::DB_DEBUG2, 0xf00f_ffff, 0x0000_0400),
+        (g::PA_SC_ENHANCE, 0xffff_ffff, 0x2000_0001),
+        (g::PA_SC_LINE_STIPPLE_STATE, 0x0000_ff0f, 0x0000_0000),
+        (g::PA_SC_RASTER_CONFIG, 0x3f3f_ffff, 0x1600_0012),
+        (g::PA_SC_RASTER_CONFIG_1, 0x0000_003f, 0x0000_002a),
+        (g::RLC_CGCG_CGLS_CTRL, 0x0000_0003, 0x0001_003c),
+        (g::RLC_CGCG_CGLS_CTRL_3D, 0xffff_ffff, 0x0001_003c),
+        (g::SQ_CONFIG, 0x07f8_0000, 0x0718_0000),
+        (g::TA_CNTL_AUX, 0x000f_000f, 0x000b_0000),
+        (g::TCC_CTRL, 0x0010_0000, 0xf31f_ff7f),
+        (g::TCP_ADDR_CONFIG, 0x0000_03ff, 0x0000_00f7),
+        (g::TCP_CHAN_STEER_HI, 0xffff_ffff, 0x0000_0000),
+        (g::VGT_RESET_DEBUG, 0x0000_0004, 0x0000_0004),
+        (g::GRBM_GFX_INDEX, 0xffff_ffff, 0xe000_0000),
+        (g::PA_SC_RASTER_CONFIG, 0xffff_ffff, 0x1600_0012),
+        (g::PA_SC_RASTER_CONFIG_1, 0xffff_ffff, 0x0000_002a),
+        (g::GB_ADDR_CONFIG, 0xffff_ffff, 0x2201_1003),
+        (g::SPI_RESOURCE_RESERVE_CU_0, 0xffff_ffff, 0x0000_0800),
+        (g::SPI_RESOURCE_RESERVE_CU_1, 0xffff_ffff, 0x0000_0800),
+        (g::SPI_RESOURCE_RESERVE_EN_CU_0, 0xffff_ffff, 0x00ff_7fbf),
+        (g::SPI_RESOURCE_RESERVE_EN_CU_1, 0xffff_ffff, 0x00ff_7faf),
+    ]
+};
+
+/// `gfx_v8_0_init_golden_registers` (Polaris10, sin el I2C de otras placas) y la
+/// parte de `gfx_v8_0_constants_init` que no depende de tiling ni de VMID 1-15:
+/// direcciones, SH_MEM de VMID 0, FIFO del SC y prioridad del SPI.
+pub fn gfx_golden_and_constants(c: &mut dyn Card, log: &mut String) {
+    use gfx_8_0::{fields as f, mm as g};
+    for &(reg, and, or) in GFX_GOLDEN_POLARIS10 {
+        let old = c.reg_read(reg);
+        let new = if and == u32::MAX {
+            or
+        } else {
+            (old & !and) | or
+        };
+        c.reg_write(reg, new);
+        let _ = writeln!(log, "  golden {reg:#06x}: {old:#010x} -> {new:#010x}");
+    }
+    // CG_ACLK_CNTL.ACLK_DIVIDER = 0x18 (por el SMC).
+    let aclk = crate::smu_load::smc_read(c, smu_7_1_3::ix::CG_ACLK_CNTL);
+    let new = (aclk & !0x7f) | 0x18;
+    crate::smu_load::smc_write(c, smu_7_1_3::ix::CG_ACLK_CNTL, new);
+    let _ = writeln!(log, "  CG_ACLK_CNTL {aclk:#010x} -> {new:#010x}");
+    rmw(c, g::GRBM_CNTL, |v| f::GRBM_CNTL::READ_TIMEOUT.set(v, 0xff));
+    for r in [
+        g::GB_ADDR_CONFIG,
+        oss_3_0::mm::HDP_ADDR_CONFIG,
+        dce_11_2::mm::DMIF_ADDR_CALC,
+    ] {
+        c.reg_write(r, 0x2201_1003);
+    }
+    c.reg_write(g::SH_STATIC_MEM_CONFIG, SH_STATIC_MEM_CONFIG_AMDGPU);
+    c.reg_write(oss_3_0::mm::SRBM_GFX_CNTL, 0);
+    c.reg_write(g::SH_MEM_CONFIG, SH_MEM_CONFIG_VMID0);
+    c.reg_write(g::SH_MEM_BASES, 0);
+    c.reg_write(g::SH_MEM_APE1_BASE, 1);
+    c.reg_write(g::SH_MEM_APE1_LIMIT, 0);
+    c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
+    // sc_prim_fifo_size_frontend 0x20, backend 0x100, hiz 0x30, earlyz 0x130.
+    let fifo = 0x20 | (0x100 << 6) | (0x30 << 15) | (0x130 << 23);
+    c.reg_write(g::PA_SC_FIFO_SIZE, fifo);
+    rmw(c, g::SPI_ARB_PRIORITY, |v| {
+        let v = f::SPI_ARB_PRIORITY::PIPE_ORDER_TS0.set(v, 2);
+        let v = f::SPI_ARB_PRIORITY::PIPE_ORDER_TS1.set(v, 2);
+        let v = f::SPI_ARB_PRIORITY::PIPE_ORDER_TS2.set(v, 2);
+        f::SPI_ARB_PRIORITY::PIPE_ORDER_TS3.set(v, 2)
+    });
+}
+
+/// Una variante de la etapa N.
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderVariant {
     pub name: &'static str,
     pub code: &'static [u8],
+    /// 0 en el bucle: no escribe nada.
     pub signature: u32,
     /// `SURFACE_SYNC` (I$, K$, TC) antes del dispatch.
     pub mem_sync: bool,
     /// Escribe `COMPUTE_STATIC_THREAD_MGMT_SE0..3` en el anillo.
     pub cu_mask: Option<u32>,
-    /// Programa por MMIO `SH_MEM_*` de VMID 0 como `gfx_v8_0_constants_init`.
-    pub sh_mem: bool,
+    /// Aplica antes [`gfx_golden_and_constants`] (una vez basta; es persistente).
+    pub golden: bool,
 }
 
-/// Escalera de la etapa N: la base que falló en hardware y luego cada candidato.
+impl ShaderVariant {
+    fn looping(&self) -> bool {
+        self.signature == 0
+    }
+}
+
+/// Escalera de la etapa N tras `20261204-224700` (máscara de CU, SURFACE_SYNC y
+/// SH_MEM no bastaron): control sin cambios, luego golden + constants_init con las
+/// tres rutas de escritura y al final un bucle que muestra si la wave existe.
 pub const SHADER_LADDER: [ShaderVariant; 5] = [
     ShaderVariant {
         name: "N1 flat",
@@ -708,41 +799,53 @@ pub const SHADER_LADDER: [ShaderVariant; 5] = [
         signature: SHADER_SIGNATURE,
         mem_sync: false,
         cu_mask: None,
-        sh_mem: false,
+        golden: false,
     },
     ShaderVariant {
-        name: "N2 flat+cu+sync",
+        name: "N2 golden flat",
         code: SHADER_PROBE,
         signature: SHADER_SIGNATURE,
         mem_sync: true,
         cu_mask: Some(0xffff_ffff),
-        sh_mem: false,
+        golden: true,
     },
     ShaderVariant {
-        name: "N3 flat+cu+sync+shmem",
-        code: SHADER_PROBE,
-        signature: SHADER_SIGNATURE,
-        mem_sync: true,
-        cu_mask: Some(0xffff_ffff),
-        sh_mem: true,
-    },
-    ShaderVariant {
-        name: "N4 mubuf",
+        name: "N3 golden mubuf",
         code: SHADER_PROBE_MUBUF,
         signature: SHADER_SIGNATURE_MUBUF,
         mem_sync: true,
         cu_mask: Some(0xffff_ffff),
-        sh_mem: true,
+        golden: true,
     },
     ShaderVariant {
-        name: "N5 smem",
+        name: "N4 golden smem",
         code: SHADER_PROBE_SMEM,
         signature: SHADER_SIGNATURE_SMEM,
         mem_sync: true,
         cu_mask: Some(0xffff_ffff),
-        sh_mem: true,
+        golden: true,
+    },
+    ShaderVariant {
+        name: "N5 bucle",
+        code: SHADER_PROBE_LOOP,
+        signature: 0,
+        mem_sync: true,
+        cu_mask: Some(0xffff_ffff),
+        golden: true,
     },
 ];
+
+/// Una wave encontrada por `SQ_IND_INDEX` (`gfx_v8_0_read_wave_data`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaveSeen {
+    pub se: u32,
+    pub cu: u32,
+    pub simd: u32,
+    pub wave: u32,
+    pub status: u32,
+    pub pc: u64,
+    pub hw_id: u32,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct VariantResult {
@@ -753,13 +856,18 @@ pub struct VariantResult {
     pub guard: u32,
     pub rptr: u32,
     pub published: u32,
+    /// Solo en el bucle: waves vistas antes de matarlas.
+    pub waves: Vec<WaveSeen>,
+    pub looping: bool,
 }
 impl VariantResult {
     pub fn passed(&self) -> bool {
-        self.fence
-            && self.signature == self.expected
-            && self.guard == SHADER_GUARD
-            && self.rptr == self.published
+        let done = self.fence && self.rptr == self.published && self.guard == SHADER_GUARD;
+        if self.looping {
+            done && !self.waves.is_empty()
+        } else {
+            done && self.signature == self.expected
+        }
     }
 }
 
@@ -768,30 +876,82 @@ pub struct ShaderProof {
     pub variants: Vec<VariantResult>,
 }
 impl ShaderProof {
-    /// La primera variante que ejecutó su shader (firma, guarda, fence y RPTR).
+    /// La primera variante que escribió su firma (el bucle no cuenta).
     pub fn first_pass(&self) -> Option<&VariantResult> {
-        self.variants.iter().find(|v| v.passed())
+        self.variants.iter().find(|v| !v.looping && v.passed())
     }
     pub fn passed(&self) -> bool {
         self.first_pass().is_some()
     }
-    /// Línea corta por variante para el resumen: `N1 flat=no N2 ...=OK`.
+    /// Línea corta por variante para el resumen.
     pub fn brief(&self) -> String {
         self.variants
             .iter()
             .map(|v| {
-                let r = if v.passed() {
-                    "OK"
-                } else if !v.fence {
-                    "sin-fence"
-                } else {
-                    "sin-firma"
+                let r = match (v.looping, v.passed(), v.fence) {
+                    (true, _, false) => format!("sin-fence tras matar ({} waves)", v.waves.len()),
+                    (true, _, true) if v.waves.is_empty() => "sin-wave".into(),
+                    (true, _, true) => format!("{} wave(s) vista(s)", v.waves.len()),
+                    (false, true, _) => "OK".into(),
+                    (false, false, false) => "sin-fence".into(),
+                    (false, false, true) => "sin-firma".into(),
                 };
                 format!("{}={r}", v.name)
             })
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// Recorre SE 0-3, CU 0-15, SIMD 0-3, wave 0-9 y devuelve las que tienen VALID.
+fn scan_waves(c: &mut dyn Card) -> Vec<WaveSeen> {
+    use gfx_8_0::{fields as f, mm as g};
+    let read = |c: &mut dyn Card, simd: u32, wave: u32, index: u32| {
+        let i = f::SQ_IND_INDEX::WAVE_ID.set(0, wave);
+        let i = f::SQ_IND_INDEX::SIMD_ID.set(i, simd);
+        let i = f::SQ_IND_INDEX::INDEX.set(i, index);
+        c.reg_write(g::SQ_IND_INDEX, f::SQ_IND_INDEX::FORCE_READ.set(i, 1));
+        c.reg_read(g::SQ_IND_DATA)
+    };
+    let mut seen = Vec::new();
+    for se in 0..4 {
+        for cu in 0..16 {
+            let sel =
+                f::GRBM_GFX_INDEX::INSTANCE_INDEX.set(f::GRBM_GFX_INDEX::SE_INDEX.set(0, se), cu);
+            c.reg_write(g::GRBM_GFX_INDEX, sel);
+            for simd in 0..4 {
+                for wave in 0..10 {
+                    let status = read(c, simd, wave, 0x12);
+                    if f::SQ_WAVE_STATUS::VALID.get(status) == 0 {
+                        continue;
+                    }
+                    let pc = u64::from(read(c, simd, wave, 0x18))
+                        | (u64::from(read(c, simd, wave, 0x19)) << 32);
+                    let hw_id = read(c, simd, wave, 0x14);
+                    seen.push(WaveSeen {
+                        se,
+                        cu,
+                        simd,
+                        wave,
+                        status,
+                        pc,
+                        hw_id,
+                    });
+                }
+            }
+        }
+    }
+    c.reg_write(g::GRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
+    seen
+}
+
+/// `gfx_v8_0_ring_soft_recovery` sin filtro de cola: mata las waves de VMID 0.
+fn kill_waves_vmid0(c: &mut dyn Card) {
+    use gfx_8_0::{fields as f, mm as g};
+    let v = f::SQ_CMD::CMD.set(0, 3);
+    let v = f::SQ_CMD::MODE.set(v, 1);
+    let v = f::SQ_CMD::CHECK_VMID.set(v, 1);
+    c.reg_write(g::SQ_CMD, f::SQ_CMD::VM_ID.set(v, 0));
 }
 
 fn shader_diag(c: &mut dyn Card, log: &mut String, when: &str) {
@@ -821,6 +981,15 @@ fn shader_diag(c: &mut dyn Card, log: &mut String, when: &str) {
         ("SH_MEM_BASES", g::SH_MEM_BASES),
         ("SH_STATIC_MEM_CONFIG", g::SH_STATIC_MEM_CONFIG),
         ("SPI_CONFIG_CNTL", g::SPI_CONFIG_CNTL),
+        ("SQ_CONFIG", g::SQ_CONFIG),
+        ("TCP_ADDR_CONFIG", g::TCP_ADDR_CONFIG),
+        ("TCC_CTRL", g::TCC_CTRL),
+        ("RLC_CGCG_CGLS_CTRL", g::RLC_CGCG_CGLS_CTRL),
+        ("RLC_CGTT_MGCG_OVERRIDE", g::RLC_CGTT_MGCG_OVERRIDE),
+        ("RLC_PG_CNTL", g::RLC_PG_CNTL),
+        ("SPI_CSQ_WF_ACTIVE_STATUS", g::SPI_CSQ_WF_ACTIVE_STATUS),
+        ("SPI_CSQ_WF_ACTIVE_COUNT_0", g::SPI_CSQ_WF_ACTIVE_COUNT_0),
+        ("COMPUTE_DISPATCH_INITIATOR", g::COMPUTE_DISPATCH_INITIATOR),
         ("CP_STAT", g::CP_STAT),
         ("CP_CPC_STATUS", g::CP_CPC_STATUS),
         ("GRBM_STATUS", g::GRBM_STATUS),
@@ -929,6 +1098,7 @@ pub fn gfx_shader_probe(
     cp_gfx_enable(c, true);
     let start_rptr = c.reg_read(g::CP_RB0_RPTR);
     let _ = writeln!(log, "shader: RPTR inicial {start_rptr}");
+    let mut golden_done = false;
 
     for (k, v) in variants.iter().enumerate() {
         let k = k as u32;
@@ -937,14 +1107,11 @@ pub fn gfx_shader_probe(
         let seq = 0x51 + k;
         let _ = writeln!(log, "\n-- {} (EMPEZADA)", v.name);
         step(&format!("shader: {} EMPEZADA", v.name));
-        if v.sh_mem {
-            // gfx_v8_0_constants_init, VMID 0 (SRBM_GFX_CNTL ya en 0).
-            c.reg_write(oss_3_0::mm::SRBM_GFX_CNTL, 0);
-            c.reg_write(g::SH_MEM_CONFIG, SH_MEM_CONFIG_VMID0);
-            c.reg_write(g::SH_MEM_BASES, 0);
-            c.reg_write(g::SH_MEM_APE1_BASE, 1);
-            c.reg_write(g::SH_MEM_APE1_LIMIT, 0);
-            c.reg_write(g::SH_STATIC_MEM_CONFIG, SH_STATIC_MEM_CONFIG_AMDGPU);
+        if v.golden && !golden_done {
+            step("shader: golden de GFX y constants_init (EMPEZADA)");
+            let _ = writeln!(log, "  golden + constants_init:");
+            gfx_golden_and_constants(c, log);
+            golden_done = true;
         }
         vram.write_bytes(c, code, v.code);
         vram.write32(c, out, SHADER_GUARD);
@@ -970,6 +1137,23 @@ pub fn gfx_shader_probe(
         flush_hdp(c);
         let published = (slot + SHADER_SLOT_DW) % ring_dw;
         doorbell.write32(DOORBELL_GFX0 as usize * 4, published);
+        let mut waves = Vec::new();
+        if v.looping() {
+            // La wave no termina: el CS_PARTIAL_FLUSH retiene el fence hasta matarla.
+            c.delay_us(2000);
+            waves = scan_waves(c);
+            let _ = writeln!(log, "  waves vistas: {}", waves.len());
+            for w in waves.iter().take(16) {
+                let _ = writeln!(
+                    log,
+                    "    SE{} CU{} SIMD{} wave{}: STATUS {:#010x} PC {:#x} HW_ID {:#010x}",
+                    w.se, w.cu, w.simd, w.wave, w.status, w.pc, w.hw_id
+                );
+            }
+            shader_diag(c, log, "con-bucle");
+            step("shader: SQ_CMD matar waves de VMID 0");
+            kill_waves_vmid0(c);
+        }
         let waited = wait_for(c, TIMEOUT_US, |c| {
             invalidate_hdp(c);
             Vram::new().read32(c, l.wb + WB_FENCE_GFX) == seq
@@ -983,6 +1167,8 @@ pub fn gfx_shader_probe(
             guard: vram.read32(c, out + 4),
             rptr: c.reg_read(g::CP_RB0_RPTR),
             published,
+            waves,
+            looping: v.looping(),
         };
         let _ = writeln!(
             log,
@@ -1750,28 +1936,24 @@ mod tests {
         (g, RingLayout::new(0x800_0000, MC_BASE))
     }
 
-    /// Lo que pasó en la RX 580 (`20261204-220700`): fence y RPTR bien, sin firma,
-    /// porque sin máscara de CU ningún CU acepta la wave (hipótesis modelada).
+    /// `20261204-224700`: máscara de CU en todos-unos, SURFACE_SYNC y SH_MEM puestos,
+    /// y aun así ninguna ruta escribió. Sin golden, el fake reproduce eso.
     #[test]
-    fn baseline_without_cu_mask_reproduces_hardware_fence_without_signature() {
+    fn without_golden_every_write_path_reproduces_hardware() {
         let (mut g, l) = shader_fake();
         let db = g.doorbells();
         let mut log = String::new();
-        let p = gfx_shader_probe(
-            &mut g,
-            &l,
-            &db,
-            0x900_0000,
-            &SHADER_LADDER[..1],
-            &mut log,
-            &mut |_| {},
-        );
-        let v = &p.variants[0];
-        assert!(v.fence, "{log}");
-        assert_eq!(v.rptr, v.published, "{log}");
-        assert_eq!(v.signature, SHADER_GUARD, "{log}");
+        let mut v = SHADER_LADDER;
+        for x in v.iter_mut() {
+            x.golden = false;
+        }
+        let p = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &v[..4], &mut log, &mut |_| {});
+        assert_eq!(p.variants.len(), 4, "{log}");
+        for r in &p.variants {
+            assert!(r.fence && r.rptr == r.published, "{log}");
+            assert_eq!(r.signature, SHADER_GUARD, "{log}");
+        }
         assert!(!p.passed());
-        assert_eq!(p.brief(), "N1 flat=sin-firma");
     }
 
     #[test]
@@ -1789,15 +1971,54 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(p.variants.len(), 5, "{log}");
-        assert_eq!(p.first_pass().unwrap().name, "N2 flat+cu+sync", "{log}");
-        assert!(p.variants[3].passed() && p.variants[4].passed(), "{log}");
-        assert_eq!(p.variants[4].signature, SHADER_SIGNATURE_SMEM);
+        assert!(!p.variants[0].passed(), "N1 sin golden: {log}");
+        assert_eq!(p.first_pass().unwrap().name, "N2 golden flat", "{log}");
+        assert!(p.variants[2].passed() && p.variants[3].passed(), "{log}");
+        assert_eq!(g.reg(gfx_8_0::mm::SQ_CONFIG) & 0x07f8_0000, 0x0718_0000);
         assert_eq!(g.reg(gfx_8_0::mm::SH_MEM_CONFIG), SH_MEM_CONFIG_VMID0);
+        assert!(log.contains("golden 0x2300"), "{log}");
         assert!(log.contains("CU activos"), "{log}");
-        assert!(
-            log.contains("después COMPUTE_STATIC_THREAD_MGMT_SE0"),
-            "{log}"
+    }
+
+    /// El bucle muestra la wave por SQ_IND_INDEX y, tras SQ_CMD, el CP termina.
+    #[test]
+    fn loop_variant_sees_the_wave_then_kills_it() {
+        let (mut g, l) = shader_fake();
+        let db = g.doorbells();
+        let mut log = String::new();
+        let p = gfx_shader_probe(
+            &mut g,
+            &l,
+            &db,
+            0x900_0000,
+            &SHADER_LADDER,
+            &mut log,
+            &mut |_| {},
         );
+        let lp = &p.variants[4];
+        assert!(lp.looping);
+        assert_eq!(lp.waves.len(), 1, "{log}");
+        assert_eq!(lp.waves[0].pc, MC_BASE + 0x900_0000 + 8 * PAGE, "{log}");
+        assert!(lp.fence && lp.passed(), "{log}");
+        assert!(g.loop_wave.is_none());
+        assert!(
+            p.brief().ends_with("N5 bucle=1 wave(s) vista(s)"),
+            "{}",
+            p.brief()
+        );
+    }
+
+    /// Si el SPI no lanza nada, el bucle lo dice: sin waves y fence normal.
+    #[test]
+    fn loop_without_golden_reports_no_wave() {
+        let (mut g, l) = shader_fake();
+        let db = g.doorbells();
+        let mut log = String::new();
+        let mut v = SHADER_LADDER[4];
+        v.golden = false;
+        let p = gfx_shader_probe(&mut g, &l, &db, 0x900_0000, &[v], &mut log, &mut |_| {});
+        assert!(p.variants[0].waves.is_empty(), "{log}");
+        assert_eq!(p.brief(), "N5 bucle=sin-wave");
     }
 
     #[test]
@@ -1810,6 +2031,7 @@ mod tests {
             guard: SHADER_GUARD,
             rptr: 128,
             published: 128,
+            ..Default::default()
         };
         assert!(v.passed());
         v.signature = SHADER_GUARD;
