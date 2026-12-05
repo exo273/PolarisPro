@@ -12,7 +12,7 @@
 #     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos
 #     sudo bash polaris-linux.sh --shader-probe  # escalera de shaders gfx803 N1-N5; sin estrés
 #     sudo bash polaris-linux.sh --carga-gfx     # N y además 10 min de shaders GFX con DPM (O)
-#     sudo bash polaris-linux.sh --carga-gfx=30  # igual, 30 minutos
+#     sudo bash polaris-linux.sh --vmid1         # etapa P: SDMA con VMID1 y tabla de páginas propia
 #
 # --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
 # con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
@@ -34,7 +34,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
-# | 7c   | (mismo proceso) L: DPM, temperatura, ventilador; M (con --carga): carga sostenida; N (con --shader-probe): shaders gfx803; O (con --carga-gfx): carga GFX | 4 |
+# | 7c   | (mismo proceso) L: DPM; M (--carga); N (--shader-probe); O (--carga-gfx); P (--vmid1): tablas VMID1 e IB SDMA -> host | 4, 5 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -65,6 +65,7 @@ post_real=1
 carga_min=0
 carga_gfx_min=0
 shader_probe=0
+vmid1=0
 for a in "$@"; do
   case "$a" in
   --sin-reiniciar) reiniciar=0 ;;
@@ -75,6 +76,7 @@ for a in "$@"; do
   --shader-probe) shader_probe=1 ;;
   --carga-gfx) carga_gfx_min=10; shader_probe=1 ;;
   --carga-gfx=*) carga_gfx_min="${a#--carga-gfx=}"; shader_probe=1 ;;
+  --vmid1) vmid1=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
@@ -92,11 +94,16 @@ if [ "$shader_probe" = 1 ] && [ "$carga_s" -gt 0 ]; then
   echo "--shader-probe/--carga-gfx y --carga van en corridas separadas" >&2
   exit 2
 fi
+if [ "$vmid1" = 1 ] && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
+  echo "--vmid1 y las cargas/shaders van en corridas separadas hasta validar VMID1" >&2
+  exit 2
+fi
 # Tiempo extra de las cargas largas para los límites (servicio, post-real, reloj).
 extra_s=$((carga_s + carga_gfx_s))
 export POLARIS_CARGA_S="$carga_s"
 export POLARIS_CARGA_GFX_S="$carga_gfx_s"
 export POLARIS_SHADER_PROBE="$shader_probe"
+export POLARIS_VMID1="$vmid1"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -140,6 +147,7 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_CARGA_S="$carga_s" \
     --setenv=POLARIS_CARGA_GFX_S="$carga_gfx_s" \
     --setenv=POLARIS_SHADER_PROBE="$shader_probe" \
+    --setenv=POLARIS_VMID1="$vmid1" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
@@ -215,6 +223,7 @@ echo "== Polaris: pruebas de Linux -> $out"
   grep -m1 'model name' /proc/cpuinfo
   if iommu_on; then echo "IOMMU: activo"; else echo "IOMMU: apagado"; fi
   echo "origen: ${POLARIS_ORIGEN:-$here}"
+  echo "vmid1: $vmid1"
 } > "$out/sistema.txt"
 cat "$out/sistema.txt"
 

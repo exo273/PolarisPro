@@ -31,6 +31,7 @@ pub mod mc_fw;
 pub mod rings;
 pub mod smu_load;
 pub mod vfio;
+pub mod vm_context;
 
 /// Un registro MMIO de la lista de prueba.
 #[derive(Clone, Copy, Debug)]

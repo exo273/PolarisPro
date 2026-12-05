@@ -241,6 +241,7 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 
 ### Fase 5 — Memoria, VM por proceso y sparse (4-8 semanas)
 - Gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
+- **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA → página host preparados y probados en el simulador; falta corrida real y el resto del criterio.
 - **Criterio:** un buffer se rellena por SDMA y se lee desde espacio de usuario; se mapean y desmapean páginas sparse en caliente.
 
 ### Fase 6 — RADV en macOS (8-16 semanas)

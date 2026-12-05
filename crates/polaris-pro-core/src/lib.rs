@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+
+pub mod vm;
 
 /// Prueba del enlace C↔Rust: no usa asignador, punto flotante ni estado global.
 #[no_mangle]

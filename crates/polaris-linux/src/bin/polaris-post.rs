@@ -53,6 +53,7 @@ use polaris_linux::mc_fw;
 use polaris_linux::rings::{self, HostMem, RingLayout, SdmaTest};
 use polaris_linux::smu_load;
 use polaris_linux::vfio::{choose_window, EventFd, VfioDevice, IRQ_MSI, REGION_ROM};
+use polaris_linux::vm_context;
 use polaris_linux::{
     ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
     SMC_FW_HEADER_VERSION, SMC_INDEX, SMC_VERSION_KEY,
@@ -678,8 +679,77 @@ fn gfx_stages<M: Mmio>(
         );
         loop_diag_stage(vfio, &mut card, text, &mut summary, &save);
     }
+    if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1") {
+        vmid1_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+    }
     paso("GFX: fin");
     summary
+}
+
+/// Etapa P, primer acceso SDMA con VMID1: tablas en VRAM y destino en memoria
+/// de usuario fijada por VFIO. Se ejecuta tras K y siempre en la misma sesión.
+fn vmid1_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_pro_core::vm::{Vm, PD_BYTES};
+    const VM_TABLE_VRAM: u64 = 0x1100_0000;
+    const VM_SCRATCH_VRAM: u64 = 0x1105_0000;
+    const VM_IB_VRAM: u64 = VM_SCRATCH_VRAM + 0x1000;
+    const VA: u64 = 0x1_0000_0000;
+    if !summary.iter().any(|l| l.starts_with("gfx-K: OK")) {
+        summary.push("gfx-P: SALTADO (K no pasó)".into());
+        save(text, summary);
+        return;
+    }
+    if memsize < VM_IB_VRAM + 0x1000 {
+        summary.push("gfx-P: FALLA (VRAM insuficiente)".into());
+        save(text, summary);
+        return;
+    }
+    paso("P: VMID1, SDMA indirecto (EMPEZADA)");
+    summary.push("gfx-P: EMPEZADA (VMID1: IB SDMA -> página host)".into());
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== P: VMID1 (directorio propio, IB SDMA -> usuario)"
+    );
+    let iova = 0x4010_0000;
+    let result = (|| -> Result<String, String> {
+        let host = vfio
+            .map_dma(iova, 4096)
+            .map_err(|e| format!("MAP_DMA {iova:#x}: {e}"))?;
+        let fb = smu_load::vram_mc_base(card);
+        let vm = Vm::with_tables(1, fb + VM_TABLE_VRAM, fb + VM_TABLE_VRAM + PD_BYTES, VA, 1)
+            .map_err(|e| format!("layout: {e:?}"))?;
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        paso("P: publicar SDMA con VMID1 y esperar fence + escritura");
+        let result = vm_context::probe_sdma(
+            card,
+            &layout,
+            &vm,
+            fb + VM_SCRATCH_VRAM,
+            &host,
+            text,
+            &mut |s| paso(s),
+        );
+        // `probe_sdma` deshabilita SDMA y VMID1 antes de que `host` se desmapee.
+        result?;
+        Ok(format!(
+            "VMID1 IB SDMA: VA {VA:#x} -> IOVA {iova:#x}, host {:#x}",
+            host.read32(0)
+        ))
+    })();
+    summary.pop();
+    summary.push(match result {
+        Ok(ok) => format!("gfx-P: OK ({ok})"),
+        Err(e) => format!("gfx-P: FALLA ({e})"),
+    });
+    save(text, summary);
 }
 
 /// La ROM otra vez (la etapa L la necesita para el intérprete).
@@ -1584,6 +1654,7 @@ fn run(
                 std::env::var("POLARIS_CARGA_GFX_S")
                     .ok()
                     .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)),
+                std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1"),
             ) {
                 ok = false;
             }
@@ -1652,11 +1723,13 @@ fn gfx_failed(
     requested_load: bool,
     requested_shader: bool,
     requested_gfx_load: bool,
+    requested_vmid1: bool,
 ) -> bool {
     let ok = |p: &str| lines.iter().any(|line| line.starts_with(p));
     (requested_shader && !ok("gfx-N: OK"))
         || (requested_load && !ok("gfx-M: OK"))
         || (requested_gfx_load && !ok("gfx-O: OK"))
+        || (requested_vmid1 && !ok("gfx-P: OK"))
 }
 
 fn main() {
@@ -1804,14 +1877,22 @@ mod tests {
             &["gfx-N: FALLA (firma ausente)".into()],
             false,
             true,
+            false,
             false
         ));
-        assert!(gfx_failed(&["gfx-N: EMPEZADA".into()], false, true, false));
-        assert!(gfx_failed(&["gfx-L: OK".into()], false, true, false));
+        assert!(gfx_failed(
+            &["gfx-N: EMPEZADA".into()],
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(gfx_failed(&["gfx-L: OK".into()], false, true, false, false));
         assert!(!gfx_failed(
             &["gfx-N: OK (firma y fence)".into()],
             false,
             true,
+            false,
             false
         ));
     }
@@ -1830,26 +1911,48 @@ mod tests {
     }
 
     #[test]
+    fn requested_vmid1_must_pass() {
+        let lines = vec!["gfx-K: OK".into(), "gfx-P: SALTADO".into()];
+        assert!(gfx_failed(&lines, false, false, false, true));
+        assert!(!gfx_failed(
+            &["gfx-P: OK (VMID1)".into()],
+            false,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
     fn requested_gfx_load_must_pass() {
         let n = "gfx-N: OK (N2)".to_string();
-        assert!(gfx_failed(std::slice::from_ref(&n), false, true, true));
+        assert!(gfx_failed(
+            std::slice::from_ref(&n),
+            false,
+            true,
+            true,
+            false
+        ));
         assert!(gfx_failed(
             &[n.clone(), "gfx-O: EMPEZADA (carga)".into()],
             false,
             true,
-            true
+            true,
+            false
         ));
         assert!(gfx_failed(
             &[n.clone(), "gfx-O: FALLA (x)".into()],
             false,
             true,
-            true
+            true,
+            false
         ));
         assert!(!gfx_failed(
             &[n.clone(), "gfx-O: OK (3600 s)".into()],
             false,
             true,
-            true
+            true,
+            false
         ));
         // N5 es diagnóstico: no cambia el resultado.
         assert!(!gfx_failed(
@@ -1859,6 +1962,7 @@ mod tests {
             ],
             false,
             true,
+            false,
             false
         ));
     }
@@ -1869,22 +1973,31 @@ mod tests {
             &["gfx-L: FALLA (DPM)".into()],
             true,
             false,
+            false,
             false
         ));
         assert!(gfx_failed(
             &["gfx-M: SALTADO (L no pasó)".into()],
             true,
             false,
+            false,
             false
         ));
-        assert!(gfx_failed(&["gfx-L: OK".into()], true, false, false));
+        assert!(gfx_failed(&["gfx-L: OK".into()], true, false, false, false));
         assert!(!gfx_failed(
             &["gfx-M: OK (600 s)".into()],
             true,
             false,
+            false,
             false
         ));
-        assert!(!gfx_failed(&["gfx-L: OK".into()], false, false, false));
+        assert!(!gfx_failed(
+            &["gfx-L: OK".into()],
+            false,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -1893,17 +2006,20 @@ mod tests {
             &["gfx-M: FALLA (motor detenido)".into()],
             true,
             false,
+            false,
             false
         ));
         assert!(gfx_failed(
             &["gfx-M: EMPEZADA (carga)".into()],
             true,
             false,
+            false,
             false
         ));
         assert!(!gfx_failed(
             &["gfx-M: OK (600 s)".into()],
             true,
+            false,
             false,
             false
         ));
