@@ -6,6 +6,7 @@ use crate::{hi, lo, Full, Stream};
 pub const OP_NOP: u32 = 0;
 pub const OP_COPY: u32 = 1;
 pub const OP_WRITE: u32 = 2;
+pub const OP_INDIRECT: u32 = 4;
 pub const OP_FENCE: u32 = 5;
 pub const OP_TRAP: u32 = 6;
 pub const OP_POLL_REGMEM: u32 = 8;
@@ -75,6 +76,22 @@ pub fn copy_linear(s: &mut Stream, src: u64, dst: u64, bytes: u32) -> Result<(),
     ])
 }
 
+/// `sdma_v3_0_ring_emit_ib`: paquete INDIRECT en el anillo de VMID0 que
+/// ejecuta un IB con direcciones virtuales del VMID pedido. El IB vive en VRAM
+/// física y su base debe ir alineada a 32 bytes. Sin NOP de alineación: el
+/// llamador alinea el WPTR del anillo a 8 dwords como hace amdgpu.
+pub fn indirect(s: &mut Stream, vmid: u32, ib_mc: u64, len_dw: u32) -> Result<(), Full> {
+    debug_assert!((1..16).contains(&vmid) && ib_mc & 31 == 0 && len_dw > 0 && len_dw < (1 << 20));
+    s.emit(&[
+        header(OP_INDIRECT, 0) | (vmid << 16),
+        lo(ib_mc),
+        hi(ib_mc),
+        len_dw,
+        0,
+        0,
+    ])
+}
+
 /// Escribe un registro (`sdma_v3_0_ring_emit_wreg`), con los cuatro bytes habilitados.
 pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
     s.emit(&[header(OP_SRBM_WRITE, 0) | (0xf << 28), reg, value])
@@ -83,6 +100,18 @@ pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_vmid1_packet_matches_sdma_v3() {
+        let mut b = [0u32; 6];
+        let mut s = Stream::new(&mut b);
+        indirect(&mut s, 1, 0xf4_1106_0000, 16).unwrap();
+        assert_eq!(s.as_slice(), &[0x1_0004, 0x1106_0000, 0xf4, 16, 0, 0]);
+        let mut b = [0u32; 5];
+        let mut s = Stream::new(&mut b);
+        assert_eq!(indirect(&mut s, 1, 0xf4_1106_0000, 16), Err(Full));
+        assert_eq!(s.len(), 0);
+    }
 
     #[test]
     fn copy_like_sdma_v3() {

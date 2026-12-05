@@ -173,6 +173,46 @@ impl FakeGpu {
         host.insert(wb, new);
     }
 
+    fn mc_write_vmid(&mut self, vmid: u32, addr: u64, value: u32) {
+        use gmc_8_1::mm as m;
+        use polaris_pro_core::vm::{pte, translate};
+        if vmid == 0 {
+            self.mc_write(addr, value);
+            return;
+        }
+        let base = if vmid < 8 {
+            m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR + vmid
+        } else {
+            m::VM_CONTEXT8_PAGE_TABLE_BASE_ADDR + vmid - 8
+        };
+        let pd = u64::from(self.reg(base)) << 12;
+        let mut read = |mc: u64| {
+            let off = Self::mc_to_vram(mc);
+            u64::from(self.vram.get(&off).copied().unwrap_or(0))
+                | u64::from(self.vram.get(&(off + 4)).copied().unwrap_or(0)) << 32
+        };
+        if self.reg(m::VM_CONTEXT1_CNTL) & 1 == 0 {
+            return;
+        }
+        let Some((phys, flags)) = translate(pd, addr, &mut read) else {
+            self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
+            self.regs
+                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+            return;
+        };
+        if flags & (pte::VALID | pte::WRITEABLE) == (pte::VALID | pte::WRITEABLE) {
+            if flags & pte::SYSTEM != 0 {
+                self.host.borrow_mut().insert(phys, value);
+            } else {
+                self.mc_write(phys, value);
+            }
+        } else {
+            self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
+            self.regs
+                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+        }
+    }
+
     /// SDMA0/1: ejecuta WRITE_LINEAR, FENCE y TRAP entre RPTR y el nuevo WPTR.
     fn run_sdma(&mut self, off: u32) {
         use oss_3_0::mm as o;
@@ -226,6 +266,29 @@ impl FakeGpu {
                         self.mc_write(a + 4 * k, v);
                     }
                     rptr += 4 + n;
+                }
+                4 => {
+                    let vmid = (h >> 16) & 0xf;
+                    let ib = u64::from(dw(self, rptr + 1)) | u64::from(dw(self, rptr + 2)) << 32;
+                    let len = u64::from(dw(self, rptr + 3));
+                    if len >= 5 {
+                        let at = Self::mc_to_vram(ib);
+                        let op = self.vram.get(&at).copied().unwrap_or(0);
+                        if op & 0xff == 2 {
+                            let dest = u64::from(self.vram.get(&(at + 4)).copied().unwrap_or(0))
+                                | u64::from(self.vram.get(&(at + 8)).copied().unwrap_or(0)) << 32;
+                            let count = self.vram.get(&(at + 12)).copied().unwrap_or(0);
+                            for k in 0..count.min((len - 4) as u32) {
+                                let value = self
+                                    .vram
+                                    .get(&(at + 16 + u64::from(k) * 4))
+                                    .copied()
+                                    .unwrap_or(0);
+                                self.mc_write_vmid(vmid, dest + u64::from(k) * 4, value);
+                            }
+                        }
+                    }
+                    rptr += 6;
                 }
                 5 => {
                     let a = addr(self);
