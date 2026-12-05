@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Selección y validación de firmware GFX8/SDMA v3, sin acceso a MMIO.
 //!
 //! `gfx_v8_0_init_microcode` y `sdma_v3_0_init_microcode` seleccionan los

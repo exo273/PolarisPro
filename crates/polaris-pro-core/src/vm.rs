@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Memoria virtual por proceso de GMC8 (Polaris): tabla de dos niveles para un VMID
 //! 1-15, como `amdgpu_vm` con los parámetros que amdgpu eligió en la RX 580
 //! (`vm size is 128 GB, 2 levels, block size is 10-bit`).

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4: `SMU74_Discrete_DpmTable` completa, como `polaris10_init_smc_table`
 //! (Linux v6.12), y las tablas que amdgpu sube junto con ella: `MCArbDramTimingTable`,
 //! `PmFuses`, `AVFS_meanNsigma`, `AVFS_Sclk_Offset` y la del ventilador.

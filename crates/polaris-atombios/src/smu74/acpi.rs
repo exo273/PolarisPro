@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Niveles ACPI: `SMU74_Discrete_ACPILevel` (núcleo) y `MemoryACPILevel`, como
 //! `polaris10_populate_smc_acpi_level`.
 //!

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // Argument table MTL4 falsa: guarda los bindings en arreglos de CPU, con el tamaño
 // que pide el descriptor. En el driver real será un descriptor buffer (plan.md §2).
 #import "PolarisFake.h"

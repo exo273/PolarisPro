@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // MTL4Compiler falso. Las librerías se compilan con el compilador del driver actual
 // (Bronze), para que una app pueda avanzar. Los pipelines devuelven un error claro:
 // necesitan el traductor de shaders de la fase 7.

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Registros de Polaris10/20, generados por `regs-gen` desde `asic_reg` de Linux.
 //!
 //! Cada bloque IP es un módulo con tres partes, con los nombres de Linux sin su

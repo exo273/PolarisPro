@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Clear state de GFX8/VI (Linux v6.12 `gfx_v8_0_cp_gfx_start`).
 //!
 //! Construye el CSB (912 dwords) y SET_BASE (4); no arranca el CP ni publica WPTR.

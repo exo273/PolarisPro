@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Carga de los microcódigos GFX/SDMA por el SMU, desde VRAM (fase 3.6, etapa A).
 //!
 //! Sigue `polaris10_start_smu` y `smu7_request_smu_load_fw` (Linux v6.12):

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Acceso a la Polaris por VFIO (fase 3.3), sin amdgpu.
 //!
 //! Sigue `include/uapi/linux/vfio.h`: contenedor `/dev/vfio/vfio`, grupo IOMMU

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 """Vuelca la VBIOS de la Polaris desde el registro IOKit (propiedad ATY,bin_image).
 
 Solo lectura: no toca la GPU. La ROM es firmware de AMD/Sapphire; se guarda en

@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 # Correccion de PyTorch MPS (con o sin el plugin) contra CPU en float64.
 import torch
 torch.manual_seed(0)

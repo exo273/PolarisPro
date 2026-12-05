@@ -1,17 +1,20 @@
-# Aviso / Notice
+# Notice / Aviso
 
-Required Notice: Copyright (c) 2026 Raimundo Gonzalez (https://github.com/exo273/PolarisPro)
+Copyright (c) 2026 Raimundo Gonzalez (https://github.com/exo273/PolarisPro)
 
-**ES.** El código y la documentación propios de PolarisPro se publican bajo la [PolyForm Strict License 1.0.0](LICENSE.md): se pueden leer, compilar y usar para fines no comerciales (uso personal, estudio, investigación), pero **no se pueden redistribuir, modificar ni usar para crear obras derivadas**. Para cualquier otro uso hace falta permiso escrito del autor.
+The original PolarisPro code is licensed under GNU GPL version 3 only (`GPL-3.0-only`). You may use, modify and redistribute it under the terms in [LICENSE.md](LICENSE.md). This change applies to the current source; it does not erase the terms under which earlier versions were distributed.
 
-**EN.** PolarisPro's own code and documentation are released under the [PolyForm Strict License 1.0.0](LICENSE.md): you may read, build and use them for noncommercial purposes (personal use, study, research), but **you may not redistribute, modify or create derivative works**. Any other use requires the author's written permission.
+El código original de PolarisPro se publica bajo GNU GPL versión 3 únicamente (`GPL-3.0-only`). Se puede usar, modificar y redistribuir con las condiciones de [LICENSE.md](LICENSE.md). El cambio se aplica al código actual; no borra las condiciones bajo las que se publicaron versiones anteriores.
 
-## Código de terceros / Third-party code
+## Third-party code / Código de terceros
 
-Las partes tomadas de proyectos de terceros conservan su licencia original y su aviso de copyright, que se mantienen en cada archivo afectado. / Parts taken from third-party projects keep their original license and copyright notice, preserved in each affected file.
+Upstream copyright and license notices remain in the affected files. A repository-level GPL notice does not replace third-party licenses. / Los avisos originales de copyright y licencia siguen en los archivos afectados. La licencia general del repositorio no sustituye las licencias de terceros.
 
-| Origen / Source | Licencia / License |
-|---|---|
-| Linux `drivers/gpu/drm/amd` (amdgpu, PowerPlay, DC) | MIT/X11 (AMD) |
-| Mesa (RADV, ACO) | MIT |
-| ROCm (Tensile, MIOpen) | MIT |
+| Source / Origen | Upstream license / Licencia original | Current use / Uso actual |
+|---|---|---|
+| Linux `drivers/gpu/drm/amd` (register headers, clear-state data) | AMD MIT/X11 | Material adapted or generated from upstream; notice retained in the respective `.rs` / `.h` files. |
+| Mesa (RADV, ACO) | MIT | Planned integration; no Mesa source bundled here. |
+| ROCm (Tensile, MIOpen) | MIT | Planned or research reference; no ROCm source bundled here. |
+| Apple SDK/frameworks, AMD firmware | Their respective terms / Sus propios términos | External build/runtime dependencies, not relicensed by PolarisPro. |
+
+The project's own files carry `SPDX-License-Identifier: GPL-3.0-only` where applicable. The generated `polaris-regs` modules and `clearstate_vi.h` keep AMD's upstream MIT notices, without a project-owned GPL tag for the upstream text. Mixed/combined works must respect both the GPL and preserved upstream notices.

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Voltajes de cada nivel, como `polaris10_get_dependency_volt_by_clk`.
 //!
 //! Lo que amdgpu decide antes de armar los niveles:

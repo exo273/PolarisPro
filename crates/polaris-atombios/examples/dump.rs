@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Resumen de una VBIOS: `cargo run -p polaris-atombios --example dump -- target/vbios/polaris.rom`
 use polaris_atombios::object::{connector_name, encoder_name, ObjectTable};
 use polaris_atombios::powerplay::PowerPlay;

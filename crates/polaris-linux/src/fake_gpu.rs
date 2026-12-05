@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! GPU simulada para las pruebas de las etapas GFX/SDMA: registros, SRAM del SMC por
 //! `SMC_IND_INDEX_11`/`DATA_11`, VRAM por `MM_INDEX`/`MM_DATA`, un SMC que responde
 //! mensajes y lee la TOC de la VRAM, SDMA0/1 y el CP que ejecutan su anillo al mover

@@ -159,8 +159,8 @@ Referentes (2026): **NullMoth** (NVIDIA Turing+, Metal 3 con RT y mesh; plugin �
 
 ### Licencias
 - amdgpu, PowerPlay, DC y TTM: MIT/X11 (verificado en las cabeceras de `vi.c`, `gfx_v8_0.c`, `smu7_hwmgr.c`). Mesa: MIT.
-- El código propio de PolarisPro va bajo **PolyForm Strict 1.0.0** (sin redistribución ni obras derivadas). Se puede incorporar código MIT de amdgpu, Mesa y ROCm porque MIT lo permite, siempre que cada archivo conserve el aviso de copyright y la licencia MIT originales.
-- metal2vulkan (base del traductor de NullMoth y ArcMTL): LGPL-3.0. **No es compatible con PolyForm Strict** si se integra: la LGPL obliga a permitir que el usuario modifique y reemplace esa librería. Solo se puede distribuir como dylib separada bajo su LGPL, con su código fuente. Esto pesa a favor del traductor propio en Rust (opción B de §6).
+- El código original de PolarisPro se publica bajo **GPL-3.0-only**. Se permite modificar y redistribuir conforme a [LICENSE.md](../../LICENSE.md); los avisos MIT/X11 de AMD, Mesa o ROCm incluidos en archivos derivados deben conservarse.
+- metal2vulkan es LGPL-3.0. Con GPLv3 no existe la antigua incompatibilidad con PolyForm Strict; queda pendiente verificar dependencias, forma de enlace y obligaciones LGPL antes de integrarlo o distribuirlo.
 - NullMoth: PolyForm Noncommercial → **solo para estudiar**, no copiar código.
 
 ## 4. El hardware según Linux (lado kernel)
@@ -205,7 +205,7 @@ Con la RX 580 como única tarjeta, cada panic deja la máquina sin pantalla, y n
 | B. Propio en Rust: AIR → SPIR-V con `rspirv` | Todo Rust/MIT; control total de las emulaciones | Leer bitcode LLVM desde Rust es la parte cara |
 | C. AIR → NIR directo | Sin pérdida de información; la emulación se hace en pases NIR | Hay que tocar Mesa (C) |
 
-Recomendación: con la licencia PolyForm Strict, **B** (traductor propio) evita mezclar una parte LGPL. A sigue sirviendo como prototipo local para medir, sin publicarlo integrado.
+Recomendación técnica provisional: comparar A, B y C por compatibilidad y coste de mantenimiento. La antigua restricción de PolyForm Strict ya no decide entre A y B; cualquier distribución de metal2vulkan exige revisar la LGPL-3.0 y sus dependencias antes de integrarla.
 
 ## 7. Fases
 
@@ -243,6 +243,8 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 - Gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
 - **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA → página host preparados y probados en el simulador; falta corrida real y el resto del criterio.
 - **Criterio:** un buffer se rellena por SDMA y se lee desde espacio de usuario; se mapean y desmapean páginas sparse en caliente.
+- **Previsto para el driver macOS:** soporte nativo de PCIe Resizable BAR. La RX 580 de pruebas anuncia 256 MB a 8 GB para BAR0 (capacidad PCIe 0x200 en el volcado de Linux), pero se mantiene en 256 MB. Todavía no hay código de redimensionamiento ni prueba del puente PCIe de esta máquina; debe haber fallback a la apertura original y recuperación segura.
+- **Herramientas previstas:** aplicación SwiftUI de instalación, diagnóstico y recuperación; supresión de ruido básica, reducción adaptativa de ruido para estudio y corrección de contacto visual con GPU local. Son propuestas, no funciones implementadas ni medidas.
 
 ### Fase 6 — RADV en macOS (8-16 semanas)
 - RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos.

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // App de prueba de C2: crea los objetos MTL4 con la API pública, como lo haría una
 // app, y comprueba que son nuestros y que se comportan. Sale con 1 si algo falla.
 //     plugin/mtl4-fake/run.sh

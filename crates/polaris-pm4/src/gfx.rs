@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! PM4 tipo 3 para el CP de GFX8 (`vid.h`, `gfx_v8_0.c`).
 
 use crate::{hi, lo, Full, Stream};

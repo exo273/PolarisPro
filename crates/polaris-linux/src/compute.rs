@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Prueba mínima KIQ GFX8: MEC1/pipe1/q0; KCQ MEC1/pipe0/q0 solo inspección.
 //! Basada en gfx_v8_0_{mqd_init,mqd_commit,kiq_setting,kiq_init_queue} (Linux v6.12).
 //! No equivale a inicializar KCQ ni a ejecutar un kernel de cómputo.

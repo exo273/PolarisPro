@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Convolucion de MPSCNNConvolution sobre texturas de MPSImage (texture2d_array, 4
 // canales por capa). Un hilo calcula un pixel de salida para OUT_SLICES capas de

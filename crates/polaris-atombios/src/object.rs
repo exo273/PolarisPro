@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Tabla `Object_Header` 1.3 (`ATOM_OBJECT_HEADER_V3`): rutas de pantalla.
 //!
 //! Cada ruta (`ATOM_DISPLAY_OBJECT_PATH`) une un conector con la cadena de

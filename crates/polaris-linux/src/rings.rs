@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Pruebas de anillo SDMA0 y GFX con todo en VRAM (fase 3.6, etapas B y C).
 //!
 //! Siguen `sdma_v3_0_start` + `sdma_v3_0_ring_test_ring` y `gfx_v8_0_rlc_resume` +

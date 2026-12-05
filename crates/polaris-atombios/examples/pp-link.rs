@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4: arma desde la VBIOS los niveles de enlace PCIe, ULV y los niveles ACPI de
 //! la tabla del SMC y, con la salida de `polaris-smcdump`, los compara campo por campo.
 //!

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Tabla `VRAM_Info` 2.2 (`ATOM_VRAM_INFO_HEADER_V2_2` con módulos `ATOM_VRAM_MODULE_V8`).
 //!
 //! La ROM trae un módulo por cada memoria que el fabricante pudo montar. Cuál está

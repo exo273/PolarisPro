@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! El intérprete AtomBIOS sobre registros reales (fase 3.4).
 //!
 //! [`MmioCard`] implementa [`polaris_atombios::atom::Card`] sobre el BAR de registros,

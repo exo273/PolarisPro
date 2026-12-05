@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // Cache de U de Winograd aislada: correccion (frio, sin cambios, 1 peso modificado en el
 // mismo buffer) y tiempo de recalcular siempre frente a validar con snap_check. Desde la raiz.
 #import <Metal/Metal.h>

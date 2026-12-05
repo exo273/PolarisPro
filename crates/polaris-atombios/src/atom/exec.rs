@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Operandos e instrucciones del intérprete: `atom_get_src_int`, `atom_put_dst` y los
 //! `atom_op_*` de atom.c, en el mismo orden y con las mismas rarezas.
 

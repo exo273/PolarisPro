@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Firmware de las Polaris (fase 3.5): qué archivos de linux-firmware carga amdgpu para
 //! cada tarjeta y lectura de sus cabeceras.
 //!

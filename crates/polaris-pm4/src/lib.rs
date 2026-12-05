@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Paquetes de comandos para las colas de Polaris (fase 3.6).
 //!
 //! - [`gfx`]: PM4 tipo 3 del CP de GFX8 (`vid.h`), como los emite `gfx_v8_0.c`.

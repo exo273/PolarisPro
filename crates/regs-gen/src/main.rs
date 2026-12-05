@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Genera `crates/polaris-regs/src/<bloque>.rs` desde los headers `asic_reg` de Linux.
 //!
 //! ```sh
