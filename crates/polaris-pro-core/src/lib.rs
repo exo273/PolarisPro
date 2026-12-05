@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![cfg_attr(not(test), no_std)]
 
+pub mod buffer;
 pub mod vm;
 
 /// Prueba del enlace C↔Rust: no usa asignador, punto flotante ni estado global.

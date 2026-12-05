@@ -45,8 +45,9 @@ el proceso.
   de shaders en los 36 CU con resultados verificados, el DPM recorriendo todos los
   niveles, máx 59 °C y sin cuelgues. Pendientes que no bloquean: DIDT y AVFS.
 - **Fase 5:** memoria por proceso VMID1 e IB SDMA hacia una página host preparados y
-  probados con GPU simulada ([detalle](fase-5.md)). La prueba real `--vmid1` todavía
-  no se ha ejecutado; buffers, sparse, VMID 2-15 y `IOUserClient` siguen pendientes.
+  probados con GPU simulada ([detalle](fase-5.md)). El gestor `no_std` de buffers
+  VRAM pasa las pruebas de CPU, sin integración real todavía. La prueba `--vmid1`
+  no se ha ejecutado; buffers reales, sparse, VMID 2-15 y `IOUserClient` siguen pendientes.
 - **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:

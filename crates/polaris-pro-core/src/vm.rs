@@ -220,11 +220,11 @@ impl Vm {
     /// Devuelve las escrituras del directorio; las tablas se ponen a cero aparte
     /// ([`Vm::table_bytes`]).
     pub fn init_directory(&self, out: &mut [Write]) -> Result<usize, VmError> {
+        if self.tables > out.len() as u64 {
+            return Err(VmError::Range);
+        }
         let mut n = 0;
         for pde in self.first_pde..self.first_pde + self.tables {
-            if n == out.len() {
-                return Err(VmError::Range);
-            }
             out[n] = Write {
                 at_mc: self.pd_mc + pde * 8,
                 value: pde_value(self.table_mc(pde)?)?,
@@ -409,6 +409,18 @@ mod tests {
             Err(VmError::PhysicalAddress)
         );
         assert_eq!(pte::frag(9), 9 << 7);
+    }
+
+    #[test]
+    fn directory_rejects_short_output_without_partial_writes() {
+        let v = vm();
+        let sentinel = Write {
+            at_mc: 0xdead,
+            value: 0xbeef,
+        };
+        let mut out = [sentinel; 2];
+        assert_eq!(v.init_directory(&mut out), Err(VmError::Range));
+        assert_eq!(out, [sentinel; 2]);
     }
 
     #[test]
