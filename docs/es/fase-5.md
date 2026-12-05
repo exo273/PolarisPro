@@ -1,6 +1,6 @@
 # Fase 5: memoria por proceso y sparse
 
-**Estado:** en desarrollo. La etapa P está probada con la GPU simulada, **no** en la RX 580 real. No se ha probado aún que el IB SDMA use VMID1 en hardware, ni el gestor de buffers, ni sparse ni `IOUserClient`.
+**Estado:** en desarrollo. La etapa P está probada con la GPU simulada, **no** en la RX 580 real. Hay un gestor portátil de buffers VRAM probado solo en CPU. No se ha probado aún que el IB SDMA use VMID1 en hardware, ni los buffers reales, sparse ni `IOUserClient`.
 
 ## Etapa P — VMID1: una página de host desde un IB SDMA
 
@@ -10,10 +10,14 @@ En Linux VFIO, `--vmid1` ejecuta la etapa P **después de K** y en el mismo `pol
 
 **Advertencia:** `AMDGPU_PTE_PRT` (bit 51) figura reservado en GMC8/VI según `gmc_v8_0.c`. No afirmar que una página no residente devuelve ceros. Por ahora el mapeo sparse equivale a PTE inválida: mapear/desmapear en caliente requiere invalidar TLB y definir cómo responderá el driver a accesos no residentes, con pruebas en hardware.
 
+## Gestor portátil de buffers (preparación offline)
+
+`polaris-pro-core::buffer::BufferPool` no usa `alloc`: reserva ventanas de VRAM en bloques de 64 KiB con first-fit, handles con generación para rechazar referencias caducadas y contador de operaciones en vuelo. No recicla un rango mientras una operación lo retenga. Las pruebas verifican huecos, fragmentación, saturación, desbordamientos y una secuencia de mapear/desmapear/remapear una ventana virtual de 64 KiB con las PTE de `vm`. Esa secuencia **solo traduce en CPU**: el gestor todavía no programa hardware, no implementa residencia ni garantiza qué devuelve un acceso a páginas inválidas.
+
 ### Pendiente antes de cerrar la fase
 
 - Ejecutar P en la RX 580; diagnosticar registros y fallos de VM si el IB no escribe.
-- Gestor de buffers y transferencias bidireccionales verificadas desde espacio de usuario.
+- Integrar el gestor de buffers con VRAM real y transferencias bidireccionales verificadas desde espacio de usuario.
 - Prueba de remapeo/desmapeo de 64 KiB con invalidez de TLB y acceso real (no solo cálculo de PTE).
 - VMID 2-15, colas KCQ y `IOUserClient` para macOS. El criterio de `plan.md` sigue abierto.
 
