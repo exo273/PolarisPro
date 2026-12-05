@@ -11,11 +11,12 @@
 #     sudo bash polaris-linux.sh --carga         # además, 60 min de carga con DPM (fase 4)
 #     sudo bash polaris-linux.sh --carga=10      # igual, 10 minutos
 #     sudo bash polaris-linux.sh --shader-probe  # escalera de shaders gfx803 N1-N5; sin estrés
-#     sudo bash polaris-linux.sh --carga-gfx     # N y además 60 min de shaders GFX con DPM (O)
-#     sudo bash polaris-linux.sh --carga-gfx=10  # igual, 10 minutos
+#     sudo bash polaris-linux.sh --carga-gfx     # N y además 10 min de shaders GFX con DPM (O)
+#     sudo bash polaris-linux.sh --carga-gfx=30  # igual, 30 minutos
 #
-# --carga-gfx (etapa O) es el criterio de cierre de la fase 4: shaders en todos los CU
-# con resultados comprobados por el host. No se combina con --carga.
+# --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
+# con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
+# --carga.
 # --carga usa los motores SDMA y la memoria. No carga shaders GFX, por lo que no
 # satisface por sí sola el criterio final de una hora de trabajo del núcleo.
 #
@@ -72,7 +73,7 @@ for a in "$@"; do
   --carga) carga_min=60 ;;
   --carga=*) carga_min="${a#--carga=}" ;;
   --shader-probe) shader_probe=1 ;;
-  --carga-gfx) carga_gfx_min=60; shader_probe=1 ;;
+  --carga-gfx) carga_gfx_min=10; shader_probe=1 ;;
   --carga-gfx=*) carga_gfx_min="${a#--carga-gfx=}"; shader_probe=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;

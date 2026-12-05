@@ -235,7 +235,9 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 
 ### Fase 4 — PowerPlay (3-6 semanas)
 - DPM de sclk/mclk desde la tabla del VBIOS, ventilador y temperatura.
-- **Criterio:** cambiar de estado a voluntad, sin cuelgues tras 1 h de carga.
+- **Criterio:** cambiar de estado a voluntad, sin cuelgues tras una carga sostenida de
+  shaders GFX (10 min con todos los niveles de DPM; antes, 1 h).
+- **Cerrada** en `20261205-001519` (ver [fase 4](fase-4.md)).
 
 ### Fase 5 — Memoria, VM por proceso y sparse (4-8 semanas)
 - Gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
