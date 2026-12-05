@@ -1073,7 +1073,7 @@ fn gfx_load_stage(
     let _ = writeln!(text, "O: {out:?}");
     summary.push(if out.passed() {
         format!(
-            "gfx-O: OK ({} s de carga GFX, {} lotes de {} hilos, {} resultados comprobados, \\
+            "gfx-O: OK ({} s de carga GFX, {} lotes de {} hilos, {} resultados comprobados, \
              {} cambios de DPM, máx {} °C, ventilador {}-{} RPM)",
             out.seconds,
             out.batches,
@@ -1086,7 +1086,7 @@ fn gfx_load_stage(
         )
     } else {
         format!(
-            "gfx-O: FALLA ({}; {} s; {} lotes; {} resultados incorrectos; guarda {:#x}; \\
+            "gfx-O: FALLA ({}; {} s; {} lotes; {} resultados incorrectos; guarda {:#x}; \
              {} cambios de DPM sin llegar)",
             out.stopped
                 .as_deref()
@@ -1814,6 +1814,19 @@ mod tests {
             true,
             false
         ));
+    }
+
+    /// `20261205-001519` mostró `gfx-O: OK (... comprobados, \\` y la línea siguiente
+    /// con espacios: un `\\\\` en lugar de la continuación de cadena de Rust.
+    #[test]
+    fn summary_lines_have_no_literal_backslash() {
+        let src = include_str!("polaris-post.rs");
+        for (i, line) in src.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with('"') && t.contains("gfx-") {
+                assert!(!t.contains("\\\\"), "línea {}: {t}", i + 1);
+            }
+        }
     }
 
     #[test]

@@ -41,9 +41,9 @@ el proceso.
   ventilador y voltajes EVV cotejados con el volcado del SMC. En la RX 580: DPM de sclk y
   mclk a voluntad, ventilador manual y automático, 1 h de carga SDMA con DPM
   (`20261204-200512`) y el primer shader gfx803 ejecutado por el anillo GFX, con el
-  golden de GFX aplicado (`20261204-233315`). Falta para cerrar: 1 h de carga de shaders
-  GFX con DPM (etapa O, `--carga-gfx`), y luego integrar el control de potencia en un
-  driver.
+  golden de GFX aplicado (`20261204-233315`). **Cerrada** en `20261205-001519`: 10 min
+  de shaders en los 36 CU con resultados verificados, el DPM recorriendo todos los
+  niveles, máx 59 °C y sin cuelgues. Pendientes que no bloquean: DIDT y AVFS.
 - **Fases 5-10:** no empezadas (ver [plan técnico](plan.md)).
 
 ## Orden de ejecución

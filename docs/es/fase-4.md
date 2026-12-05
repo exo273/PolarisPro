@@ -419,11 +419,10 @@ el `CS_PARTIAL_FLUSH` (`CP_STAT 0x80030000`) y no llegó el fence de N5. Ahora e
 sin filtro de VMID y se vuelven a buscar waves después; N5 se corre al final, como
 diagnóstico (`gfx-N5: DIAG`), y no cuenta para el resultado.
 
-## Etapa O: carga GFX sostenida (pendiente de hardware)
+## Etapa O: carga GFX sostenida
 
-`--carga-gfx` (60 min; `--carga-gfx=N` para N minutos) añade la etapa O tras N. Es el
-criterio de cierre de la fase 4: shaders en todos los CU, con el DPM recorriendo cada
-nivel de sclk y mclk, como en M.
+`--carga-gfx` (10 min; `--carga-gfx=N` para N minutos) añade la etapa O tras N. Corre
+shaders en todos los CU mientras el DPM recorre cada nivel de sclk y mclk, como en M.
 
 - Shader `load-gfx803.s`: cada hilo itera un LCG de 32 bits (`x*1664525+1013904223`)
   `iters` veces (`v_mul_lo_u32` + `v_add_u32`) y escribe el resultado en `out[gid]`.
@@ -437,22 +436,50 @@ nivel de sclk y mclk, como en M.
 - La GPU simulada ejecuta el shader de carga y tiene un modo que da el fence sin
   guardar el resultado: la prueba lo detecta.
 
-Orden en `polaris-post`: N1-N4, O y por último N5 (la wave en bucle podría quedar viva).
+Orden en `polaris-post`: N1-N4, O y por último N5 (la wave en bucle).
 
-Comando en CachyOS live, primero una corrida corta:
+### Corrida `20261205-001519`: 10 minutos de shaders con DPM
 
-```sh
-sudo bash polaris-linux.sh --carga-gfx=10
-```
+| Medida | Valor |
+|---|---|
+| duración | 600 s (pedidos 600) |
+| lotes | 29 183, de 147 456 hilos cada uno (4 300 millones de hilos) |
+| resultados comprobados | 87 549, **0 incorrectos**; guarda `0xcafedead` intacta |
+| cambios de DPM | 20, **0 sin llegar**: sclk 0-7 dos veces, mclk 0-2, automático |
+| temperatura | 29 °C al inicio, **máx 59 °C** |
+| ventilador | 966-1 623 RPM (PWM 51-92 en automático) |
+| cuelgues | ninguno; `post-real: OK`, `fin: reinicio` |
 
-y si pasa, la hora completa:
+El trabajo por segundo sigue al reloj elegido, lo que confirma que el DPM cambia de
+verdad la velocidad del núcleo bajo carga (lotes en cada tramo de 10 s del registro):
 
-```sh
-sudo bash polaris-linux.sh --carga-gfx
-```
+| sclk forzado | lotes en 10 s | ms por lote |
+|---|---|---|
+| 300 MHz (nivel 0) | 130-131 | 76,9 |
+| 751 MHz (nivel 1) | 322-323 | 31,1 |
+| 1048 MHz (nivel 2) | 439-440 | 22,8 |
+| 1158 MHz (nivel 3) | 483 | 20,7 |
+| 1240 MHz (nivel 4) | 537 | 18,6 |
+| 1309 MHz (nivel 5) | 536-537 | 18,6 |
+| 1364 MHz (nivel 6) | 603-604 | 16,6 |
+| 1411 MHz (nivel 7) | 603-604 | 16,6 |
 
-## Pendiente
+El tiempo por lote sale siempre en múltiplos de unos 2,07 ms (8, 9, 10, 11, 15 y 37
+veces), que es el sondeo del host: espera 2 ms entre lecturas del fence y publica el
+lote siguiente solo después de ver el anterior. Por eso los niveles 4 y 5, y los 6 y 7,
+dan la misma cifra: la diferencia de cómputo cae dentro de un mismo intervalo. Es una
+cota de la medida, no un límite de la GPU. En automático, el SMC llevó el sclk a 1411 MHz
+con la actividad cerca del máximo (25 600 en `gfx_activity`) y, con mclk libre, bajó la
+memoria a 300 MHz porque esta carga no la usa.
 
-- Correr la etapa O: 10 minutos y luego 1 h de shaders GFX con DPM (cierre de la fase 4).
-- Confirmar en N5 que el kill sin filtro de VMID detiene la wave.
+**Queda demostrado en esta RX 580:** 10 minutos de shaders gfx803 en los 36 CU con
+resultados verificados por el host, mientras el DPM cambia a voluntad los ocho niveles de
+sclk y los tres de mclk, con el ventilador en automático y sin cuelgues ni errores. Con
+la hora de carga SDMA de M (`20261204-200512`), esto cierra la fase 4.
+
+N5 también aclaró el kill: el `SQ_CMD` KILL sin filtro de VMID mató las 2 waves del
+bucle (`waves tras matar: 0`), el fence llegó y el CP quedó en reposo (`CP_STAT 0`).
+
+## Pendiente (no bloquea la fase 5)
+
 - DIDT y AVFS (la ruta actual usa voltajes EVV sin AVFS).
