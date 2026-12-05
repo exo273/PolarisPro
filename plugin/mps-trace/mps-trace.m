@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Fase 1, paso C3: registra qué le pregunta MPS al MTLDevice para decidir si usa
 // kernels del driver (el "plugin MPS"). Solo en un proceso de prueba, con

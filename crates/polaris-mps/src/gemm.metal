@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // GEMM fp32 para AMD Polaris (gfx803). Tile de 128x128 por threadgroup,
 // 256 hilos (16x16), 8x8 resultados por hilo, K en bloques de 8 a traves de LDS.

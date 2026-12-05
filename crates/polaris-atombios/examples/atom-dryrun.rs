@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Ejecuta ASIC_Init (u otra tabla) contra una tarjeta simulada, sin hardware.
 //! Los registros guardan lo que se escribe y leen 0 al principio. Los pares índice/dato
 //! del SMC (`SMC_IND_INDEX_n`/`DATA_n`, 0x80..0x97) se simulan como memoria aparte.

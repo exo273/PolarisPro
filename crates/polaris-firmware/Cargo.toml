@@ -2,7 +2,7 @@
 name = "polaris-firmware"
 version = "0.1.0"
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 description = "Qué firmware de linux-firmware carga cada Polaris y lectura de sus cabeceras (no_std)"

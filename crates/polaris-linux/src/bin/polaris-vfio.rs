@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 3.3: lee la Polaris por VFIO, con amdgpu ya fuera, y compara con lo que se
 //! guardó antes con amdgpu cargado (`polaris-mmio --save`).
 //!

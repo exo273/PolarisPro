@@ -1,5 +1,6 @@
 #!/bin/bash
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # En este Tahoe x86_64 (OCLP) las kexts de terceros NO cargan en caliente:
 # `kmutil load` las mete en la coleccion auxiliar y se activan AL REINICIAR

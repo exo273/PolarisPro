@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Acceso a una Polaris desde espacio de usuario en Linux (fase 3).
 //!
 //! - [`find_polaris`]: tarjetas en `/sys/bus/pci/devices` con IDs de Polaris10/11/12 y

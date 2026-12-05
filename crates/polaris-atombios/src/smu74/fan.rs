@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! `SMU74_Discrete_FanTable`: la curva del ventilador que maneja el firmware del SMC,
 //! como `polaris10_thermal_setup_fan_table`.
 //!

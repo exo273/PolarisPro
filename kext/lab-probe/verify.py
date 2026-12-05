@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 """Inspección estática del kext de laboratorio; no instala ni carga nada."""
 import pathlib
 import plistlib

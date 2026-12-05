@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! `SMU74_Discrete_MCArbDramTimingTable`: los tiempos del árbitro de memoria para cada
 //! par (nivel de sclk, nivel de mclk), como `polaris10_program_memory_timing_parameters`.
 //!

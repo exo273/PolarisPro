@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Lectura de `vfio_iommu_type1_info` y elección de ventana IOVA, sin hardware.
 use polaris_linux::vfio::{choose_window, parse_iommu_info, IommuInfo, IovaRange};
 

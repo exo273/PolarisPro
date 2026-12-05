@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4, criterio de cierre: carga sostenida con el DPM encendido.
 //!
 //! SDMA0 y SDMA1 copian bloques de VRAM sin parar (COPY_LINEAR, como un `memcpy` de la

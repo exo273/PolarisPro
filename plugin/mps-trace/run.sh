@@ -1,5 +1,6 @@
 #!/bin/bash
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 # Corre la carga de prueba con mps-trace y escribe la tabla de consultas de MPS.
 #     plugin/mps-trace/run.sh [salida.tsv]
 #     PLUGIN=1 plugin/mps-trace/run.sh   # con polaris-mps (./scripts/build.sh antes)

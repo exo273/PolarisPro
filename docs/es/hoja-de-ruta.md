@@ -44,7 +44,23 @@ el proceso.
   golden de GFX aplicado (`20261204-233315`). **Cerrada** en `20261205-001519`: 10 min
   de shaders en los 36 CU con resultados verificados, el DPM recorriendo todos los
   niveles, máx 59 °C y sin cuelgues. Pendientes que no bloquean: DIDT y AVFS.
-- **Fases 5-10:** no empezadas (ver [plan técnico](plan.md)).
+- **Fase 5:** memoria por proceso VMID1 e IB SDMA hacia una página host preparados y
+  probados con GPU simulada ([detalle](fase-5.md)). La prueba real `--vmid1` todavía
+  no se ha ejecutado; buffers, sparse, VMID 2-15 y `IOUserClient` siguen pendientes.
+- **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
+- **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
+  recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:
+  supresión de ruido básica, reducción adaptativa para estudio y corrección de
+  contacto visual. Todavía no son funciones publicadas ni medidas.
+- **PCIe ReBAR:** el volcado `lspci.txt` de la corrida `20261205-001519`
+  (`collect/0000-02-00.0_67df_1da2-e366/`) contiene:
+  ```text
+  Capabilities: [200 v1] Physical Resizable BAR
+      BAR 0: current size: 256MB, supported: 256MB 512MB 1GB 2GB 4GB 8GB
+  ```
+  El manejo nativo en macOS está planificado, pero no se ha redimensionado ni
+  medido en este proyecto; hay que validar puente, firmware y recursos PCIe antes
+  de modificar BAR0.
 
 ## Orden de ejecución
 

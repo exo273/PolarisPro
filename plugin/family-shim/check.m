@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // App de prueba del shim: imprime familias y sale con 1 si no ve Metal 3 y Metal 4.
 //     plugin/family-shim/run.sh
 #import <Metal/Metal.h>

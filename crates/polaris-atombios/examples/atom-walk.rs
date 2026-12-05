@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Decodifica todas las tablas de comandos de una VBIOS sin ejecutarlas.
 //!     cargo run -p polaris-atombios --example atom-walk -- target/vbios/polaris.rom
 use polaris_atombios::atom::{decode, Interpreter, COMMAND_TABLES};

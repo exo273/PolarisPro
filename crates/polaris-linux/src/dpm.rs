@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4 en el hardware: subir las tablas de [`polaris_atombios::smu74::dpm`] al SMC,
 //! encender el DPM como `smu7_enable_dpm_tasks` + `smu7_start_thermal_controller`
 //! (Linux v6.12), forzar niveles y leer relojes, temperatura y ventilador.

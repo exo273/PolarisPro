@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // Kext de laboratorio CARGABLE, solo-C: SIN clase IOKit, SIN OSMetaClass, SIN
 // personalidad. El arranque del modulo (kmod_info.start) ejecuta Rust en el
 // kernel y registra el resultado; stop limpia. No reclama hardware.

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Paquetes del SDMA v3 (`tonga_sdma_pkt_open.h`, `sdma_v3_0.c`).
 
 use crate::{hi, lo, Full, Stream};

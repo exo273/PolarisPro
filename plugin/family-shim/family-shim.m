@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Fase 1, paso C1: hace que UN proceso de prueba vea las familias Metal 3 y Metal 4.
 // Solo se carga con DYLD_INSERT_LIBRARIES en binarios propios; no se instala en

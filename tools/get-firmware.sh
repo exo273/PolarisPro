@@ -1,5 +1,6 @@
 #!/bin/bash
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # Baja de linux-firmware el firmware amdgpu de una familia Polaris a target/firmware/.
 # No se versiona: es de AMD (LICENSE.amdgpu, se copia junto a los archivos).

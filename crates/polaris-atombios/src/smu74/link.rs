@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Niveles de enlace PCIe (`SMU74_Discrete_LinkLevel`) y estado ULV (`SMU74_Discrete_Ulv`).
 //!
 //! - [`PcieCaps`]: lo que soportan la GPU y el puerto donde está conectada

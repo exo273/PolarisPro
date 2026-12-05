@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 # GEMM por lotes (atencion) en PyTorch MPS para calibrar la politica del plugin.
 import time, statistics, torch
 dev = torch.device("mps"); sync = torch.mps.synchronize

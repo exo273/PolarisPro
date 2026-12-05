@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // Fase 1, paso C2: objetos MTL4 de prueba sobre memoria de CPU (backend falso).
 // No ejecutan nada en la GPU. Sirven para ver qué acepta Metal.framework y qué
 // llamadas hace una app, antes de tener el driver propio.

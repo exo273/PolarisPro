@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Comprueba `polaris_firmware::plan` contra lo que cargó amdgpu de verdad.
 //!
 //!     sudo ./polaris-fwcheck <dir>   # dir: los .bin de /lib/firmware/amdgpu ya descomprimidos

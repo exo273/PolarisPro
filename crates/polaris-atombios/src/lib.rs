@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Lector de AtomBIOS para Polaris: solo lee una copia de la ROM en memoria.
 //!
 //! Las estructuras siguen `drivers/gpu/drm/amd/include/atombios.h` de Linux (MIT).

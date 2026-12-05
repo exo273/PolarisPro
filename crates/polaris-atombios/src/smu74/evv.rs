@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Voltajes de fuga (EVV) de cada chip, como `smu7_get_evv_voltages` en Polaris.
 //!
 //! La tabla de búsqueda de VDDC trae IDs `0xff01..0xff08` en vez de mV. amdgpu ejecuta la

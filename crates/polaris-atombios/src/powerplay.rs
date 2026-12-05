@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Tabla PowerPlay de Tonga/Polaris (`ATOM_Tonga_POWERPLAYTABLE`, revisión de formato 7).
 //!
 //! Estructuras empaquetadas (`#pragma pack(1)`) de `pptable_v1_0.h` de Linux (MIT).

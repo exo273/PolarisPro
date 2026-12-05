@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Prueba contra la VBIOS real de la Sapphire Nitro+ RX 580 8 GB (113-3E366DU-S4Y).
 //!
 //! La ROM no se versiona: se vuelca con `python3 tools/dump-vbios.py`. Sin ella,

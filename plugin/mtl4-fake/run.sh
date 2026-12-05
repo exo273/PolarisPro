@@ -1,5 +1,6 @@
 #!/bin/bash
-# Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
 # Compila el backend MTL4 falso y la app de prueba, y la corre con este backend y
 # con el shim de familias (C1). Solo afecta a esa app: nada se instala.
 set -euo pipefail

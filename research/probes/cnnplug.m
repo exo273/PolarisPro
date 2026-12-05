@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 // Sonda: qué entrega MPS a un plugin de MPSCNNConvolution.
 //
 // Firmas sacadas de los metadatos ObjC de AMDRadeonX6000MTLDriver (Navi, Tahoe):

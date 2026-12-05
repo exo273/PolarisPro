@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-license-file = "LICENSE.md"
+license = "GPL-3.0-only"
 repository = "https://github.com/exo273/PolarisPro"
 
 [profile.release]

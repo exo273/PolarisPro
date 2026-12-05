@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4: arma desde la VBIOS el `SclkSetting` de cada nivel de sclk y la
 //! `SclkFcwRangeTable`, y si se le da la salida de `polaris-smcdump`, los compara con
 //! lo que amdgpu dejó en la RAM del SMC.

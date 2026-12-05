@@ -3,7 +3,7 @@ name = "polaris-pro-core"
 version = "0.1.0"
 description = "Núcleo portable no_std de PolarisPro; sin acceso a hardware en este crate"
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 

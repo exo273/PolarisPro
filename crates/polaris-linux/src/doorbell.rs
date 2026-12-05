@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Índices 32-bit de puerta de Polaris10 (`amdgpu_doorbell.h`).
 
 /// BAR de doorbells: sólo una escritura de 32 bits en un offset acotado.

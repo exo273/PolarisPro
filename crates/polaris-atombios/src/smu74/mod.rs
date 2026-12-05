@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Raimundo Gonzalez. PolyForm Strict 1.0.0, see LICENSE.md.
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
 //! Fase 4: la parte de `SMU74_Discrete_DpmTable` que sale de la VBIOS (Polaris10/11/12).
 //!
 //! Sigue `polaris10_smumgr.c` de Linux:
