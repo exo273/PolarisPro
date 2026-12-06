@@ -68,14 +68,26 @@ pub struct MapRequest {
     pub pd_pfn: u32,
     /// SH_MEM_BASES, SH_MEM_CONFIG, SH_MEM_APE1_BASE y SH_MEM_APE1_LIMIT.
     pub sh: [u32; 4],
+    /// `res->vmid_mask` de `pm_set_resources_vi`: un bit por VMID KFD (VMID8 =
+    /// 1<<8, VMID9 = 1<<9). Sin este campo una segunda cola de usuario no
+    /// podría anunciar su VMID al scheduler del MEC.
+    pub vmid_mask: u32,
 }
 
-/// `pm_set_resources_vi` para una cola de usuario en la primera ranura.
-pub fn set_resources(s: &mut Stream) -> Result<(), Full> {
+/// `pm_set_resources_vi` para una cola de usuario. `bitfields2` empaqueta
+/// `vmid_mask:16 | unmap_latency:8 | reserved1:5 | queue_type:3`
+/// (kfd_pm4_headers_vi.h). KFD copia `res->vmid_mask` tal cual
+/// (kfd_packet_manager_vi.c): VMID8 -> 0x2001_0100, VMID9 -> 0x2001_0200.
+pub fn set_resources(s: &mut Stream, vmid_mask: u32) -> Result<(), Full> {
+    if vmid_mask >> 16 != 0 {
+        return Err(Full);
+    }
+    let bitfields2 = vmid_mask
+        | (1u32 << 16) // unmap_latency = KFD_UNMAP_LATENCY_MS/100 = 1
+        | (1u32 << 29); // queue_type = hsa_interface_queue_hiq
     s.emit(&[
         packet3(SET_RESOURCES, 6),
-        // VMID8 (primera VMID KFD en GFX8), unmap_latency=1, queue_type=HIQ.
-        0x2001_0100,
+        bitfields2,
         // Cola única de esta sonda. El bitmap completo de KFD depende de
         // cp_queue_bitmap y de la transformación pipe*8+queue del ASIC; no se
         // sustituye por una máscara inventada. GWS sí es literalmente ~0.
@@ -204,7 +216,7 @@ mod tests {
         // Valores generados por clang con kfd_pm4_headers_vi.h, no calculados
         // otra vez por la implementación Rust.
         let mut resources = [0u32; 8];
-        set_resources(&mut Stream::new(&mut resources)).unwrap();
+        set_resources(&mut Stream::new(&mut resources), 1 << 8).unwrap();
         assert_eq!(
             resources,
             [
@@ -218,6 +230,16 @@ mod tests {
                 0
             ],
             "GWS sigue set_sched_resources (~0); la cola única conserva su bitmap"
+        );
+        // VMID9: solo cambia vmid_mask (bit 9 de bitfields2); el resto es igual.
+        let mut resources9 = [0u32; 8];
+        set_resources(&mut Stream::new(&mut resources9), 1 << 9).unwrap();
+        assert_eq!(resources9[1], 0x2001_0200, "VMID9 -> vmid_mask bit 9");
+        assert_eq!(resources9[0], packet3(SET_RESOURCES, 6));
+        // vmid_mask de 17 bits no cabe en el campo: se rechaza antes de emitir.
+        assert_eq!(
+            set_resources(&mut Stream::new(&mut [0u32; 8]), 1 << 16),
+            Err(Full)
         );
 
         let mut ib = [0u32; 23];

@@ -361,7 +361,7 @@ fn kiq_submit(
                 step,
             )
             .map_err(Error::GartReadback)?;
-            runlist::set_resources(&mut stream).expect("caben");
+            runlist::set_resources(&mut stream, request.vmid_mask).expect("caben");
             // Sonda de frontera: si el fence final vuelve a faltar, estos dos
             // valores distinguen SET_RESOURCES del procesamiento de la runlist.
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 16), RESOURCES_DONE).expect("caben");
