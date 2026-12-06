@@ -206,36 +206,24 @@ fn teardown(
     direct_hqd: bool,
     step: &mut dyn FnMut(&str),
 ) -> bool {
-    step("U: teardown global; dequeue solo en el camino directo");
-    let drained = if direct_hqd {
-        select_user(c);
-        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
-        // Solo con evidencia host completa puede permitirse leer ACTIVE.
-        let drained = responsive
-            && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
-        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
+    step("U: teardown global; dequeue de la ranura de usuario en ambos caminos");
+    // Desaloja la ranura de usuario (MEC1/pipe0/q0) para limpiar CP_HQD_ACTIVE.
+    // El UNMAP_QUEUES (HWS) NO lo limpia en gfx8: el flag de la ranura queda en
+    // 1 aunque la cola salga de la runlist (verificado en HW: esperar
+    // TIMEOUT_US*4 tras el unmap no lo baja, y la corrida siguiente lo hereda:
+    // W abortaba con ActiveQueue(1) y U con DequeueTimeout). El camino directo
+    // ya hacía este dequeue; ahora el HWS también, con el mismo mecanismo. En
+    // el camino de fallo solo se escribe (sin leer ACTIVE): la GPU podría
+    // estar colgada y una lectura MMIO podría colgar la corrida.
+    select_user(c);
+    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
+    let drained = responsive
+        && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
+    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
+    if direct_hqd {
         c.reg_write(g::CP_HQD_PQ_RPTR, 0);
         c.reg_write(g::CP_HQD_PQ_WPTR, 0);
-        drained
-    } else {
-        // MAP_QUEUES deja al MEC elegir la ranura: no se puede asumir q0.
-        // UNMAP_QUEUES por KIQ confirmó el fence (RUNLIST_DONE), pero el MEC
-        // es quien desactiva la cola (CP_HQD_ACTIVE=0) al procesar el paquete,
-        // de forma asíncrona respecto a ese fence (kfd_device_queue_manager:
-        // unmap_queues_cpsch manda el paquete y resetea el fence; el MEC hace
-        // la limpieza). El MEC aún corre aquí (U lo des-haltó para ejecutar),
-        // así que espera que la ranura de usuario quede inactiva ANTES de
-        // re-haltar el MEC más abajo: si el halt congela CP_HQD_ACTIVE=1, la
-        // siguiente KCQ (W) se lo encuentra y aborta con ActiveQueue. En el
-        // camino de fallo no se lee: la GPU podría estar colgada.
-        if responsive {
-            select_user(c);
-            wait_for(c, TIMEOUT_US * 4, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0)
-                .is_some()
-        } else {
-            true
-        }
-    };
+    }
     c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     // Todo este estado se capturó antes de activar la cola: ninguna lectura
     // adicional puede bloquear el teardown tras un timeout de ejecución.
@@ -1503,10 +1491,10 @@ mod tests {
                 return Err("UNMAP_QUEUES simulado incompleto".into());
             }
             g.mapped = false;
-            // El MEC desactiva la cola al procesar el UNMAP_QUEUES:
-            // CP_HQD_ACTIVE -> 0. Es asíncrono respecto al fence (RUNLIST_DONE)
-            // en HW; el test lo modela aquí, al completar el paquete.
-            g.regs.insert(g::CP_HQD_ACTIVE, 0);
+            // El UNMAP_QUEUES (HWS) NO limpia CP_HQD_ACTIVE en gfx8: la cola
+            // sale de la runlist, pero el flag de la ranura queda en 1 (verificado
+            // en HW). El flag lo limpia el dequeue explícito del teardown (ver
+            // handler CP_HQD_DEQUEUE_REQUEST), no este paquete.
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
@@ -1560,7 +1548,6 @@ mod tests {
         assert!(g.writes.iter().all(|&(r, _)| {
             r != gmc::CP_MQD_BASE_ADDR
                 && r != gmc::CP_HQD_ACTIVE
-                && r != gmc::CP_HQD_DEQUEUE_REQUEST
                 && r != gmc::CP_HQD_PQ_RPTR
                 && r != gmc::CP_HQD_PQ_WPTR
         }));
@@ -1595,8 +1582,12 @@ mod tests {
         assert!(matches!(error, Error::Check(message) if message.contains("UNMAP_QUEUES")));
         let g = inner.borrow();
         assert!(g.mapped, "el fallo conserva el estado para VFIO reset");
+        // El teardown hace el dequeue explícito de la ranura de usuario en ambos
+        // caminos (incluso tras el fallo del UNMAP), así CP_HQD_DEQUEUE_REQUEST
+        // sí se escribe. Lo que sigue prohibido es tocar RPTR/WPTR (solo el
+        // camino directo los resetea) y adivinar el HQD por otro medio.
         assert!(g.writes.iter().all(|&(r, _)| {
-            r != gmc::CP_HQD_DEQUEUE_REQUEST && r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
+            r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
         }));
     }
 
