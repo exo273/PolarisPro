@@ -9,7 +9,7 @@ use polaris_regs::gmc_8_1::{fields as f, mm as m};
 use polaris_regs::oss_3_0::{fields as sf, mm as o};
 
 use crate::rings::{self, HostMem, RingLayout, RING_BYTES};
-use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, TIMEOUT_US};
+use crate::smu_load::{flush_hdp, wait_for, Vram, TIMEOUT_US};
 
 pub fn enable(c: &mut dyn Card, vm: &Vm, dummy_page_mc: u64) -> Result<(), &'static str> {
     if !(1..16).contains(&vm.vmid)
@@ -37,6 +37,19 @@ pub fn enable(c: &mut dyn Card, vm: &Vm, dummy_page_mc: u64) -> Result<(), &'sta
         (dummy_page_mc >> 12) as u32,
     );
     c.reg_write(m::VM_CONTEXT1_CNTL2, 4);
+    // `gmc_v8_0_gart_enable` deja activado el bit de identidad, pero también
+    // anula la apertura en la que ese modo es efectivo. Para usar el directorio
+    // recién programado deben quedar ambas aperturas y su offset en cero; si
+    // sólo se cambia el bit, una apertura heredada podría seguir capturando la
+    // VA del IB/destino antes de consultar la tabla.
+    let l2 = c.reg_read(m::VM_L2_CNTL);
+    c.reg_write(
+        m::VM_L2_CNTL,
+        f::VM_L2_CNTL::CONTEXT1_IDENTITY_ACCESS_MODE.set(l2, 1),
+    );
+    c.reg_write(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR, 0);
+    c.reg_write(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR, 0);
+    c.reg_write(m::VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET, 0);
     c.reg_write(base, (vm.pd_mc >> 12) as u32);
     let ctrl = c.reg_read(m::VM_CONTEXT1_CNTL);
     let ctrl = f::VM_CONTEXT1_CNTL::ENABLE_CONTEXT.set(ctrl, 1);
@@ -65,12 +78,14 @@ fn write_entry(vram: &mut Vram, c: &mut dyn Card, w: Write, fb: u64) {
 /// GART/VMID0. El anillo, las tablas y el IB se escriben por sus direcciones MC.
 /// En todo fallo se detiene SDMA y se deshabilita el contexto antes de desmapear
 /// la memoria host, incluso si el fence llegó pero el dato no apareció.
+#[allow(clippy::too_many_arguments)]
 pub fn probe_sdma(
     c: &mut dyn Card,
     layout: &RingLayout,
     vm: &Vm,
     scratch_mc: u64,
     target: &dyn HostMem,
+    fence_va: u64,
     log: &mut String,
     step: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
@@ -82,8 +97,10 @@ pub fn probe_sdma(
         || target.len() < PAGE as usize
         || !target.bus_addr().is_multiple_of(PAGE)
         || !scratch_mc.is_multiple_of(PAGE)
+        || fence_va & 3 != 0
+        || fence_va >= (1 << 40)
         || vm.window().0 > VA
-        || vm.window().1 < VA + PAGE
+        || vm.window().1 < VA + 2 * PAGE
     {
         return Err("VMID1: layout o IOVA inválidos".into());
     }
@@ -124,34 +141,57 @@ pub fn probe_sdma(
     for w in entries[..n].iter().copied() {
         write_entry(&mut vram, c, w, fb);
     }
-    let n = vm
-        .map(
+    // El INDIRECT de SDMA v3 recibe una VA del VMID, no una dirección MC: el
+    // hardware también traduce la lectura del IB. Se dejan el IB y el destino en
+    // PTEs separadas para que un fallo de lectura del IB no se confunda con uno
+    // de la escritura.
+    const IB_VA: u64 = VA + PAGE;
+    const IB_DWORDS: u32 = 16;
+    for (what, va, backing, access) in [
+        (
+            "destino",
             VA,
-            PAGE,
             Backing::System {
                 bus: target.bus_addr(),
             },
             Access::RW,
-            &mut entries,
-        )
-        .map_err(|e| format!("map: {e:?}"))?;
-    if n != 1 {
-        return Err("VMID1: esperaba una PTE".into());
+        ),
+        (
+            "IB",
+            IB_VA,
+            Backing::Vram {
+                mc: scratch_mc + PAGE,
+            },
+            Access {
+                read: true,
+                write: false,
+                execute: true,
+            },
+        ),
+    ] {
+        let n = vm
+            .map(va, PAGE, backing, access, &mut entries)
+            .map_err(|e| format!("map {what}: {e:?}"))?;
+        if n != 1 {
+            return Err(format!("VMID1: esperaba una PTE para {what}"));
+        }
+        write_entry(&mut vram, c, entries[0], fb);
     }
-    write_entry(&mut vram, c, entries[0], fb);
     target.write32(0, GUARD);
     target.write32(4, GUARD);
+    target.write32(8, 0);
+    target.write32(12, 0);
     step("VMID1: configurar traducción y preparar SDMA");
     flush_hdp(c);
     enable(c, vm, scratch_mc).map_err(str::to_owned)?;
     let result = (|| {
-        let mut ib = [sdma::RING_NOP; 16];
+        let mut ib = [sdma::RING_NOP; IB_DWORDS as usize];
         let mut ib_stream = Stream::new(&mut ib);
         sdma::write_linear(&mut ib_stream, VA, &[SIGNATURE]).map_err(|_| "IB lleno")?;
         let ib_off = scratch_mc - fb + PAGE;
         let ring_off = layout.sdma_ring;
         // Guardar el IB en una página distinta; la primera página es el destino
-        // de fallos y permanece vacía.
+        // de fallos y permanece vacía. La VA IB_VA apunta a esta misma página.
         for (i, dw) in ib.into_iter().enumerate() {
             vram.write32(c, ib_off + i as u64 * 4, dw);
         }
@@ -161,13 +201,25 @@ pub fn probe_sdma(
         vram.write32(c, layout.wb, 0);
         vram.write32(c, layout.wb + 96, 0);
         rings::sdma_start(c, layout, 0, false, false, step);
-        let mut ring = [sdma::RING_NOP; 16];
+        let mut ring = [sdma::RING_NOP; 32];
         let mut s = Stream::new(&mut ring);
-        // sdma_v3_0_ring_emit_ib: el IB debe terminar en frontera de 8 dwords;
-        // con WPTR inicial 0, insertar dos NOP antes de los 6 dwords de INDIRECT.
-        s.emit(&[sdma::RING_NOP; 2]).map_err(|_| "anillo lleno")?;
-        sdma::indirect(&mut s, 1, scratch_mc + PAGE, 16).map_err(|_| "anillo lleno")?;
-        sdma::fence(&mut s, layout.mc(layout.wb + 96), 0x51, false).map_err(|_| "anillo lleno")?;
+        // FENCE previo VMID0: si llega pero el posterior no, el anillo se
+        // detuvo al traer/ejecutar el IB de VMID1. Si ambos llegan y falta la
+        // firma, el IB se ejecutó y falló la traducción del destino host.
+        sdma::fence(&mut s, fence_va + 4, 0x50, false).map_err(|_| "anillo lleno")?;
+        // sdma_v3_0_ring_emit_ib: el IB debe terminar en frontera de 8 dwords.
+        // El FENCE (con su NOP de workaround) ocupa 7: tres NOP dejan el
+        // INDIRECT en el dword 10 y su final en el 16.
+        s.emit(&[sdma::RING_NOP; 3]).map_err(|_| "anillo lleno")?;
+        sdma::indirect(&mut s, 1, IB_VA, IB_DWORDS).map_err(|_| "anillo lleno")?;
+        // FENCE VMID0 por GART hacia una palabra separada de la misma página
+        // host. Así el fence del anillo y el dato del IB se comprueban sin
+        // depender de lecturas VRAM después de un posible fallo VMID1.
+        sdma::fence(&mut s, fence_va, 0x51, false).map_err(|_| "anillo lleno")?;
+        // SDMA3 tiene align_mask=0xf: el WPTR se publica en bloques de 16
+        // dwords (`amdgpu_ring_commit`). Un WPTR de 24 dwords deja el anillo
+        // sin consumir; el resto del búfer ya está relleno con NOP.
+        debug_assert_eq!(ring.len() % 16, 0);
         for (i, dw) in ring.into_iter().enumerate() {
             vram.write32(c, ring_off + i as u64 * 4, dw);
         }
@@ -175,29 +227,102 @@ pub fn probe_sdma(
         step("VMID1: publicar IB por WPTR y sondear host/fence");
         let halted = c.reg_read(o::SDMA0_F32_CNTL);
         c.reg_write(o::SDMA0_F32_CNTL, sf::SDMA0_F32_CNTL::HALT.set(halted, 0));
-        c.reg_write(o::SDMA0_GFX_RB_WPTR, 16 * 4);
+        c.reg_write(o::SDMA0_GFX_RB_WPTR, ring.len() as u32 * 4);
+        // Todo el sondeo posterior es memoria host (coherente) y registros.
         let elapsed = wait_for(c, TIMEOUT_US, |c| {
-            invalidate_hdp(c);
-            target.read32(0) == SIGNATURE && vram.read32(c, layout.wb + 96) == 0x51
+            target.read32(0) == SIGNATURE
+                && target.read32(8) == 0x51
+                && c.reg_read(o::SDMA0_GFX_RB_RPTR) == c.reg_read(o::SDMA0_GFX_RB_WPTR)
         });
         let seen = target.read32(0);
         let guard = target.read32(4);
+        let fence = target.read32(8);
+        let pre = target.read32(12);
+        // Persistir los datos host antes de tocar registros de fallo: si una
+        // lectura MMIO posterior bloquea la corrida, el diagnóstico base queda
+        // igualmente en post-real-pasos.txt.
+        step(&format!(
+            "VMID1: sondeo terminado: host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x}, espera {elapsed:?}"
+        ));
+        if seen != SIGNATURE || guard != GUARD || fence != 0x51 || pre != 0x50 {
+            // Primero los registros del anillo: distinguen un SDMA que no arrancó
+            // (RPTR/WPTR quietos) de uno que consumió y quedó detenido en la
+            // traducción. Cada lectura queda registrada antes de ejecutarse por
+            // si el acceso MMIO no completa.
+            let regs = [
+                ("SDMA0_GFX_RB_CNTL", o::SDMA0_GFX_RB_CNTL),
+                ("SDMA0_GFX_RB_BASE", o::SDMA0_GFX_RB_BASE),
+                ("SDMA0_GFX_RB_BASE_HI", o::SDMA0_GFX_RB_BASE_HI),
+                ("SDMA0_GFX_RB_RPTR", o::SDMA0_GFX_RB_RPTR),
+                ("SDMA0_GFX_RB_WPTR", o::SDMA0_GFX_RB_WPTR),
+                ("SDMA0_F32_CNTL", o::SDMA0_F32_CNTL),
+                ("SDMA0_GFX_IB_CNTL", o::SDMA0_GFX_IB_CNTL),
+                ("VM_CONTEXT0_CNTL", m::VM_CONTEXT0_CNTL),
+                ("VM_CONTEXT1_CNTL", m::VM_CONTEXT1_CNTL),
+                (
+                    "VM_CONTEXT0_PROTECTION_FAULT_STATUS",
+                    m::VM_CONTEXT0_PROTECTION_FAULT_STATUS,
+                ),
+                (
+                    "VM_CONTEXT0_PROTECTION_FAULT_ADDR",
+                    m::VM_CONTEXT0_PROTECTION_FAULT_ADDR,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_STATUS",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_STATUS,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_ADDR",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_ADDR,
+                ),
+                ("VM_L2_CNTL", m::VM_L2_CNTL),
+                ("SRBM_STATUS", o::SRBM_STATUS),
+            ];
+            for (name, reg) in regs {
+                step(&format!("VMID1: leyendo {name}"));
+                let value = c.reg_read(reg);
+                step(&format!("VMID1: {name} {value:#010x}"));
+                let _ = writeln!(log, "VMID1 diag: {name} {value:#010x}");
+            }
+            let msg = format!(
+                "VMID1: escritura/fence no verificados (host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x})"
+            );
+            let _ = writeln!(log, "{msg}");
+            step(&msg);
+            return Err(msg);
+        }
         let fault = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS);
+        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_STATUS");
+        let fault_addr = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR);
+        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_ADDR");
+        let fault_client = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT);
+        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT");
         let rptr = c.reg_read(o::SDMA0_GFX_RB_RPTR);
         let wptr = c.reg_read(o::SDMA0_GFX_RB_WPTR);
-        let _ = writeln!(log, "VMID1: host {seen:#x}, guarda {guard:#x}, fence {:#x}, RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, espera {elapsed:?}", vram.read32(c, layout.wb + 96));
-        if elapsed.is_none() || guard != GUARD || fault != 0 || rptr != wptr {
-            return Err("VMID1: sin escritura verificada, fallo de VM o anillo no drenado".into());
+        step(&format!(
+            "VMID1: diagnóstico: RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}"
+        ));
+        let _ = writeln!(log, "VMID1: host {seen:#x}, guarda {guard:#x}, fence {fence:#x}, RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}, espera {elapsed:?}");
+        if elapsed.is_none()
+            || seen != SIGNATURE
+            || fence != 0x51
+            || pre != 0x50
+            || guard != GUARD
+            || fault != 0
+            || rptr != wptr
+        {
+            return Err(
+                "VMID1: sin escritura/fence verificado, fallo de VM o anillo no drenado".into(),
+            );
         }
         Ok(())
     })();
-    rings::sdma_halt(c);
-    let ctrl = c.reg_read(m::VM_CONTEXT1_CNTL);
-    c.reg_write(
-        m::VM_CONTEXT1_CNTL,
-        f::VM_CONTEXT1_CNTL::ENABLE_CONTEXT.set(ctrl, 0),
-    );
+    rings::sdma_halt_write_only(c);
+    step("VMID1: SDMA detenido tras el sondeo");
+    c.reg_write(m::VM_CONTEXT1_CNTL, 0);
+    step("VMID1: contexto deshabilitado");
     c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << vm.vmid);
+    step("VMID1: invalidación final solicitada");
     result
 }
 
@@ -210,6 +335,8 @@ mod tests {
 
     #[test]
     fn vmid1_programs_two_level_translation_without_touching_vmid0() {
+        use polaris_atombios::atom::Card;
+        use polaris_regs::gmc_8_1::fields as gf;
         let mut g = FakeGpu::new();
         let vm = Vm::with_tables(
             1,
@@ -220,8 +347,18 @@ mod tests {
         )
         .unwrap();
         let context0 = g.reg(m::VM_CONTEXT0_CNTL);
+        let l2 = gf::VM_L2_CNTL::CONTEXT1_IDENTITY_ACCESS_MODE.set(g.reg(m::VM_L2_CNTL), 0);
+        g.reg_write(m::VM_L2_CNTL, l2);
+        g.reg_write(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR, 0x123);
         enable(&mut g, &vm, MC_BASE + 0x1105_0000).unwrap();
         assert_eq!(g.reg(m::VM_CONTEXT0_CNTL), context0);
+        assert_eq!(
+            gf::VM_L2_CNTL::CONTEXT1_IDENTITY_ACCESS_MODE.get(g.reg(m::VM_L2_CNTL)),
+            1
+        );
+        assert_eq!(g.reg(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR), 0);
+        assert_eq!(g.reg(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR), 0);
+        assert_eq!(g.reg(m::VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET), 0);
         assert_eq!(
             g.reg(m::VM_CONTEXT1_PAGE_TABLE_BASE_ADDR),
             (vm.pd_mc >> 12) as u32
@@ -245,6 +382,7 @@ mod tests {
 
     #[test]
     fn vmid1_sdma_indirect_writes_host_through_page_table() {
+        use crate::gart::{self, GartLayout, GART_START};
         use crate::rings::{HostMem, RingLayout};
         let mut g = FakeGpu::new();
         let host = g.host_mem(0x4000_0000, 4096);
@@ -257,6 +395,14 @@ mod tests {
             1,
         )
         .unwrap();
+        // K deja activo el modo identidad heredado del GART de arranque.
+        let gart = GartLayout::new(0x820_0000, MC_BASE, 0x4000_0000).unwrap();
+        gart::enable(&mut g, &gart).unwrap();
+        assert_eq!(
+            polaris_regs::gmc_8_1::fields::VM_L2_CNTL::CONTEXT1_IDENTITY_ACCESS_MODE
+                .get(g.reg(m::VM_L2_CNTL)),
+            1
+        );
         let mut log = String::new();
         let result = probe_sdma(
             &mut g,
@@ -264,12 +410,23 @@ mod tests {
             &vm,
             MC_BASE + 0x1104_4000,
             &host,
+            GART_START + 8,
             &mut log,
             &mut |_| {},
         );
         assert!(result.is_ok(), "{result:?}; {log}");
+        assert_eq!(
+            polaris_regs::gmc_8_1::fields::VM_L2_CNTL::CONTEXT1_IDENTITY_ACCESS_MODE
+                .get(g.reg(m::VM_L2_CNTL)),
+            1
+        );
+        assert_eq!(g.reg(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR), 0);
+        assert_eq!(g.reg(m::VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR), 0);
+        assert_eq!(g.reg(m::VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET), 0);
         assert_eq!(host.read32(0), 0xdead_beef);
         assert_eq!(host.read32(4), 0xcafe_dead);
+        assert_eq!(host.read32(8), 0x51);
+        assert_eq!(host.read32(12), 0x50);
     }
 
     #[test]
@@ -294,6 +451,7 @@ mod tests {
             &vm,
             MC_BASE + 0x1104_4000,
             &host,
+            0x1000,
             &mut log,
             &mut |_| {}
         )

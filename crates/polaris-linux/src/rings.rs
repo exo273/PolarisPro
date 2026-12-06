@@ -212,6 +212,28 @@ pub fn sdma_halt(c: &mut dyn Card) {
     }
 }
 
+/// Detiene SDMA con escrituras puras, sin leer registros. Para rutas de fallo
+/// donde una lectura MMIO podría no completarse.
+pub fn sdma_halt_write_only(c: &mut dyn Card) {
+    use oss_3_0::{fields as f, mm as o};
+    for (rb, ib, f32) in [
+        (
+            o::SDMA0_GFX_RB_CNTL,
+            o::SDMA0_GFX_IB_CNTL,
+            o::SDMA0_F32_CNTL,
+        ),
+        (
+            o::SDMA1_GFX_RB_CNTL,
+            o::SDMA1_GFX_IB_CNTL,
+            o::SDMA1_F32_CNTL,
+        ),
+    ] {
+        c.reg_write(rb, 0);
+        c.reg_write(ib, 0);
+        c.reg_write(f32, f::SDMA0_F32_CNTL::HALT.set(0, 1));
+    }
+}
+
 /// Desplazamiento de registros de SDMA1 respecto de SDMA0 (`SDMA1_REGISTER_OFFSET`).
 pub const SDMA1_OFFSET: u32 = 0x200;
 

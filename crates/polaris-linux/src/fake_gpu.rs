@@ -174,31 +174,67 @@ impl FakeGpu {
         host.insert(wb, new);
     }
 
-    fn mc_write_vmid(&mut self, vmid: u32, addr: u64, value: u32) {
+    fn vm_access_fault(&mut self, addr: u64) {
         use gmc_8_1::mm as m;
-        use polaris_pro_core::vm::{pte, translate};
-        if vmid == 0 {
-            self.mc_write(addr, value);
-            return;
-        }
+        self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
+        self.regs
+            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+    }
+
+    /// Traduce una VA del VMID usando el directorio real del fake. Los fallos
+    /// quedan en los registros que ve `polaris-post`, como en hardware.
+    fn vm_translate(&mut self, vmid: u32, addr: u64) -> Option<(u64, u64)> {
+        use gmc_8_1::mm as m;
+        use polaris_pro_core::vm::translate;
         let base = if vmid < 8 {
             m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR + vmid
         } else {
             m::VM_CONTEXT8_PAGE_TABLE_BASE_ADDR + vmid - 8
         };
         let pd = u64::from(self.reg(base)) << 12;
+        if self.reg(m::VM_CONTEXT1_CNTL) & 1 == 0 {
+            return None;
+        }
         let mut read = |mc: u64| {
             let off = Self::mc_to_vram(mc);
             u64::from(self.vram.get(&off).copied().unwrap_or(0))
                 | u64::from(self.vram.get(&(off + 4)).copied().unwrap_or(0)) << 32
         };
-        if self.reg(m::VM_CONTEXT1_CNTL) & 1 == 0 {
+        match translate(pd, addr, &mut read) {
+            Some(v) => Some(v),
+            None => {
+                self.vm_access_fault(addr);
+                None
+            }
+        }
+    }
+
+    fn mc_read_vmid(&mut self, vmid: u32, addr: u64) -> Option<u32> {
+        use polaris_pro_core::vm::pte;
+        if vmid == 0 {
+            let off = Self::mc_to_vram(addr);
+            return Some(self.vram.get(&off).copied().unwrap_or(0));
+        }
+        let (phys, flags) = self.vm_translate(vmid, addr)?;
+        if flags & (pte::VALID | pte::READABLE) != (pte::VALID | pte::READABLE) {
+            self.vm_access_fault(addr);
+            return None;
+        }
+        if flags & pte::SYSTEM != 0 {
+            Some(self.host.borrow().get(&phys).copied().unwrap_or(0))
+        } else {
+            let off = Self::mc_to_vram(phys);
+            Some(self.vram.get(&off).copied().unwrap_or(0))
+        }
+    }
+
+    fn mc_write_vmid(&mut self, vmid: u32, addr: u64, value: u32) {
+        use polaris_pro_core::vm::pte;
+        if vmid == 0 {
+            self.mc_write(addr, value);
             return;
         }
-        let Some((phys, flags)) = translate(pd, addr, &mut read) else {
-            self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
-            self.regs
-                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+        let Some((phys, flags)) = self.vm_translate(vmid, addr) else {
             return;
         };
         if flags & (pte::VALID | pte::WRITEABLE) == (pte::VALID | pte::WRITEABLE) {
@@ -208,9 +244,7 @@ impl FakeGpu {
                 self.mc_write(phys, value);
             }
         } else {
-            self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
-            self.regs
-                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+            self.vm_access_fault(addr);
         }
     }
 
@@ -273,18 +307,25 @@ impl FakeGpu {
                     let ib = u64::from(dw(self, rptr + 1)) | u64::from(dw(self, rptr + 2)) << 32;
                     let len = u64::from(dw(self, rptr + 3));
                     if len >= 5 {
-                        let at = Self::mc_to_vram(ib);
-                        let op = self.vram.get(&at).copied().unwrap_or(0);
+                        // El IB también es una VA del VMID: la lectura debe
+                        // pasar por la VM, igual que el acceso de datos.
+                        let rd = |g: &mut Self, i: u64| g.mc_read_vmid(vmid, ib + 4 * i);
+                        let Some(op) = rd(self, 0) else {
+                            rptr += 6;
+                            continue;
+                        };
                         if op & 0xff == 2 {
-                            let dest = u64::from(self.vram.get(&(at + 4)).copied().unwrap_or(0))
-                                | u64::from(self.vram.get(&(at + 8)).copied().unwrap_or(0)) << 32;
-                            let count = self.vram.get(&(at + 12)).copied().unwrap_or(0);
+                            let (Some(d0), Some(d1), Some(count)) =
+                                (rd(self, 1), rd(self, 2), rd(self, 3))
+                            else {
+                                rptr += 6;
+                                continue;
+                            };
+                            let dest = u64::from(d0) | u64::from(d1) << 32;
                             for k in 0..count.min((len - 4) as u32) {
-                                let value = self
-                                    .vram
-                                    .get(&(at + 16 + u64::from(k) * 4))
-                                    .copied()
-                                    .unwrap_or(0);
+                                let Some(value) = rd(self, 4 + u64::from(k)) else {
+                                    break;
+                                };
                                 self.mc_write_vmid(vmid, dest + u64::from(k) * 4, value);
                             }
                         }
@@ -294,7 +335,8 @@ impl FakeGpu {
                 5 => {
                     let a = addr(self);
                     let v = dw(self, rptr + 3);
-                    self.vram.insert(Self::mc_to_vram(a), v);
+                    // VMID0: el FENCE puede apuntar a VRAM o a una VA GART.
+                    self.mc_write(a, v);
                     rptr += 4;
                 }
                 6 => {
@@ -595,4 +637,57 @@ impl Card for FakeGpu {
     }
 
     fn delay_us(&mut self, _us: u32) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polaris_pro_core::vm::{pde_value, pte_value, Access, Backing};
+    use polaris_regs::gmc_8_1::mm as gmc;
+
+    const IB_VA: u64 = 0x1_0000_0000;
+    const PD_MC: u64 = MC_BASE + 0x20_0000;
+    const PT_MC: u64 = MC_BASE + 0x20_1000;
+    const IB_MC: u64 = MC_BASE + 0x21_0000;
+
+    fn put64(g: &mut FakeGpu, mc: u64, value: u64) {
+        let off = FakeGpu::mc_to_vram(mc);
+        g.vram.insert(off, value as u32);
+        g.vram.insert(off + 4, (value >> 32) as u32);
+    }
+
+    #[test]
+    fn indirect_ib_read_is_translated_by_vmid() {
+        let mut g = FakeGpu::new();
+        g.regs.insert(
+            gmc::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR + 1,
+            (PD_MC >> 12) as u32,
+        );
+        g.regs.insert(gmc::VM_CONTEXT1_CNTL, 1);
+        put64(&mut g, PD_MC + (IB_VA >> 22) * 8, pde_value(PT_MC).unwrap());
+        put64(
+            &mut g,
+            PT_MC,
+            pte_value(
+                Backing::Vram { mc: IB_MC },
+                Access {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap(),
+        );
+        g.mc_write(IB_MC, 0xdead_beef);
+
+        // VA mapeada: el IB se puede buscar por la VM.
+        assert_eq!(g.mc_read_vmid(1, IB_VA), Some(0xdead_beef));
+        // Si se pasa la dirección MC física como VA, la lectura debe fallar.
+        assert_eq!(g.mc_read_vmid(1, IB_MC), None);
+        assert_eq!(g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_STATUS), 1);
+        assert_eq!(
+            g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_ADDR),
+            (IB_MC >> 12) as u32
+        );
+    }
 }

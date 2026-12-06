@@ -42,18 +42,22 @@ pub fn write_linear(s: &mut Stream, addr: u64, data: &[u32]) -> Result<(), Full>
     s.emit(data)
 }
 
-/// Fence (`sdma_v3_0_ring_emit_fence`): FENCE con los 32 bits bajos,
-/// opcionalmente otro para los altos en `addr + 4`, y TRAP.
+/// Fence (`sdma_v3_0_ring_emit_fence`): un NOP de workaround, FENCE con los
+/// 32 bits bajos, opcionalmente otro NOP/FENCE para los altos en `addr + 4`, y
+/// TRAP. El NOP evita el cuelgue aleatorio de FENCE/POLL_REGMEM en SDMA 3.x
+/// (Polaris incluido) descrito en el commit `c343a27ed908` de Linux.
 pub fn fence(s: &mut Stream, addr: u64, seq: u64, write64: bool) -> Result<(), Full> {
-    let mut p = [0u32; 12];
+    let mut p = [0u32; 14];
     let mut n = 0;
     let mut put = |v: &[u32]| {
         p[n..n + v.len()].copy_from_slice(v);
         n += v.len();
     };
+    put(&[RING_NOP]);
     put(&[header(OP_FENCE, 0), lo(addr), hi(addr), lo(seq)]);
     if write64 {
         let a = addr + 4;
+        put(&[RING_NOP]);
         put(&[header(OP_FENCE, 0), lo(a), hi(a), hi(seq)]);
     }
     put(&[header(OP_TRAP, 0), 0]); // INT_CONTEXT 0
@@ -78,15 +82,16 @@ pub fn copy_linear(s: &mut Stream, src: u64, dst: u64, bytes: u32) -> Result<(),
 }
 
 /// `sdma_v3_0_ring_emit_ib`: paquete INDIRECT en el anillo de VMID0 que
-/// ejecuta un IB con direcciones virtuales del VMID pedido. El IB vive en VRAM
-/// física y su base debe ir alineada a 32 bytes. Sin NOP de alineación: el
-/// llamador alinea el WPTR del anillo a 8 dwords como hace amdgpu.
-pub fn indirect(s: &mut Stream, vmid: u32, ib_mc: u64, len_dw: u32) -> Result<(), Full> {
-    debug_assert!((1..16).contains(&vmid) && ib_mc & 31 == 0 && len_dw > 0 && len_dw < (1 << 20));
+/// ejecuta un IB con direcciones virtuales del VMID pedido. `ib_va` es la VA
+/// del IB en ese VMID (respaldada por VRAM o memoria de sistema) y debe ir
+/// alineada a 32 bytes. Sin NOP de alineación: el llamador alinea el WPTR del
+/// anillo a 8 dwords como hace amdgpu.
+pub fn indirect(s: &mut Stream, vmid: u32, ib_va: u64, len_dw: u32) -> Result<(), Full> {
+    debug_assert!((1..16).contains(&vmid) && ib_va & 31 == 0 && len_dw > 0 && len_dw < (1 << 20));
     s.emit(&[
         header(OP_INDIRECT, 0) | (vmid << 16),
-        lo(ib_mc),
-        hi(ib_mc),
+        lo(ib_va),
+        hi(ib_va),
         len_dw,
         0,
         0,
@@ -106,11 +111,11 @@ mod tests {
     fn indirect_vmid1_packet_matches_sdma_v3() {
         let mut b = [0u32; 6];
         let mut s = Stream::new(&mut b);
-        indirect(&mut s, 1, 0xf4_1106_0000, 16).unwrap();
-        assert_eq!(s.as_slice(), &[0x1_0004, 0x1106_0000, 0xf4, 16, 0, 0]);
+        indirect(&mut s, 1, 0x1f_ffff_e000, 16).unwrap();
+        assert_eq!(s.as_slice(), &[0x1_0004, 0xffff_e000, 0x1f, 16, 0, 0]);
         let mut b = [0u32; 5];
         let mut s = Stream::new(&mut b);
-        assert_eq!(indirect(&mut s, 1, 0xf4_1106_0000, 16), Err(Full));
+        assert_eq!(indirect(&mut s, 1, 0x1f_ffff_e000, 16), Err(Full));
         assert_eq!(s.len(), 0);
     }
 
@@ -140,10 +145,13 @@ mod tests {
         let mut b = [0u32; 20];
         let mut s = Stream::new(&mut b);
         fence(&mut s, 0x3000, 0x2_0000_0005, false).unwrap();
-        assert_eq!(s.as_slice(), &[5, 0x3000, 0, 5, 6, 0]);
+        assert_eq!(s.as_slice(), &[0, 5, 0x3000, 0, 5, 6, 0]);
         let mut s = Stream::new(&mut b);
         fence(&mut s, 0x3000, 0x2_0000_0005, true).unwrap();
-        assert_eq!(s.as_slice(), &[5, 0x3000, 0, 5, 5, 0x3004, 0, 2, 6, 0]);
+        assert_eq!(
+            s.as_slice(),
+            &[0, 5, 0x3000, 0, 5, 0, 5, 0x3004, 0, 2, 6, 0]
+        );
         let mut s = Stream::new(&mut b);
         srbm_write(&mut s, 0x3400, 7).unwrap();
         assert_eq!(s.as_slice(), &[0xf000_000e, 0x3400, 7]);
