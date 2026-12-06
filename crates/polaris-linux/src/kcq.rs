@@ -219,8 +219,22 @@ fn teardown(
         drained
     } else {
         // MAP_QUEUES deja al MEC elegir la ranura: no se puede asumir q0.
-        // UNMAP_QUEUES por KIQ ya se confirmó en el camino sano.
-        true
+        // UNMAP_QUEUES por KIQ confirmó el fence (RUNLIST_DONE), pero el MEC
+        // es quien desactiva la cola (CP_HQD_ACTIVE=0) al procesar el paquete,
+        // de forma asíncrona respecto a ese fence (kfd_device_queue_manager:
+        // unmap_queues_cpsch manda el paquete y resetea el fence; el MEC hace
+        // la limpieza). El MEC aún corre aquí (U lo des-haltó para ejecutar),
+        // así que espera que la ranura de usuario quede inactiva ANTES de
+        // re-haltar el MEC más abajo: si el halt congela CP_HQD_ACTIVE=1, la
+        // siguiente KCQ (W) se lo encuentra y aborta con ActiveQueue. En el
+        // camino de fallo no se lee: la GPU podría estar colgada.
+        if responsive {
+            select_user(c);
+            wait_for(c, TIMEOUT_US * 4, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0)
+                .is_some()
+        } else {
+            true
+        }
     };
     c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     // Todo este estado se capturó antes de activar la cola: ninguna lectura
@@ -1489,6 +1503,10 @@ mod tests {
                 return Err("UNMAP_QUEUES simulado incompleto".into());
             }
             g.mapped = false;
+            // El MEC desactiva la cola al procesar el UNMAP_QUEUES:
+            // CP_HQD_ACTIVE -> 0. Es asíncrono respecto al fence (RUNLIST_DONE)
+            // en HW; el test lo modela aquí, al completar el paquete.
+            g.regs.insert(g::CP_HQD_ACTIVE, 0);
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
