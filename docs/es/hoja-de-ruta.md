@@ -44,10 +44,11 @@ el proceso.
   golden de GFX aplicado (`20261204-233315`). **Cerrada** en `20261205-001519`: 10 min
   de shaders en los 36 CU con resultados verificados, el DPM recorriendo todos los
   niveles, máx 59 °C y sin cuelgues. Pendientes que no bloquean: DIDT y AVFS.
-- **Fase 5:** memoria por proceso VMID1 e IB SDMA hacia una página host preparados y
-  probados con GPU simulada ([detalle](fase-5.md)). El gestor `no_std` de buffers
-  VRAM pasa las pruebas de CPU, sin integración real todavía. La prueba `--vmid1`
-  no se ha ejecutado; buffers reales, sparse, VMID 2-15 y `IOUserClient` siguen pendientes.
+- **Fase 5:** el IB SDMA bajo VMID1 escribió mediante sus tablas en una página host
+  de la RX 580: firma y fences verificados, guarda intacta y sin fallo VM
+  (`20261206-011555`; [detalle](fase-5.md)). El gestor `no_std` de buffers VRAM
+  pasa las pruebas de CPU, sin integración real todavía. La fase sigue abierta:
+  buffers reales, sparse, VMID 2-15 y `IOUserClient` están pendientes.
 - **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:

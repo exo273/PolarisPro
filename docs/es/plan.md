@@ -241,7 +241,7 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 
 ### Fase 5 — Memoria, VM por proceso y sparse (4-8 semanas)
 - Gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
-- **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA → página host preparados y probados en el simulador; gestor `no_std` de buffers VRAM probado en CPU. Falta corrida real y el resto del criterio.
+- **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA → una página host pasaron en la RX 580 (`20261206-011555`); gestor `no_std` de buffers VRAM probado en CPU. Faltan buffers reales, remapeo sparse y el resto del criterio.
 - **Criterio:** un buffer se rellena por SDMA y se lee desde espacio de usuario; se mapean y desmapean páginas sparse en caliente.
 - **Previsto para el driver macOS:** soporte nativo de PCIe Resizable BAR. La RX 580 de pruebas anuncia 256 MB a 8 GB para BAR0 (capacidad PCIe 0x200 en el volcado de Linux), pero se mantiene en 256 MB. Todavía no hay código de redimensionamiento ni prueba del puente PCIe de esta máquina; debe haber fallback a la apertura original y recuperación segura.
 - **Herramientas previstas:** aplicación SwiftUI de instalación, diagnóstico y recuperación; supresión de ruido básica, reducción adaptativa de ruido para estudio y corrección de contacto visual con GPU local. Son propuestas, no funciones implementadas ni medidas.
