@@ -3,6 +3,7 @@
 //! Prueba mínima KIQ GFX8: MEC1/pipe1/q0; KCQ MEC1/pipe0/q0 solo inspección.
 //! Basada en gfx_v8_0_{mqd_init,mqd_commit,kiq_setting,kiq_init_queue} (Linux v6.12).
 //! No equivale a inicializar KCQ ni a ejecutar un kernel de cómputo.
+use crate::runlist::{self, MapRequest};
 use crate::smu_load::{flush_hdp, invalidate_hdp, Vram};
 use polaris_atombios::atom::Card;
 use polaris_pm4::{gfx, Stream};
@@ -29,6 +30,8 @@ pub enum Error {
     SchedulerBusy(u32),
     ActiveQueue(u32),
     Doorbell(String),
+    /// HIQ.MQD.queue_doorbell_id0 != 0 tras el fence: el MEC abandonó el unmap.
+    PreemptionFailed(u32),
     Timeout {
         active: u32,
         rptr: u32,
@@ -99,6 +102,15 @@ pub struct KiqSeen {
 /// Secuencia de la RELEASE_MEM y valor de SCRATCH_REG1.
 pub const RELEASE_SEQ: u32 = 0x4b49_5122;
 pub const SCRATCH1_PROOF: u32 = 0x4b49_5123;
+/// Fence escrito por QUERY_STATUS cuando el MEC aceptó mapa o desalojo.
+pub const RUNLIST_DONE: u32 = 0x524c_494e;
+
+#[derive(Clone, Copy)]
+enum Submission {
+    Probe,
+    Map(MapRequest),
+    Unmap,
+}
 /// dwords publicados en el anillo KIQ (3 paquetes rellenados).
 pub const KIQ_WPTR: u32 = 32;
 
@@ -127,6 +139,42 @@ pub fn kiq_probe(
     bar: Option<&mut dyn DoorbellBar>,
     l: &ComputeLayout,
     ucode_status: u32,
+    step: &mut dyn FnMut(&str),
+) -> Result<Probe, Error> {
+    kiq_submit(c, bar, l, ucode_status, Submission::Probe, step)
+}
+
+/// Registra una cola de usuario en el MEC mediante la KIQ y confirma el mapa
+/// con QUERY_STATUS antes de devolver. No publica trabajo en la cola de usuario.
+pub fn kiq_map_queue(
+    c: &mut dyn Card,
+    bar: Option<&mut dyn DoorbellBar>,
+    l: &ComputeLayout,
+    ucode_status: u32,
+    request: MapRequest,
+    step: &mut dyn FnMut(&str),
+) -> Result<Probe, Error> {
+    kiq_submit(c, bar, l, ucode_status, Submission::Map(request), step)
+}
+
+/// Desaloja las colas no estáticas registradas por esta sonda y espera el fence
+/// MEC. Se usa solo después de una ejecución de usuario que sí terminó.
+pub fn kiq_unmap_queue(
+    c: &mut dyn Card,
+    bar: Option<&mut dyn DoorbellBar>,
+    l: &ComputeLayout,
+    ucode_status: u32,
+    step: &mut dyn FnMut(&str),
+) -> Result<Probe, Error> {
+    kiq_submit(c, bar, l, ucode_status, Submission::Unmap, step)
+}
+
+fn kiq_submit(
+    c: &mut dyn Card,
+    bar: Option<&mut dyn DoorbellBar>,
+    l: &ComputeLayout,
+    ucode_status: u32,
+    submission: Submission,
     step: &mut dyn FnMut(&str),
 ) -> Result<Probe, Error> {
     step("KIQ: puerta de seguridad BAR2/firmware/layout");
@@ -232,6 +280,9 @@ pub fn kiq_probe(
     }
     v.write32(c, l.kiq_mqd + 0x808, u32::MAX);
     v.write32(c, l.kiq_mqd + 0x80c, u32::MAX);
+    // vi_mqd.queue_doorbell_id0/1: el MEC registra aquí una preemption fallida.
+    v.write32(c, l.kiq_mqd + 0x1b8, 0);
+    v.write32(c, l.kiq_mqd + 0x1bc, 0);
     for i in 0..RING_DW {
         v.write32(c, l.kiq_ring + i as u64 * 4, gfx::RING_NOP);
     }
@@ -244,8 +295,34 @@ pub fn kiq_probe(
     c.reg_write(g::SCRATCH_REG1, 0xCAFE_DEAD);
     let mut packet = [gfx::RING_NOP; KIQ_WPTR as usize];
     let mut stream = Stream::new(&mut packet);
-    gfx::write_data_mem(&mut stream, l.mc(l.kiq_wb + 8), PROOF).expect("caben");
-    gfx::write_reg(&mut stream, false, g::SCRATCH_REG1, SCRATCH1_PROOF).expect("caben");
+    match submission {
+        Submission::Probe => {
+            gfx::write_data_mem(&mut stream, l.mc(l.kiq_wb + 8), PROOF).expect("caben");
+            gfx::write_reg(&mut stream, false, g::SCRATCH_REG1, SCRATCH1_PROOF).expect("caben");
+        }
+        Submission::Map(request) => {
+            step("KIQ: RUN_LIST + MAP_PROCESS + MAP_QUEUES para la KCQ");
+            let mut ib = [0u32; runlist::IB_DWORDS];
+            runlist::build_ib(
+                &mut Stream::new(&mut ib),
+                request.queue,
+                request.pd_pfn,
+                request.sh,
+            )
+            .expect("IB de runlist tiene capacidad exacta");
+            for (i, &word) in ib.iter().enumerate() {
+                v.write32(c, l.kcq_mqd + i as u64 * 4, word);
+            }
+            runlist::set_resources(&mut stream).expect("caben");
+            runlist::run_list(&mut stream, l.mc(l.kcq_mqd)).expect("caben");
+            runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
+        }
+        Submission::Unmap => {
+            step("KIQ: UNMAP_QUEUES de las colas no estáticas");
+            runlist::unmap_queues(&mut stream).expect("caben");
+            runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
+        }
+    }
     // gfx_v8_0_ring_emit_fence_compute: RELEASE_MEM con vaciado de L1/L2.
     gfx::fence_compute(
         &mut stream,
@@ -308,7 +385,7 @@ pub fn kiq_probe(
     let mut elapsed = 0;
     loop {
         invalidate_hdp(c);
-        let fence = v.read32(c, l.kiq_wb + 8);
+        let query_status = v.read32(c, l.kiq_wb + 8);
         let old = c.reg_read(o::SRBM_GFX_CNTL);
         select(c, 1);
         let rptr = c.reg_read(g::CP_HQD_PQ_RPTR);
@@ -316,11 +393,35 @@ pub fn kiq_probe(
         c.reg_write(o::SRBM_GFX_CNTL, old);
         let release = v.read32(c, l.kiq_wb + 12);
         let scratch1 = c.reg_read(g::SCRATCH_REG1);
-        if fence == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF {
+        let complete = match submission {
+            Submission::Probe => {
+                query_status == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF
+            }
+            Submission::Map(_) | Submission::Unmap => {
+                query_status == RUNLIST_DONE && release == RELEASE_SEQ
+            }
+        };
+        if complete {
+            // kfd_mqd_manager_vi::check_preemption_failed: un fence completo
+            // no basta si HIQ.MQD.queue_doorbell_id0 quedó distinto de cero.
+            let preempt_doorbell = if matches!(submission, Submission::Unmap) {
+                invalidate_hdp(c);
+                v.read32(c, l.kiq_mqd + 0x1b8)
+            } else {
+                0
+            };
+            if preempt_doorbell != 0 {
+                step(&format!(
+                    "KIQ: UNMAP abandonado por MEC, queue_doorbell_id0={preempt_doorbell:#x}"
+                ));
+            }
             teardown(c, saved, step);
+            if preempt_doorbell != 0 {
+                return Err(Error::PreemptionFailed(preempt_doorbell));
+            }
             return Ok(Probe {
                 rptr,
-                fence,
+                fence: query_status,
                 active,
             });
         }
@@ -330,7 +431,7 @@ pub fn kiq_probe(
             return Err(Error::Timeout {
                 active,
                 rptr,
-                fence,
+                fence: query_status,
                 seen,
             });
         }

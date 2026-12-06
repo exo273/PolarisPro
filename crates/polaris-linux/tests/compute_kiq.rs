@@ -17,15 +17,30 @@ struct Fake {
     bells: Arc<Mutex<Vec<(usize, u32)>>>,
     delays: u32,
     execute: bool,
+    runlist_result: bool,
+    preempt_doorbell: u32,
+    release_result: bool,
 }
 impl Card for Fake {
     fn reg_read(&mut self, r: u32) -> u32 {
         if r == b::MM_DATA {
-            if self.execute
-                && self.index == 0x8100000 + 3 * 4096 + 8
-                && !self.bells.lock().unwrap().is_empty()
-            {
-                return 0x4b49_5121;
+            if self.execute && !self.bells.lock().unwrap().is_empty() {
+                if self.index == 0x8100000 + 3 * 4096 + 8 {
+                    return if self.runlist_result {
+                        compute::RUNLIST_DONE
+                    } else {
+                        0x4b49_5121
+                    };
+                }
+                if self.runlist_result
+                    && self.release_result
+                    && self.index == 0x8100000 + 3 * 4096 + 12
+                {
+                    return compute::RELEASE_SEQ;
+                }
+            }
+            if self.index == 0x8100000 + 4096 + 0x1b8 {
+                return self.preempt_doorbell;
             }
             return *self.vram.get(&self.index).unwrap_or(&0);
         }
@@ -195,4 +210,119 @@ fn mec_firmware_gate_refuses_partial_status() {
 fn invalid_layout_rejects_ring_region_and_overlap() {
     assert!(ComputeLayout::new(0x8000000, 0xf400000000, 0x8200000).is_err());
     assert!(ComputeLayout::new(0x8100000, 0xf400000000, 0x8101000).is_err());
+}
+
+#[test]
+fn runlist_query_without_release_is_not_success() {
+    let l = layout();
+    let queue = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_mc: 0xf4_1244_2000,
+        wptr_va: 0x1_0000_4004,
+    };
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: false,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    // Sin RELEASE_MEM no se acepta QUERY_STATUS por sí solo.
+    f.vram.insert(l.kiq_wb + 12, 0);
+    let result = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        polaris_linux::runlist::MapRequest {
+            queue,
+            pd_pfn: 1,
+            sh: [0; 4],
+        },
+        &mut |_| {},
+    );
+    assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+}
+
+#[test]
+fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
+    let l = layout();
+    let queue = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_mc: 0xf4_1244_2000,
+        wptr_va: 0x1_0000_4004,
+    };
+    let pd = (0xf4_1240_0000_u64 >> 12) as u32;
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let report = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        polaris_linux::runlist::MapRequest {
+            queue,
+            pd_pfn: pd,
+            sh: [1, 2, 3, 4],
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.fence, compute::RUNLIST_DONE);
+    assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa0, 6));
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 8 * 4)],
+        polaris_pm4::gfx::packet3(0xa5, 2)
+    );
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 12 * 4)],
+        polaris_pm4::gfx::packet3(0xa4, 6)
+    );
+    assert_eq!(f.vram[&l.kcq_mqd], polaris_pm4::gfx::packet3(0xa1, 14));
+    assert_eq!(
+        f.vram[&(l.kcq_mqd + 16 * 4)],
+        polaris_pm4::gfx::packet3(0xa2, 5)
+    );
+    assert_eq!(f.vram[&(l.kcq_mqd + 2 * 4)], pd);
+    assert_eq!(f.vram[&(l.kcq_mqd + 18 * 4)], 16);
+    assert_eq!(f.vram[&(l.kcq_mqd + 19 * 4)], 0x1244_2000);
+    assert_eq!(f.vram[&(l.kcq_mqd + 21 * 4)], 0x4004);
+    assert_eq!(f.vram[&(l.kcq_mqd + 22 * 4)], 1);
+
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let report = compute::kiq_unmap_queue(&mut f, Some(&mut bell), &l, 0x5fe, &mut |_| {}).unwrap();
+    assert_eq!(report.fence, compute::RUNLIST_DONE);
+    assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa3, 4));
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 6 * 4)],
+        polaris_pm4::gfx::packet3(0xa4, 6)
+    );
+}
+
+#[test]
+fn unmap_rejects_hiq_mqd_preemption_doorbell_even_with_fences() {
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        preempt_doorbell: 4,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let result = compute::kiq_unmap_queue(&mut f, Some(&mut bell), &l, 0x5fe, &mut |_| {});
+    assert_eq!(result, Err(Error::PreemptionFailed(4)));
+    // La prueba lee el campo real del MQD, no un valor host inventado.
+    assert_eq!(f.preempt_doorbell, 4);
 }

@@ -28,6 +28,10 @@ name = "polaris-dma"
 path = "src/bin/polaris-dma.rs"
 
 [[bin]]
+name = "polaris-kcq-diag"
+path = "src/bin/polaris-kcq-diag.rs"
+
+[[bin]]
 name = "polaris-fwcheck"
 path = "src/bin/polaris-fwcheck.rs"
 

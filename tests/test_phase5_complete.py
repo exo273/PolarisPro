@@ -51,6 +51,35 @@ class Phase5Complete(unittest.TestCase):
         self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
         self.assertIn("corridas separadas", completed.stderr)
 
+    def test_post_reset_diagnostic_is_explicit_and_requires_kcq(self):
+        source = LAUNCHER.read_text()
+        self.assertIn("diag_post_reset=0", source)
+        self.assertIn("--diag-post-reset) diag_post_reset=1 ;;", source)
+        self.assertIn('if [ "$diag_post_reset" = 1 ]; then', source)
+        self.assertIn("kcq-timeout-plan.txt", source)
+        self.assertIn("kcq-post-reset.txt", source)
+        self.assertNotIn("kcq-diag-host.txt", source)
+
+        rejected = subprocess.run(
+            ["bash", str(LAUNCHER), "--diag-post-reset"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        self.assertIn("requiere --kcq", rejected.stderr)
+
+        accepted_option = subprocess.run(
+            ["bash", str(LAUNCHER), "--kcq", "--diag-post-reset", "--sin-post"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(accepted_option.returncode, 2, accepted_option.stdout + accepted_option.stderr)
+        self.assertIn("requiere POST real y VFIO", accepted_option.stderr)
+
     def fixture(self, result, summary):
         card = result / "post-real/0000-02-00.0"
         card.mkdir(parents=True)
@@ -76,7 +105,8 @@ class Phase5Complete(unittest.TestCase):
             result = pathlib.Path(temporary)
             card = self.fixture(
                 result,
-                "gfx-P: OK\ngfx-Q: OK\ngfx-R: OK\ngfx-S: OK\ngfx-T: OK\ngfx-U: OK\n",
+                "gfx-J: OK\ngfx-P: OK\ngfx-Q: OK\ngfx-R: OK\ngfx-S: OK\ngfx-T: OK\n"
+            "gfx-U: OK (KCQ VMID8 vía runlist MEC: prueba)\n",
             )
             good = self.review(result)
             self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
@@ -84,7 +114,7 @@ class Phase5Complete(unittest.TestCase):
 
             report = card / "gfx-resumen.txt"
             report.write_text(
-                "gfx-P: OK\ngfx-Q: OK\ngfx-R: OK\ngfx-S: OK\ngfx-T: SALTADO\ngfx-U: OK\n"
+                "gfx-P: OK\ngfx-Q: OK\ngfx-R: OK\ngfx-S: OK\ngfx-T: SALTADO\ngfx-U: OK (KCQ VMID8 vía runlist MEC: prueba)\n"
             )
             bad = self.review(result)
             self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
@@ -102,10 +132,32 @@ class Phase5Complete(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
             self.assertIn("sin gfx-resumen.txt", missing.stdout)
 
+    def test_reviewer_rejects_direct_hqd_instead_of_runlist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = pathlib.Path(temporary)
+            self.fixture(
+                result,
+                "gfx-P: OK\ngfx-Q: OK\ngfx-R: OK\ngfx-S: OK\ngfx-T: OK\n"
+                "gfx-U: OK (KCQ VMID1: activación directa)\n",
+            )
+            reviewed = self.review(result)
+            self.assertNotEqual(reviewed.returncode, 0, reviewed.stdout + reviewed.stderr)
+            self.assertIn("se pidió --kcq y U no pasó", reviewed.stdout)
+
+    def test_kcq_reviewer_requires_kiq_and_vmid1_controls(self):
+        for missing in ("gfx-J: OK\n", "gfx-P: OK\n"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                result = pathlib.Path(temporary)
+                summary = "gfx-J: OK\ngfx-P: OK\ngfx-U: OK (KCQ VMID8 vía runlist MEC: prueba)\n"
+                self.fixture(result, summary.replace(missing, ""))
+                reviewed = self.review(result)
+                self.assertNotEqual(reviewed.returncode, 0, reviewed.stdout + reviewed.stderr)
+                self.assertIn("se pidió --kcq y el control", reviewed.stdout)
+
     def test_each_new_flag_rejects_missing_or_incomplete_report(self):
         for system, required, message in (
             ("sweep: 1\n", "gfx-T: OK\n", "se pidió --vmid-sweep y T no pasó"),
-            ("kcq: 1\n", "gfx-U: OK\n", "se pidió --kcq y U no pasó"),
+            ("kcq: 1\n", "gfx-U: OK (KCQ VMID8 vía runlist MEC: prueba)\n", "se pidió --kcq y U no pasó"),
         ):
             with self.subTest(system=system), tempfile.TemporaryDirectory() as temporary:
                 result = pathlib.Path(temporary)
@@ -130,7 +182,11 @@ class Phase5Complete(unittest.TestCase):
                 )
                 self.assertIn(message, incomplete.stdout)
 
-                report.write_text("gfx-P: OK\n" + required)
+                report.write_text(
+                    ("gfx-J: OK\n" if "kcq: 1" in system else "")
+                    + "gfx-P: OK\n"
+                    + required
+                )
                 good = self.review(result)
                 self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
