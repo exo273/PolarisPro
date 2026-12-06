@@ -28,6 +28,7 @@ mod fake_gpu;
 pub mod gart;
 pub mod gfx_sdma_firmware;
 pub mod isolation;
+pub mod kcq;
 pub mod load;
 pub mod load_gfx;
 pub mod mc_fw;
@@ -35,6 +36,7 @@ pub mod rings;
 pub mod smu_load;
 pub mod vfio;
 pub mod vm_context;
+pub mod vmid_sweep;
 
 /// Un registro MMIO de la lista de prueba.
 #[derive(Clone, Copy, Debug)]

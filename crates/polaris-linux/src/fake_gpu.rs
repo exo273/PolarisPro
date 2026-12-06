@@ -197,7 +197,13 @@ impl FakeGpu {
         use gmc_8_1::mm as m;
         use polaris_pro_core::vm::translate;
         let page = addr & !0xfff;
-        let key = if self.tlb_ignores_vmid { 0 } else { vmid };
+        // Clave reservada: usar 0 haría que la invalidación GART de VMID0
+        // borrara también la entrada compartida y ocultara la contaminación.
+        let key = if self.tlb_ignores_vmid {
+            u32::MAX
+        } else {
+            vmid
+        };
         if let Some((phys, flags)) = self.tlb.get(&(key, page)).copied() {
             return Some((phys + (addr & 0xfff), flags));
         }
@@ -654,7 +660,8 @@ impl Card for FakeGpu {
         };
         self.regs.insert(reg, value);
         if reg == gmc_8_1::mm::VM_INVALIDATE_REQUEST && !self.ignore_tlb_invalidate {
-            self.tlb.retain(|&(vmid, _), _| value & (1 << vmid) == 0);
+            self.tlb
+                .retain(|&(vmid, _), _| vmid == u32::MAX || value & (1 << vmid) == 0);
         }
         match reg {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),

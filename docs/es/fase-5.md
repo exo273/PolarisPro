@@ -1,6 +1,6 @@
 # Fase 5: memoria por proceso y sparse
 
-**Estado:** en desarrollo. En una RX 580 ya pasaron **P, Q, R y S en hardware**: una página host bajo VMID1 (`20261206-011555`), copias bidireccionales de 64 KiB y remapeo sparse (`20261206-023337`), y aislamiento de direcciones/datos entre VMID1 y VMID2 con remap selectivo (`20261206-032538`). S verificó 131 072 dwords, cuatro pares de fences, las 16 PTE del buffer de VMID2 y ausencia de fallo VM. Esto no cierra la fase: faltan VMID 3–15, colas KCQ e `IOUserClient`. La preservación de la TLB de VMID2, la ruta de fallo y la recuperación de páginas no residentes tampoco están demostradas.
+**Estado:** en desarrollo. En una RX 580 ya pasaron **P, Q, R y S en hardware**: una página host bajo VMID1 (`20261206-011555`), copias bidireccionales de 64 KiB y remapeo sparse (`20261206-023337`), y aislamiento de direcciones/datos entre VMID1 y VMID2 con remap selectivo (`20261206-032538`). S verificó 131 072 dwords, cuatro pares de fences, las 16 PTE del buffer de VMID2 y ausencia de fallo VM. **T (VMID 1–15) y U (KCQ de usuario) ya están implementadas y pasan en simulación, pero aún no en hardware.** La preservación de la TLB de VMID2, la ruta de fallo y la recuperación de páginas no residentes tampoco están demostradas. El `IOUserClient` de macOS sigue bloqueado y la fase no se cierra.
 
 ## Etapa P — VMID1: una página de host desde un IB SDMA
 
@@ -45,9 +45,22 @@ Para repetirla en el CachyOS live: `sudo bash polaris-linux.sh --aislamiento`. D
 
 `polaris-pro-core::buffer::BufferPool` no usa `alloc`: reserva ventanas de VRAM en bloques de 64 KiB con first-fit, handles con generación para rechazar referencias caducadas y contador de operaciones en vuelo. No recicla un rango mientras una operación lo retenga. Las pruebas verifican huecos, fragmentación, saturación, desbordamientos y una secuencia de mapear/desmapear/remapear una ventana virtual de 64 KiB con las PTE de `vm`. El núcleo `no_std` no toca MMIO; `polaris-linux` aplica esas tablas y ejecuta las copias, ya validadas en Q/R. La residencia general y el resultado de accesos a páginas inválidas siguen sin implementarse.
 
+## Etapa T — barrido VMID 1–15 (implementada; pendiente en hardware)
+
+`vmid_sweep.rs` reutiliza la sonda SDMA de P para los quince contextos de GMC8. Cada VMID recibe PD/PT/scratch e IB propios y una página host distinta. `INDIRECT` lleva el VMID de la VM, no el valor fijo 1 que tenía la primera sonda. Después de cada iteración se comprueban las quince páginas: las anteriores conservan su firma, las pendientes su guarda. Son 225 comprobaciones cruzadas y la GART/contexto quedan deshabilitados al salir, también en fallo. El banco tiene pruebas de ejecución completa, páginas host duplicadas y motor detenido.
+
+Esto prueba aislamiento de páginas y traducción en los 15 bancos; no ejecuta quince procesos simultáneos ni prueba conmutación de TLB bajo carga. Todavía no hay una corrida real de T.
+
+## Etapa U — cola KCQ de usuario (implementada; pendiente en hardware)
+
+`kcq.rs` crea una cola en **MEC1/pipe0/q0 con `CP_HQD_VMID = 1`**, distinta de la KIQ de J (pipe1/q0, VMID0 y scheduler KMD). El MQD se construye según `init_mqd`/`__update_mqd` de `kfd_mqd_manager_vi.c` y se carga en el orden de `kgd_hqd_load` de `amdgpu_amdkfd_gfx_v8.c` (Linux v6.12). Ring, EOP y write-back son VA de la VM; la PTE del anillo lleva `EXECUTABLE` para el fetch PM4, mientras EOP/WB/datos quedan solo RW. La salida es una página host mapeada por esa VM. Como el GTT que reserva KFD, el MQD queda en VRAM direccionada por MC/VMID0 (`CP_MQD_CONTROL.VMID=0`), no en una VA que solo existe en VMID1. El campo `DOORBELL_OFFSET` lleva el índice 4; el acceso BAR2 correspondiente está en el byte 16. No se escribe `RLC_CP_SCHEDULERS`.
+
+El paquete de usuario ejecuta `WRITE_DATA` y `RELEASE_MEM` a esa página host. U exige ambos valores, guardas intactas, RPTR y reporte de RPTR en 32, `HQD_ERROR=0` y ausencia de fallo VM. Si no llega el fence, espera solo memoria host y hace teardown con estado previamente guardado, sin nuevas lecturas MMIO. Un dequeue que no completa es fallo y conserva el mapeo host. Ocho pruebas cubren ejecución, dominio del MQD, índice de doorbell, firmware ausente, cola ocupada, ejecución ausente, fence sin escritura y dequeue incompleto. El banco traduce ring, salida y fence mediante la página de la VM y enruta el doorbell por índice. Esto no es un `IOUserClient` ni un API de múltiples colas; aún no hay resultado en hardware.
+
 ### Pendiente antes de cerrar la fase
 
-- Extender la validación a VMID 3-15; S ya demostró aislamiento de direcciones/datos entre VMID1/VMID2, no preservación de TLB ni recuperación de fallos.
-- Colas KCQ y `IOUserClient` para macOS. El criterio de `plan.md` sigue abierto.
+- Ejecutar `--fase5-completa` para validar P/Q/R/S, T y U en la RX 580. T no demuestra procesos simultáneos; U no demuestra aún varias colas concurrentes.
+- Implementar `IOUserClient` para macOS y una política de recuperación ante páginas no residentes. El kext de laboratorio actual documenta que las clases IOKit no ligan con `ld -kext` en Tahoe; no se sustituye eso por una declaración de completitud.
+- La preservación de TLB de VMID2 y la recuperación de fallos siguen sin demostrarse. El criterio de `plan.md` permanece abierto.
 
-Para repetir solo el control P: `sudo bash polaris-linux.sh --vmid1`. Para leer cualquier resultado en macOS: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Ni `--vmid1`, `--fase5` ni `--aislamiento` se mezclan con cargas ni `--shader-probe`.
+En el CachyOS live, la tanda completa es `sudo bash polaris-linux.sh --fase5-completa`: activa P/Q/R/S como controles, luego T y U en la misma sesión VFIO. También existen `--vmid-sweep` y `--kcq` por separado. El revisor exige `gfx-P/Q/R/S/T/U: OK` cuando se pidió la tanda; ausencia del resumen, `SALTADO` o `EMPEZADA` son fallo. Para repetir solo el control P: `sudo bash polaris-linux.sh --vmid1`. Para leer cualquier resultado en macOS: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Estas opciones no se mezclan con cargas ni `--shader-probe`.

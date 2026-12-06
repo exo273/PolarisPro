@@ -16,6 +16,9 @@
 #     sudo bash polaris-linux.sh --vmid1         # etapa P: SDMA con VMID1 y tabla de páginas propia
 #     sudo bash polaris-linux.sh --fase5          # P + Q: buffers reales + R: remapeo sparse
 #     sudo bash polaris-linux.sh --aislamiento    # P/Q/R + S: aislar VMID1/VMID2 y remap selectivo
+#     sudo bash polaris-linux.sh --vmid-sweep    # T: los quince VMID 1-15 con páginas host separadas
+#     sudo bash polaris-linux.sh --kcq           # U: cola de cómputo de usuario con su propio VMID
+#     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S + T + U en una sola corrida VFIO
 #
 # --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
 # con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
@@ -37,7 +40,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
-# | 7c   | (mismo proceso) L: DPM; M (--carga); N (--shader-probe); O (--carga-gfx); P (--vmid1); Q/R (--fase5); S (--aislamiento): buffers, remap e aislamiento | 4, 5 |
+# | 7c   | (mismo proceso) L: DPM; M (--carga); N (--shader-probe); O (--carga-gfx); P (--vmid1); Q/R (--fase5); S (--aislamiento); T (--vmid-sweep): VMID 1-15; U (--kcq): cola de usuario | 4, 5 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -71,6 +74,9 @@ shader_probe=0
 vmid1=0
 fase5=0
 aislamiento=0
+sweep=0
+kcq=0
+completa=0
 for a in "$@"; do
   case "$a" in
   --sin-reiniciar) reiniciar=0 ;;
@@ -84,6 +90,9 @@ for a in "$@"; do
   --vmid1) vmid1=1 ;;
   --fase5) fase5=1 ;;
   --aislamiento) aislamiento=1; fase5=1 ;;
+  --vmid-sweep) sweep=1 ;;
+  --kcq) kcq=1 ;;
+  --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
@@ -101,12 +110,12 @@ if [ "$shader_probe" = 1 ] && [ "$carga_s" -gt 0 ]; then
   echo "--shader-probe/--carga-gfx y --carga van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
-  echo "--vmid1/--fase5/--aislamiento y las cargas/shaders van en corridas separadas" >&2
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
+  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq y las cargas/shaders van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
-  echo "--vmid1/--fase5/--aislamiento requiere POST real y VFIO" >&2
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
+  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq requiere POST real y VFIO" >&2
   exit 2
 fi
 # Tiempo extra de las cargas largas para los límites (servicio, post-real, reloj).
@@ -117,6 +126,8 @@ export POLARIS_SHADER_PROBE="$shader_probe"
 export POLARIS_VMID1="$vmid1"
 export POLARIS_FASE5="$fase5"
 export POLARIS_AISLAMIENTO="$aislamiento"
+export POLARIS_VMID_SWEEP="$sweep"
+export POLARIS_KCQ="$kcq"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -163,6 +174,8 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_VMID1="$vmid1" \
     --setenv=POLARIS_FASE5="$fase5" \
     --setenv=POLARIS_AISLAMIENTO="$aislamiento" \
+    --setenv=POLARIS_VMID_SWEEP="$sweep" \
+    --setenv=POLARIS_KCQ="$kcq" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
@@ -241,6 +254,9 @@ echo "== Polaris: pruebas de Linux -> $out"
   echo "vmid1: $vmid1"
   echo "fase5: $fase5"
   echo "aislamiento: $aislamiento"
+  echo "sweep: $sweep"
+  echo "kcq: $kcq"
+  echo "completa: $completa"
 } > "$out/sistema.txt"
 cat "$out/sistema.txt"
 

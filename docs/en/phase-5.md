@@ -1,6 +1,6 @@
 # Phase 5: per-process memory and sparse mappings
 
-**Status:** in development. **P, Q, R and S have passed on one RX 580:** a VMID1 host-page write (`20261206-011555`), bidirectional 64 KiB userspace/VRAM copies and sparse remapping (`20261206-023337`), and VMID1/VMID2 address/data isolation with selective remapping (`20261206-032538`). S checked 131,072 dwords, four fence pairs, the 16 PTEs of the VMID2 buffer and zero VM faults. Phase 5 is not closed: VMID 3–15, KCQ queues and `IOUserClient` remain. VMID2 TLB preservation, the failure path and recovery from non-resident accesses are also unproven.
+**Status:** in development. **P, Q, R and S have passed on one RX 580:** a VMID1 host-page write (`20261206-011555`), bidirectional 64 KiB userspace/VRAM copies and sparse remapping (`20261206-023337`), and VMID1/VMID2 address/data isolation with selective remapping (`20261206-032538`). S checked 131,072 dwords, four fence pairs, the 16 PTEs of the VMID2 buffer and zero VM faults. **T (VMID 1–15) and U (user KCQ) are implemented and pass in simulation, but not on hardware yet.** VMID2 TLB preservation, the failure path and recovery from non-resident accesses are also unproven. The macOS `IOUserClient` remains blocked and phase 5 is not closed.
 
 ## Stage P: a host page from an SDMA indirect buffer
 
@@ -47,9 +47,22 @@ To repeat it from CachyOS live, run `sudo bash polaris-linux.sh --aislamiento`. 
 
 `polaris-pro-core::buffer::BufferPool` does not use `alloc`: it reserves VRAM ranges in 64 KiB blocks with first-fit allocation, generation-checked handles and an in-flight operation counter. A retained range cannot be recycled. Tests cover free holes, fragmentation, exhaustion, overflow and map/unmap/remap of a 64 KiB virtual window using `vm` PTEs. The `no_std` core does not touch MMIO; `polaris-linux` applies those tables and performs the copies, now validated by Q/R. General residency and the result of accessing invalid pages remain unimplemented.
 
+## Stage T: VMID 1–15 sweep (implemented; hardware validation pending)
+
+`vmid_sweep.rs` reuses the P SDMA probe for all fifteen GMC8 contexts. Each VMID receives its own PD/PT/scratch and IB, plus a distinct host page. `INDIRECT` now carries the VM's ID instead of the original hardcoded VMID1. After every iteration all fifteen host pages are checked: earlier ones retain their signature and pending ones their guard. This gives 225 cross-checks, with GART and the context disabled on both success and failure. The fake covers full execution, duplicate host pages and a stalled engine.
+
+This tests page isolation and translation across all 15 register banks; it does not run fifteen simultaneous processes or stress TLB switching. T has not run on hardware yet.
+
+## Stage U: userspace KCQ (implemented; hardware validation pending)
+
+`kcq.rs` creates a queue on **MEC1/pipe0/q0 with `CP_HQD_VMID = 1`**, distinct from J's KIQ (pipe1/q0, VMID0, KMD scheduler). The MQD follows `init_mqd`/`__update_mqd` in `kfd_mqd_manager_vi.c` and the load order in `kgd_hqd_load` from `amdgpu_amdkfd_gfx_v8.c` (Linux v6.12). Ring, EOP and write-back are VM virtual addresses; the ring PTE is `EXECUTABLE` for PM4 fetch, while EOP/WB/data remain RW only. Output is a host page mapped by that VM. Like KFD's GTT allocation, the MQD resides in VRAM addressed through MC/VMID0 (`CP_MQD_CONTROL.VMID=0`), not at a VA that exists only in VMID1. `DOORBELL_OFFSET` carries index 4; the corresponding BAR2 access is at byte 16. It never writes `RLC_CP_SCHEDULERS`.
+
+The user packet executes `WRITE_DATA` and `RELEASE_MEM` to that host page. U requires both values, intact guards, RPTR and its report at 32, `HQD_ERROR=0` and no VM fault. If the fence is missing it polls only host memory and tears down from previously saved state without further MMIO reads. An incomplete dequeue is a failure and retains the host mapping. Eight tests cover execution, MQD address domain, doorbell index, missing firmware, a busy queue, no execution, a fence without the write and incomplete dequeue. The fake translates ring, output and fence through the VM page table and routes the doorbell by index. This is not an `IOUserClient` or a multi-queue API, and it has no hardware result yet.
+
 ### Remaining work before closing phase 5
 
-- Extend validation to VMID 3–15; S demonstrated VMID1/VMID2 address/data isolation, not TLB preservation or fault recovery.
-- Add KCQ queues and `IOUserClient` for macOS. The acceptance criterion in [the plan](plan.md) remains open.
+- Run `--fase5-completa` to validate P/Q/R/S, T and U on the RX 580. T does not demonstrate simultaneous processes; U does not yet demonstrate concurrent queues.
+- Implement the macOS `IOUserClient` and a recovery policy for non-resident pages. The current laboratory kext documents that IOKit classes do not link with `ld -kext` on Tahoe; that blocker cannot be replaced by a completion claim.
+- VMID2 TLB preservation and fault recovery remain unproven. The acceptance criterion in [the plan](plan.md) remains open.
 
-To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review either result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. None of `--vmid1`, `--fase5` or `--aislamiento` can be combined with stress loads or `--shader-probe`.
+From CachyOS live, the full batch is `sudo bash polaris-linux.sh --fase5-completa`: it runs P/Q/R/S as controls, then T and U in the same VFIO session. `--vmid-sweep` and `--kcq` are also available separately. The reviewer requires `gfx-P/Q/R/S/T/U: OK` for the full batch; a missing summary, `SALTADO` or `EMPEZADA` is a failure. To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review any result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. These options cannot be combined with stress loads or `--shader-probe`.

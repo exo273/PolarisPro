@@ -90,10 +90,11 @@ pub fn probe_sdma(
     step: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     use std::fmt::Write as _;
+    let vmid = vm.vmid;
     const VA: u64 = 0x1_0000_0000;
     const SIGNATURE: u32 = 0xdead_beef;
     const GUARD: u32 = 0xcafe_dead;
-    if vm.vmid != 1
+    if !(1..16).contains(&vm.vmid)
         || target.len() < PAGE as usize
         || !target.bus_addr().is_multiple_of(PAGE)
         || !scratch_mc.is_multiple_of(PAGE)
@@ -102,7 +103,7 @@ pub fn probe_sdma(
         || vm.window().0 > VA
         || vm.window().1 < VA + 2 * PAGE
     {
-        return Err("VMID1: layout o IOVA inválidos".into());
+        return Err(format!("VMID{vmid}: layout o IOVA inválidos"));
     }
     let fb = layout.mc_base;
     let all_end = vm
@@ -123,9 +124,13 @@ pub fn probe_sdma(
         || (scratch_mc < layout.mc(layout.end)
             && layout.mc(layout.sdma_ring) < scratch_mc + 2 * PAGE)
     {
-        return Err("VMID1: tablas/scratch fuera de VRAM o solapados".into());
+        return Err(format!(
+            "VMID{vmid}: tablas/scratch fuera de VRAM o solapados"
+        ));
     }
-    step("VMID1: inicializar directorio, tabla y página dummy");
+    step(&format!(
+        "VMID{vmid}: inicializar directorio, tabla y página dummy"
+    ));
     let mut vram = Vram::new();
     for off in (0..PD_BYTES).step_by(4) {
         vram.write32(c, vm.pd_mc - fb + off, 0);
@@ -173,7 +178,7 @@ pub fn probe_sdma(
             .map(va, PAGE, backing, access, &mut entries)
             .map_err(|e| format!("map {what}: {e:?}"))?;
         if n != 1 {
-            return Err(format!("VMID1: esperaba una PTE para {what}"));
+            return Err(format!("VMID{vmid}: esperaba una PTE para {what}"));
         }
         write_entry(&mut vram, c, entries[0], fb);
     }
@@ -181,7 +186,9 @@ pub fn probe_sdma(
     target.write32(4, GUARD);
     target.write32(8, 0);
     target.write32(12, 0);
-    step("VMID1: configurar traducción y preparar SDMA");
+    step(&format!(
+        "VMID{vmid}: configurar traducción y preparar SDMA"
+    ));
     flush_hdp(c);
     enable(c, vm, scratch_mc).map_err(str::to_owned)?;
     let result = (|| {
@@ -211,7 +218,7 @@ pub fn probe_sdma(
         // El FENCE (con su NOP de workaround) ocupa 7: tres NOP dejan el
         // INDIRECT en el dword 10 y su final en el 16.
         s.emit(&[sdma::RING_NOP; 3]).map_err(|_| "anillo lleno")?;
-        sdma::indirect(&mut s, 1, IB_VA, IB_DWORDS).map_err(|_| "anillo lleno")?;
+        sdma::indirect(&mut s, vmid, IB_VA, IB_DWORDS).map_err(|_| "anillo lleno")?;
         // FENCE VMID0 por GART hacia una palabra separada de la misma página
         // host. Así el fence del anillo y el dato del IB se comprueban sin
         // depender de lecturas VRAM después de un posible fallo VMID1.
@@ -224,15 +231,19 @@ pub fn probe_sdma(
             vram.write32(c, ring_off + i as u64 * 4, dw);
         }
         flush_hdp(c);
-        step("VMID1: publicar IB por WPTR y sondear host/fence");
+        step(&format!(
+            "VMID{vmid}: publicar IB por WPTR y sondear host/fence"
+        ));
         let halted = c.reg_read(o::SDMA0_F32_CNTL);
         c.reg_write(o::SDMA0_F32_CNTL, sf::SDMA0_F32_CNTL::HALT.set(halted, 0));
         c.reg_write(o::SDMA0_GFX_RB_WPTR, ring.len() as u32 * 4);
-        // Todo el sondeo posterior es memoria host (coherente) y registros.
-        let elapsed = wait_for(c, TIMEOUT_US, |c| {
+        // Mientras falte cualquier evidencia host no se lee ni un registro:
+        // una MMIO de un motor bloqueado puede impedir el cleanup y el resumen.
+        let elapsed = wait_for(c, TIMEOUT_US, |_c| {
             target.read32(0) == SIGNATURE
+                && target.read32(4) == GUARD
                 && target.read32(8) == 0x51
-                && c.reg_read(o::SDMA0_GFX_RB_RPTR) == c.reg_read(o::SDMA0_GFX_RB_WPTR)
+                && target.read32(12) == 0x50
         });
         let seen = target.read32(0);
         let guard = target.read32(4);
@@ -242,87 +253,59 @@ pub fn probe_sdma(
         // lectura MMIO posterior bloquea la corrida, el diagnóstico base queda
         // igualmente en post-real-pasos.txt.
         step(&format!(
-            "VMID1: sondeo terminado: host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x}, espera {elapsed:?}"
+            "VMID{vmid}: sondeo terminado: host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x}, espera {elapsed:?}"
         ));
-        if seen != SIGNATURE || guard != GUARD || fence != 0x51 || pre != 0x50 {
-            // Primero los registros del anillo: distinguen un SDMA que no arrancó
-            // (RPTR/WPTR quietos) de uno que consumió y quedó detenido en la
-            // traducción. Cada lectura queda registrada antes de ejecutarse por
-            // si el acceso MMIO no completa.
-            let regs = [
-                ("SDMA0_GFX_RB_CNTL", o::SDMA0_GFX_RB_CNTL),
-                ("SDMA0_GFX_RB_BASE", o::SDMA0_GFX_RB_BASE),
-                ("SDMA0_GFX_RB_BASE_HI", o::SDMA0_GFX_RB_BASE_HI),
-                ("SDMA0_GFX_RB_RPTR", o::SDMA0_GFX_RB_RPTR),
-                ("SDMA0_GFX_RB_WPTR", o::SDMA0_GFX_RB_WPTR),
-                ("SDMA0_F32_CNTL", o::SDMA0_F32_CNTL),
-                ("SDMA0_GFX_IB_CNTL", o::SDMA0_GFX_IB_CNTL),
-                ("VM_CONTEXT0_CNTL", m::VM_CONTEXT0_CNTL),
-                ("VM_CONTEXT1_CNTL", m::VM_CONTEXT1_CNTL),
-                (
-                    "VM_CONTEXT0_PROTECTION_FAULT_STATUS",
-                    m::VM_CONTEXT0_PROTECTION_FAULT_STATUS,
-                ),
-                (
-                    "VM_CONTEXT0_PROTECTION_FAULT_ADDR",
-                    m::VM_CONTEXT0_PROTECTION_FAULT_ADDR,
-                ),
-                (
-                    "VM_CONTEXT1_PROTECTION_FAULT_STATUS",
-                    m::VM_CONTEXT1_PROTECTION_FAULT_STATUS,
-                ),
-                (
-                    "VM_CONTEXT1_PROTECTION_FAULT_ADDR",
-                    m::VM_CONTEXT1_PROTECTION_FAULT_ADDR,
-                ),
-                ("VM_L2_CNTL", m::VM_L2_CNTL),
-                ("SRBM_STATUS", o::SRBM_STATUS),
-            ];
-            for (name, reg) in regs {
-                step(&format!("VMID1: leyendo {name}"));
-                let value = c.reg_read(reg);
-                step(&format!("VMID1: {name} {value:#010x}"));
-                let _ = writeln!(log, "VMID1 diag: {name} {value:#010x}");
-            }
+        if elapsed.is_none() || seen != SIGNATURE || guard != GUARD || fence != 0x51 || pre != 0x50
+        {
+            // El diagnóstico seguro ya está en host y en `step`. No abrir una
+            // batería de lecturas MMIO precisamente cuando la GPU no respondió.
             let msg = format!(
-                "VMID1: escritura/fence no verificados (host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x})"
+                "VMID{vmid}: escritura/fence no verificados (host {seen:#x}, guarda {guard:#x}, pre {pre:#x}, fence {fence:#x})"
             );
             let _ = writeln!(log, "{msg}");
             step(&msg);
             return Err(msg);
         }
+        // Solo con firma, guarda y ambos fences ya presentes se inspeccionan
+        // fault y drenaje del anillo. El teardown vuelve a ser write-only si
+        // cualquiera de estas comprobaciones falla.
         let fault = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS);
-        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_STATUS");
+        step(&format!(
+            "VMID{vmid}: leído VM_CONTEXT1_PROTECTION_FAULT_STATUS"
+        ));
         let fault_addr = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR);
-        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_ADDR");
+        step(&format!(
+            "VMID{vmid}: leído VM_CONTEXT1_PROTECTION_FAULT_ADDR"
+        ));
         let fault_client = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT);
-        step("VMID1: leído VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT");
+        step(&format!(
+            "VMID{vmid}: leído VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT"
+        ));
         let rptr = c.reg_read(o::SDMA0_GFX_RB_RPTR);
         let wptr = c.reg_read(o::SDMA0_GFX_RB_WPTR);
         step(&format!(
-            "VMID1: diagnóstico: RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}"
+            "VMID{vmid}: diagnóstico: RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}"
         ));
-        let _ = writeln!(log, "VMID1: host {seen:#x}, guarda {guard:#x}, fence {fence:#x}, RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}, espera {elapsed:?}");
-        if elapsed.is_none()
-            || seen != SIGNATURE
+        let _ = writeln!(log, "VMID{vmid}: host {seen:#x}, guarda {guard:#x}, fence {fence:#x}, RPTR {rptr:#x}, WPTR {wptr:#x}, fault {fault:#x}, fault_addr {fault_addr:#x}, cliente {fault_client:#x}, espera {elapsed:?}");
+        if seen != SIGNATURE
             || fence != 0x51
             || pre != 0x50
             || guard != GUARD
             || fault != 0
             || rptr != wptr
         {
-            return Err(
-                "VMID1: sin escritura/fence verificado, fallo de VM o anillo no drenado".into(),
-            );
+            return Err(format!(
+                "VMID{vmid}: sin escritura/fence verificado, fallo de VM o anillo no drenado"
+            ));
         }
         Ok(())
     })();
     rings::sdma_halt_write_only(c);
-    step("VMID1: SDMA detenido tras el sondeo");
+    step(&format!("VMID{vmid}: SDMA detenido tras el sondeo"));
     c.reg_write(m::VM_CONTEXT1_CNTL, 0);
-    step("VMID1: contexto deshabilitado");
+    step(&format!("VMID{vmid}: contexto deshabilitado"));
     c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << vm.vmid);
-    step("VMID1: invalidación final solicitada");
+    step(&format!("VMID{vmid}: invalidación final solicitada"));
     result
 }
 
@@ -456,5 +439,13 @@ mod tests {
             &mut |_| {}
         )
         .is_err());
+        assert_eq!(
+            g.sdma_status_reads, 0,
+            "sin evidencia host no se puede sondear el anillo: {log}"
+        );
+        assert!(
+            !log.contains("VMID1 diag:"),
+            "el fallo host no debe abrir diagnóstico MMIO: {log}"
+        );
     }
 }
