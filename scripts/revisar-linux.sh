@@ -122,6 +122,8 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   # P (--vmid1): directorio y tabla propios, IB SDMA VMID1 -> host; requiere K.
   # Q/R (--fase5): buffers de 64 KiB, copia bidireccional y remapeo con TLB invalidada.
   # S (--aislamiento): VMID1/VMID2, mismas VA y remap selectivo con datos distintos.
+  # T (--vmid-sweep): los quince VMID 1-15, una página host por contexto y control cruzado.
+  # U (--kcq): cola de usuario MEC1/pipe0/q0 con CP_HQD_VMID=1 y fence en host.
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -144,17 +146,25 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
     if grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null; then
       grep -q '^gfx-S: OK' "$r" || { echo '!! se pidió --aislamiento y S no pasó'; fallas=$((fallas + 1)); }
     fi
+    if grep -q '^sweep: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-T: OK' "$r" || { echo '!! se pidió --vmid-sweep y T no pasó'; fallas=$((fallas + 1)); }
+    fi
+    if grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-U: OK' "$r" || { echo '!! se pidió --kcq y U no pasó'; fallas=$((fallas + 1)); }
+    fi
   fi
   echo
 done
 
-# Pedir P/Q/R/S y no producir ningún informe GFX también es un fallo: una corrida
+# Pedir P/Q/R/S/T/U y no producir ningún informe GFX también es un fallo: una corrida
 # con --sin-post, un POST omitido o un proceso muerto no puede terminar en 0.
 if { grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^fase5: 1$' "$dir/sistema.txt" 2>/dev/null ||
-  grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
+  grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^sweep: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
   [ "$resumenes_gfx" -eq 0 ]; then
-  echo '!! se pidió VMID1/fase 5/aislamiento pero post-real quedó sin gfx-resumen.txt'
+  echo '!! se pidió VMID1/fase 5/aislamiento/sweep/KCQ pero post-real quedó sin gfx-resumen.txt'
   fallas=$((fallas + 1))
 fi
 

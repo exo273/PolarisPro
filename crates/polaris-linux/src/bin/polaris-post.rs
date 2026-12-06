@@ -20,6 +20,9 @@
 //!   página al final de la memoria, y la deja como estaba;
 //! - que el SMC volvió a correr (su cabecera y la temperatura).
 //!
+//! Fase 5: `--fase5-completa` en tools/polaris-linux.sh activa P/Q/R/S, el
+//! barrido T de VMID 1-15 y la cola de usuario U (KCQ con VMID propio).
+//!
 //! Con `--mc-fw <dir>` (fase 3.5), después del POST real carga el firmware del MC que
 //! elige `polaris_firmware::plan` para esta tarjeta, como
 //! `gmc_v8_0_polaris_mc_load_microcode`: primero en ensayo (debe escribir lo esperado y
@@ -50,11 +53,13 @@ use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
 use polaris_linux::compute;
 use polaris_linux::gfx_sdma_firmware;
+use polaris_linux::kcq;
 use polaris_linux::mc_fw;
 use polaris_linux::rings::{self, HostMem, RingLayout, SdmaTest};
 use polaris_linux::smu_load;
 use polaris_linux::vfio::{choose_window, EventFd, VfioDevice, IRQ_MSI, REGION_ROM};
 use polaris_linux::vm_context;
+use polaris_linux::vmid_sweep;
 use polaris_linux::{
     ctf_temp_celsius, find_polaris, parse_expected, PciDevice, REGS, SMC_DATA,
     SMC_FW_HEADER_VERSION, SMC_INDEX, SMC_VERSION_KEY,
@@ -683,6 +688,8 @@ fn gfx_stages<M: Mmio>(
     if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1")
     {
         // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
@@ -695,6 +702,20 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
                     isolation_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
+                if std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1") {
+                    sweep_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
+                if std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1") {
+                    kcq_stage(
+                        vfio,
+                        &mut card,
+                        memsize,
+                        ucode_status,
+                        text,
+                        &mut summary,
+                        &save,
+                    );
                 }
                 if old & 4 == 0 {
                     let _ = vfio.set_bus_master(false);
@@ -709,6 +730,12 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
                     summary.push("gfx-S: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1") {
+                    summary.push("gfx-T: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1") {
+                    summary.push("gfx-U: SALTADO (sin bus master)".into());
                 }
                 save(text, &summary);
             }
@@ -1060,6 +1087,205 @@ fn isolation_stage(
         Err(error) => {
             let _ = writeln!(text, "S: {error}");
             summary.push(format!("gfx-S: FALLA ({error})"));
+        }
+    }
+    save(text, summary);
+}
+
+/// Último control que debe pasar antes de otra etapa opcional. P siempre se
+/// ejecuta primero; Q/R y S solo se exigen si sus opciones fueron solicitadas,
+/// y T únicamente bloquea la KCQ cuando el barrido formaba parte de la tanda.
+fn missing_requested_control(
+    lines: &[String],
+    phase5: bool,
+    isolation: bool,
+    sweep: bool,
+) -> Option<&'static str> {
+    let buffers = phase5 || isolation;
+    for (required, stage) in [
+        (true, "P"),
+        (buffers, "Q"),
+        (buffers, "R"),
+        (isolation, "S"),
+        (sweep, "T"),
+    ] {
+        if required
+            && !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("gfx-{stage}: OK")))
+        {
+            return Some(stage);
+        }
+    }
+    None
+}
+
+/// Etapa T: los quince contextos VMID 1-15 con traducciones independientes.
+/// Reutiliza la sonda SDMA de P para cada contexto y comprueba las 15 páginas
+/// host después de cada una, de modo que una escritura cruzada queda registrada.
+fn sweep_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    const TABLES: u64 = 0x1200_0000;
+    const IOVA: u64 = 0x4080_0000;
+    let phase5 = std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1");
+    let isolation = std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1");
+    if let Some(control) = missing_requested_control(summary, phase5, isolation, false) {
+        summary.push(format!("gfx-T: SALTADO (control {control} no pasó)"));
+        save(text, summary);
+        return;
+    }
+    if memsize < TABLES + vmid_sweep::STRIDE * vmid_sweep::CONTEXTS as u64 {
+        summary.push("gfx-T: FALLA (VRAM insuficiente para 15 contextos)".into());
+        save(text, summary);
+        return;
+    }
+    paso("T: barrido VMID 1-15 (EMPEZADA)");
+    summary.push("gfx-T: EMPEZADA (15 VMID, una página host por contexto)".into());
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== T: VMID 1-15, misma VA y respaldo host distinto por contexto"
+    );
+    let result = (|| -> Result<vmid_sweep::SweepReport, String> {
+        let mut targets = Vec::new();
+        for i in 0..vmid_sweep::CONTEXTS {
+            let iova = IOVA + i as u64 * 0x1000;
+            match vfio.map_dma(iova, 4096) {
+                Ok(t) => targets.push(t),
+                Err(e) => {
+                    drop(targets);
+                    return Err(format!("MAP_DMA VMID{} {iova:#x}: {e}", i + 1));
+                }
+            }
+        }
+        let fb = smu_load::vram_mc_base(card);
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        let refs: [&dyn HostMem; vmid_sweep::CONTEXTS] =
+            std::array::from_fn(|i| &targets[i] as &dyn HostMem);
+        let result = vmid_sweep::probe_sweep(
+            card,
+            &layout,
+            fb + TABLES,
+            refs,
+            GART_TABLE_VRAM,
+            &mut |s| paso(s),
+        );
+        match result {
+            Ok(report) => {
+                drop(targets);
+                Ok(report)
+            }
+            Err(e) => {
+                // Como en P/Q/R/S: tras un fallo de VM no se hace UNMAP_DMA.
+                std::mem::forget(targets);
+                Err(e)
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "T: {report:?}");
+            summary.push(format!(
+                "gfx-T: OK ({} VMID, {} comprobaciones cruzadas, fault {:#x})",
+                report.contexts, report.checked, report.fault
+            ));
+        }
+        Err(e) => {
+            let _ = writeln!(text, "T: {e}");
+            summary.push(format!("gfx-T: FALLA ({e})"));
+        }
+    }
+    save(text, summary);
+}
+
+/// Etapa U: cola de cómputo de usuario con su propio VMID. A diferencia de la
+/// KIQ de J (VMID0, scheduler KMD), esta KCQ usa MEC1/pipe0/q0 con CP_HQD_VMID=1.
+/// Ring/EOP/WB salen por VA del proceso; el MQD usa MC/VMID0 como el GTT de KFD.
+fn kcq_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    ucode_status: u32,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    const TABLES: u64 = 0x1240_0000;
+    const IOVA: u64 = 0x4081_0000;
+    let phase5 = std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1");
+    let isolation = std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1");
+    let sweep = std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1");
+    if let Some(control) = missing_requested_control(summary, phase5, isolation, sweep) {
+        summary.push(format!("gfx-U: SALTADO (control {control} no pasó)"));
+        save(text, summary);
+        return;
+    }
+    if memsize < TABLES + kcq::REGION_BYTES {
+        summary.push("gfx-U: FALLA (VRAM insuficiente para la KCQ)".into());
+        save(text, summary);
+        return;
+    }
+    paso("U: cola KCQ de usuario con VMID1 (EMPEZADA)");
+    summary.push("gfx-U: EMPEZADA (KCQ MEC1/pipe0/q0 con VMID1, fence en host)".into());
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== U: KCQ de usuario, ring/EOP/WB en VA de VMID1; MQD por VMID0"
+    );
+    let result = (|| -> Result<kcq::KcqReport, String> {
+        let host = vfio
+            .map_dma(IOVA, 4096)
+            .map_err(|e| format!("MAP_DMA {IOVA:#x}: {e}"))?;
+        let bar = match vfio.map_bar2() {
+            Ok(b) => b,
+            Err(e) => {
+                drop(host);
+                return Err(format!("BAR2: {e}"));
+            }
+        };
+        let old = polaris_linux::doorbell::enable_aperture(card, true);
+        let fb = smu_load::vram_mc_base(card);
+        let mut bell = KiqBell(&bar);
+        let result = kcq::probe_kcq(
+            card,
+            Some(&mut bell),
+            fb,
+            TABLES,
+            &host,
+            ucode_status,
+            &mut |s| paso(s),
+        );
+        polaris_linux::doorbell::enable_aperture(card, old != 0);
+        match result {
+            Ok(report) => {
+                drop(host);
+                Ok(report)
+            }
+            Err(e) => {
+                std::mem::forget(host);
+                Err(format!("{e:?}"))
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "U: {report:?}");
+            summary.push(format!(
+                "gfx-U: OK (KCQ VMID1: WRITE_DATA {:#x}, RELEASE_MEM {:#x}, RPTR {:#x}, HQD_ERROR {:#x}, fault {:#x})",
+                report.proof, report.release, report.rptr, report.hqd_error, report.fault
+            ));
+        }
+        Err(e) => {
+            let _ = writeln!(text, "U: {e}");
+            summary.push(format!("gfx-U: FALLA ({e})"));
         }
     }
     save(text, summary);
@@ -1829,9 +2055,15 @@ fn run(
     mc_dir: Option<&Path>,
     gfx_dir: Option<&Path>,
 ) -> Result<bool, String> {
-    let vm_requested = ["POLARIS_VMID1", "POLARIS_FASE5", "POLARIS_AISLAMIENTO"]
-        .iter()
-        .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
+    let vm_requested = [
+        "POLARIS_VMID1",
+        "POLARIS_FASE5",
+        "POLARIS_AISLAMIENTO",
+        "POLARIS_VMID_SWEEP",
+        "POLARIS_KCQ",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
     validate_gfx_requirement(mode, gfx_dir.is_some(), vm_requested)?;
     paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}")))
@@ -1976,6 +2208,16 @@ fn run(
             }
             if gfx_failed_isolation(&lines)
                 && std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
+            {
+                ok = false;
+            }
+            if std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1")
+                && !lines.iter().any(|line| line.starts_with("gfx-T: OK"))
+            {
+                ok = false;
+            }
+            if std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1")
+                && !lines.iter().any(|line| line.starts_with("gfx-U: OK"))
             {
                 ok = false;
             }
@@ -2441,6 +2683,57 @@ mod tests {
         scratch_regs_init(&w).unwrap();
         assert_eq!(w.read(s2), Ok(0x1));
         assert_eq!(w.read(s6), Ok(0x2000_0001));
+    }
+
+    #[test]
+    fn later_stages_stop_at_the_first_failed_requested_control() {
+        let lines = |p: &str, q: &str, r: &str, s: &str, t: &str| {
+            vec![
+                format!("gfx-P: {p}"),
+                format!("gfx-Q: {q}"),
+                format!("gfx-R: {r}"),
+                format!("gfx-S: {s}"),
+                format!("gfx-T: {t}"),
+            ]
+        };
+        let good = lines("OK", "OK", "OK", "OK", "OK");
+        assert_eq!(missing_requested_control(&good, true, true, true), None);
+        for (index, expected) in [(0, "P"), (1, "Q"), (2, "R"), (3, "S"), (4, "T")] {
+            let mut bad = good.clone();
+            bad[index] = bad[index].replace("OK", "FALLA");
+            assert_eq!(
+                missing_requested_control(&bad, true, true, true),
+                Some(expected),
+                "debe detenerse en {expected}: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrequested_controls_do_not_block_standalone_stages() {
+        let only_p = vec!["gfx-P: OK".into()];
+        assert_eq!(
+            missing_requested_control(&only_p, false, false, false),
+            None
+        );
+        assert_eq!(
+            missing_requested_control(&only_p, true, false, false),
+            Some("Q")
+        );
+        assert_eq!(
+            missing_requested_control(&only_p, false, true, false),
+            Some("Q")
+        );
+        let through_s = vec![
+            "gfx-P: OK".into(),
+            "gfx-Q: OK".into(),
+            "gfx-R: OK".into(),
+            "gfx-S: OK".into(),
+        ];
+        assert_eq!(
+            missing_requested_control(&through_s, true, true, true),
+            Some("T")
+        );
     }
 
     #[test]
