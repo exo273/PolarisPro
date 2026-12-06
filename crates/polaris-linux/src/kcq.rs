@@ -59,6 +59,36 @@ const PROOF: u32 = 0x4b43_5101;
 const RELEASE: u32 = 0x4b43_5102;
 const GUARD: u32 = 0xcafe_dead;
 
+/// `SH_MEM_CONFIG` del VMID8 de la KCQ, verificado al bit contra amdgpu.
+///
+/// HWS (QPD de CPSCH, `kfd_device_queue_manager_vi.c`): `MTYPE_UC` por defecto
+/// y APE1, alineación `UNALIGNED`; sin `ADDRESS_MODE` (GPUVM64 lo lleva
+/// `sh_mem_bases`) ni `PRIVATE_ATC`. Directo (control, `gfx_v8_0_init_compute_vmid`):
+/// añade `ADDRESS_MODE_HSA64`, `PRIVATE_ATC` y `MTYPE_CC`.
+/// Campos (gfx_8_0_sh_mask.h): ADDRESS_MODE@0(2b), PRIVATE_ATC@2(1b),
+/// ALIGNMENT_MODE@3(2b), DEFAULT_MTYPE@5(3b), APE1_MTYPE@8(3b).
+/// Valores (gfx_8_0_enum.h): MTYPE_NC=1, MTYPE_CC=2, MTYPE_UC=3;
+/// SH_MEM_ALIGNMENT_MODE_UNALIGNED=3, SH_MEM_ADDRESS_MODE_HSA64=2.
+pub fn sh_mem_config(hws: bool) -> u32 {
+    const MTYPE_CC: u32 = 2;
+    const MTYPE_UC: u32 = 3;
+    const UNALIGNED: u32 = 3; // SH_MEM_ALIGNMENT_MODE_UNALIGNED
+    const HSA64: u32 = 2; // SH_MEM_ADDRESS_MODE_HSA64
+    const ALIGN_SHIFT: u32 = 3;
+    const DEF_MTYPE_SHIFT: u32 = 5;
+    const APE1_MTYPE_SHIFT: u32 = 8;
+    const ADDR_SHIFT: u32 = 0;
+    const PRIVATE_ATC: u32 = 1 << 2;
+    if hws {
+        (UNALIGNED << ALIGN_SHIFT) | (MTYPE_UC << DEF_MTYPE_SHIFT) | (MTYPE_UC << APE1_MTYPE_SHIFT)
+    } else {
+        (HSA64 << ADDR_SHIFT)
+            | PRIVATE_ATC
+            | (UNALIGNED << ALIGN_SHIFT)
+            | (MTYPE_CC << DEF_MTYPE_SHIFT)
+    }
+}
+
 /// Datos que el MEC necesita para cargar esta KCQ desde la runlist.
 /// La página host `HWS_MQD_HOST_OFFSET` debe estar publicada en `HWS_MQD_GTT`.
 pub fn queue_map() -> QueueMap {
@@ -290,11 +320,7 @@ pub fn probe_kcq(
     // update_qpd_vi para el QPD del proceso (GPUVM64, UC, sin PRIVATE_ATC).
     // gfx_v8_0_init_compute_vmid configura otro contexto y no es la fuente de
     // estos campos de MAP_PROCESS. El control directo conserva su receta previa.
-    let sh_mem = if hws {
-        [0x6000_6000, (3 << 3) | (3 << 5) | (3 << 8), 1, 0]
-    } else {
-        [0x6000_6000, 2 | (3 << 3) | (2 << 5) | 4, 1, 0]
-    };
+    let sh_mem = [0x6000_6000, sh_mem_config(hws), 1, 0];
     let state = QueueState {
         srbm,
         sh_mem,
@@ -611,6 +637,33 @@ mod tests {
     const MC: u64 = 0xf4_0000_0000;
     const TABLES: u64 = 0x1240_0000;
     const IOVA: u64 = 0x4081_0000;
+
+    /// `SH_MEM_CONFIG` verificado al bit contra amdgpu (2026-12-06).
+    /// Campos (gfx_8_0_sh_mask.h): ADDRESS_MODE@0(2b), PRIVATE_ATC@2(1b),
+    /// ALIGNMENT_MODE@3(2b), DEFAULT_MTYPE@5(3b), APE1_MTYPE@8(3b).
+    /// Valores (gfx_8_0_enum.h): MTYPE_NC=1, MTYPE_CC=2, MTYPE_UC=3;
+    /// SH_MEM_ALIGNMENT_MODE_UNALIGNED=3, SH_MEM_ADDRESS_MODE_HSA64=2.
+    /// HWS/QPD (kfd_device_queue_manager_vi.c): MTYPE_UC + UNALIGNED, sin
+    /// ADDRESS_MODE ni PRIVATE_ATC -> 0x378. Directo (gfx_v8_0_init_compute_vmid):
+    /// HSA64 + ATC + UNALIGNED + MTYPE_CC -> 0x5e.
+    #[test]
+    fn sh_mem_config_matches_amdgpu_qpd_and_direct() {
+        assert_eq!(
+            super::sh_mem_config(true),
+            0x378,
+            "HWS: MTYPE_UC + UNALIGNED"
+        );
+        assert_eq!(
+            super::sh_mem_config(false),
+            0x5e,
+            "directo: HSA64 + ATC + MTYPE_CC"
+        );
+        let hws = super::sh_mem_config(true);
+        assert_eq!((hws >> 5) & 0x7, 3, "DEFAULT_MTYPE = MTYPE_UC (3)");
+        assert_eq!((hws >> 8) & 0x7, 3, "APE1_MTYPE = MTYPE_UC (3)");
+        assert_eq!((hws >> 3) & 0x3, 3, "ALIGNMENT_MODE = UNALIGNED (3)");
+        assert_eq!(hws & 0x7, 0, "HWS no fija ADDRESS_MODE ni PRIVATE_ATC");
+    }
 
     struct Inner {
         regs: HashMap<u32, u32>,
