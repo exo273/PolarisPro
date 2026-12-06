@@ -54,7 +54,7 @@ impl Card for Fake {
                 let ring = layout().kiq_ring;
                 if self.index == layout().kiq_wb + 16
                     && self.vram.get(&(ring + 8 * 4)).copied()
-                        == Some(polaris_pm4::gfx::packet3(0xa4, 6))
+                        == Some(polaris_pm4::gfx::packet3(0xa4, 5))
                 {
                     self.vram.insert(self.index, compute::RESOURCES_DONE);
                     return compute::RESOURCES_DONE;
@@ -265,7 +265,8 @@ impl Fake {
             .collect::<Vec<_>>();
         if ib[0] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_PROCESS, 14)
             || ib[16] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_QUEUES, 5)
-            || ib[13] != 1
+            || ib[13] != (1 << 22)
+        // num_queues=1 en bits 22..31 (bitfields10)
         {
             return Err("IB GART no contiene MAP_PROCESS + MAP_QUEUES válidos");
         }
@@ -593,7 +594,7 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
     assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa0, 6));
     assert_eq!(
         f.vram[&(l.kiq_ring + 8 * 4)],
-        polaris_pm4::gfx::packet3(0xa4, 6),
+        polaris_pm4::gfx::packet3(0xa4, 5),
         "frontera QUERY_STATUS después de SET_RESOURCES"
     );
     assert_eq!(
@@ -607,7 +608,7 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
     );
     assert_eq!(
         f.vram[&(l.kiq_ring + 26 * 4)],
-        polaris_pm4::gfx::packet3(0xa4, 6)
+        polaris_pm4::gfx::packet3(0xa4, 5)
     );
     assert_eq!(
         f.vram[&(l.kiq_ring + 33 * 4)],
@@ -645,7 +646,7 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
     assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa3, 4));
     assert_eq!(
         f.vram[&(l.kiq_ring + 6 * 4)],
-        polaris_pm4::gfx::packet3(0xa4, 6)
+        polaris_pm4::gfx::packet3(0xa4, 5)
     );
 }
 

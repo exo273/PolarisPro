@@ -112,9 +112,11 @@ pub fn map_process(
         0, // reserved3
         0, // gds_addr_lo
         0, // gds_addr_hi
-        1, // num_queues = 1
-        0, // completion_signal_lo
-        0, // completion_signal_hi
+        // bitfields10: num_queues en bits 22..31, num_gws en bits 0..5.
+        // KFD: num_queues = queue_count (1); num_gws = 0 (sin GDS en esta sonda).
+        1 << 22, // num_queues = 1
+        0,       // completion_signal_lo
+        0,       // completion_signal_hi
     ])
 }
 
@@ -180,8 +182,10 @@ pub fn query_status(s: &mut Stream, addr: u64, value: u32) -> Result<(), Full> {
     if addr & 3 != 0 {
         return Err(Full);
     }
+    // pm4_mes_query_status son 7 dwords -> count = 7-2 = 5 (pm_build_pm4_header).
+    // Con count=6 el CP lee 8 dwords y desalinea el resto del anillo.
     s.emit(&[
-        packet3(QUERY_STATUS, 6),
+        packet3(QUERY_STATUS, 5),
         0x8000_0000, // command=fence_only_after_write_ack (bits 30..31)
         0,
         addr as u32,
@@ -246,7 +250,7 @@ mod tests {
                 0,
                 0,
                 0,
-                1,
+                0x0040_0000, // bitfields10: num_queues=1 en bits 22..31; num_gws=0
                 0,
                 0,
             ]
@@ -288,7 +292,7 @@ mod tests {
         assert_eq!(
             query,
             [
-                packet3(QUERY_STATUS, 6),
+                packet3(QUERY_STATUS, 5),
                 0x8000_0000,
                 0,
                 0x1234_5678,
