@@ -5,7 +5,10 @@
 use polaris_atombios::atom::Card;
 use polaris_regs::gmc_8_1::{fields as f, mm as m};
 
-use crate::smu_load::{flush_hdp, Vram, PAGE};
+use crate::{
+    rings::{HostMem, RingLayout, RING_BYTES},
+    smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, PAGE, TIMEOUT_US},
+};
 
 /// Ventana de 2 MiB en el último GiB bajo el límite de 40 bits, fuera de VRAM.
 /// `amdgpu_gmc_gart_location(BEST_FIT)` sitúa la apertura de Polaris10 aquí.
@@ -166,6 +169,89 @@ pub fn map_host_page(
     Ok(())
 }
 
+/// Lee exactamente `bytes` desde una dirección GART mediante SDMA0 y los
+/// compara con el respaldo host. Es un control previo a RUN_LIST: probar los
+/// mismos dwords que el MEC debe buscar, sin afirmar que el MEC ya los leyó.
+/// SDMA y su RPTR reportado viven en VRAM; el sondeo no depende de MMIO del MEC.
+#[allow(clippy::too_many_arguments)]
+pub fn readback_matches(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    gpu_addr: u64,
+    host: &dyn HostMem,
+    host_offset: usize,
+    bytes: usize,
+    scratch_vram: u64,
+    step: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    use polaris_pm4::{sdma, Stream};
+    use polaris_regs::oss_3_0::{fields as sf, mm as o};
+
+    if bytes == 0
+        || !bytes.is_multiple_of(4)
+        || bytes > PAGE as usize
+        || gpu_addr & 3 != 0
+        || host_offset & 3 != 0
+        || host_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > host.len())
+        || !scratch_vram.is_multiple_of(PAGE)
+        || scratch_vram < l.end
+        || scratch_vram + bytes as u64 > 8 << 30
+        || !(GART_START..GART_START + GART_BYTES).contains(&gpu_addr)
+        || gpu_addr + bytes as u64 > GART_START + GART_BYTES
+    {
+        return Err("layout del control de lectura GART inválido".into());
+    }
+    step("GART readback: SDMA lee la dirección GART y escribe RPTR en VRAM");
+    let fb = l.mc_base;
+    let mut vram = Vram::new();
+    let nop_bytes: Vec<u8> = (0..RING_BYTES / 4)
+        .flat_map(|_| sdma::RING_NOP.to_le_bytes())
+        .collect();
+    vram.write_bytes(c, l.sdma_ring, &nop_bytes);
+    for i in 0..bytes / 4 {
+        // Si SDMA no copia, el destino no puede coincidir por accidente con
+        // el respaldo esperado. Un fence sin el side effect queda detectado.
+        let sentinel = !host.read32(host_offset + i * 4);
+        vram.write32(c, scratch_vram + i as u64 * 4, sentinel);
+    }
+    vram.write32(c, l.wb, 0);
+    let mut ring = [sdma::RING_NOP; 16];
+    let mut stream = Stream::new(&mut ring);
+    sdma::copy_linear(&mut stream, gpu_addr, fb + scratch_vram, bytes as u32)
+        .map_err(|_| "COPY_LINEAR del control GART no cabe".to_string())?;
+    sdma::fence(&mut stream, fb + l.wb + 16, 0x4741_5254, false)
+        .map_err(|_| "fence del control GART no cabe".to_string())?;
+    let packet: Vec<u8> = ring.iter().flat_map(|w| w.to_le_bytes()).collect();
+    vram.write_bytes(c, l.sdma_ring, &packet);
+    flush_hdp(c);
+    crate::rings::sdma_start(c, l, 0, false, false, step);
+    let f32 = c.reg_read(o::SDMA0_F32_CNTL);
+    c.reg_write(o::SDMA0_F32_CNTL, sf::SDMA0_F32_CNTL::HALT.set(f32, 0));
+    c.reg_write(o::SDMA0_GFX_RB_WPTR, ring.len() as u32 * 4);
+    let elapsed = wait_for(c, TIMEOUT_US, |c| {
+        invalidate_hdp(c);
+        Vram::new().read32(c, l.wb + 16) == 0x4741_5254
+    });
+    if elapsed.is_none() {
+        crate::rings::sdma_halt_write_only(c);
+        return Err("SDMA no confirmó la lectura GART del IB".into());
+    }
+    crate::rings::sdma_halt(c);
+    invalidate_hdp(c);
+    for i in 0..bytes / 4 {
+        let observed = Vram::new().read32(c, scratch_vram + i as u64 * 4);
+        let expected = host.read32(host_offset + i * 4);
+        if observed != expected {
+            return Err(format!(
+                "readback GART/host distinto en dword {i}: GPU {observed:#x}, host {expected:#x}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Apaga VM_CONTEXT0 e invalida la TLB: hay que llamarlo antes de desmapear de la
 /// IOMMU la página a la que apunta la PTE.
 pub fn disable(c: &mut dyn Card) {
@@ -173,4 +259,90 @@ pub fn disable(c: &mut dyn Card) {
     // de read-modify-write podría no completarse y bloquear la corrida.
     c.reg_write(m::VM_CONTEXT0_CNTL, 0);
     c.reg_write(m::VM_INVALIDATE_REQUEST, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_gpu::{FakeGpu, MC_BASE};
+
+    #[test]
+    fn readback_translates_the_ib_gart_address_before_runlist() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 0x4000);
+        let layout = GartLayout::new(0x1280_0000, MC_BASE, host.bus_addr()).unwrap();
+        enable(&mut g, &layout).unwrap();
+        map_host_page(&mut g, &layout, 1, host.bus_addr() + PAGE).unwrap();
+        let words = [0x4b49_5121, 0x524c_494e, 0xc001_0006];
+        for (i, word) in words.iter().enumerate() {
+            host.write32(PAGE as usize + i * 4, *word);
+        }
+        readback_matches(
+            &mut g,
+            &l,
+            GART_START + PAGE,
+            &host,
+            PAGE as usize,
+            words.len() * 4,
+            l.end,
+            &mut |_| {},
+        )
+        .unwrap();
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(g.vram_bytes(l.end + i as u64 * 4, 4), word.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn readback_does_not_accept_another_page_or_stale_destination_data() {
+        let mut g = FakeGpu::new();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let host = g.host_mem(0x4000_0000, 0x4000);
+        let layout = GartLayout::new(0x1280_0000, MC_BASE, host.bus_addr()).unwrap();
+        enable(&mut g, &layout).unwrap();
+        map_host_page(&mut g, &layout, 1, host.bus_addr() + PAGE).unwrap();
+        host.write32(PAGE as usize, 0x4b49_5121);
+        g.sdma_skips_copies.set(true);
+        let error = readback_matches(
+            &mut g,
+            &l,
+            GART_START + PAGE,
+            &host,
+            PAGE as usize,
+            4,
+            l.end,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("GART/host"), "{error}");
+        g.sdma_skips_copies.set(false);
+        let error =
+            readback_matches(&mut g, &l, GART_START, &host, 0, 4, l.end, &mut |_| {}).unwrap_err();
+        assert!(error.contains("GART/host"), "{error}");
+        let error = readback_matches(
+            &mut g,
+            &l,
+            GART_START + PAGE,
+            &host,
+            PAGE as usize,
+            0,
+            l.end,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("layout"));
+        let error = readback_matches(
+            &mut g,
+            &l,
+            GART_START + PAGE,
+            &host,
+            PAGE as usize + 1,
+            4,
+            l.end,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("layout"));
+    }
 }

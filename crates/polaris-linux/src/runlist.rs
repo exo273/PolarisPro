@@ -76,10 +76,13 @@ pub fn set_resources(s: &mut Stream) -> Result<(), Full> {
         packet3(SET_RESOURCES, 6),
         // VMID8 (primera VMID KFD en GFX8), unmap_latency=1, queue_type=HIQ.
         0x2001_0100,
-        1, // queue_mask_lo: solo la cola 0 de compute
-        0, // queue_mask_hi
-        0, // gws_mask_lo
-        0, // gws_mask_hi
+        // Cola única de esta sonda. El bitmap completo de KFD depende de
+        // cp_queue_bitmap y de la transformación pipe*8+queue del ASIC; no se
+        // sustituye por una máscara inventada. GWS sí es literalmente ~0.
+        1,
+        0,
+        u32::MAX, // gws_mask_lo
+        u32::MAX,
         0, // oac_mask
         0, // gds_heap_base/gds_heap_size
     ])
@@ -200,7 +203,17 @@ mod tests {
         set_resources(&mut Stream::new(&mut resources)).unwrap();
         assert_eq!(
             resources,
-            [packet3(SET_RESOURCES, 6), 0x2001_0100, 1, 0, 0, 0, 0, 0]
+            [
+                packet3(SET_RESOURCES, 6),
+                0x2001_0100,
+                1,
+                0,
+                u32::MAX,
+                u32::MAX,
+                0,
+                0
+            ],
+            "GWS sigue set_sched_resources (~0); la cola única conserva su bitmap"
         );
 
         let mut ib = [0u32; 23];

@@ -287,8 +287,14 @@ pub fn probe_kcq(
     if active & 1 != 0 {
         return Err(Error::ActiveQueue(active));
     }
-    // gfx_v8_0_init_compute_vmid: HSA64, unaligned, MTYPE_CC, PRIVATE_ATC.
-    let sh_mem = [0x6000_6000, 2 | (3 << 3) | (2 << 5) | 4, 1, 0];
+    // update_qpd_vi para el QPD del proceso (GPUVM64, UC, sin PRIVATE_ATC).
+    // gfx_v8_0_init_compute_vmid configura otro contexto y no es la fuente de
+    // estos campos de MAP_PROCESS. El control directo conserva su receta previa.
+    let sh_mem = if hws {
+        [0x6000_6000, (3 << 3) | (3 << 5) | (3 << 8), 1, 0]
+    } else {
+        [0x6000_6000, 2 | (3 << 3) | (2 << 5) | 4, 1, 0]
+    };
     let state = QueueState {
         srbm,
         sh_mem,
@@ -298,7 +304,7 @@ pub fn probe_kcq(
         mec: c.reg_read(g::CP_MEC_CNTL),
         wptr_poll: c.reg_read(g::CP_PQ_WPTR_POLL_CNTL),
     };
-    step("U: inicializar SH_MEM de VMID8 como gfx_v8_0_init_compute_vmid");
+    step("U: SH_MEM de VMID8; HWS usa los campos QPD de update_qpd_vi");
     c.reg_write(o::SRBM_GFX_CNTL, of::SRBM_GFX_CNTL::VMID.set(0, HWS_VMID));
     for (reg, value) in [
         g::SH_MEM_BASES,
@@ -436,7 +442,9 @@ pub fn probe_kcq(
     let quantum = f::CP_HQD_QUANTUM::QUANTUM_SCALE.set(quantum, 1);
     mqd[idx(g::CP_HQD_QUANTUM)] = f::CP_HQD_QUANTUM::QUANTUM_DURATION.set(quantum, 1);
     mqd[idx(g::CP_HQD_VMID)] = HWS_VMID;
-    mqd[idx(g::CP_HQD_PQ_WPTR)] = WPTR;
+    // En HWS no hay kgd_hqd_load que lea el WPTR anticipadamente. Se publica
+    // solamente después de aceptar la runlist; el camino directo sí precarga.
+    mqd[idx(g::CP_HQD_PQ_WPTR)] = if hws { 0 } else { WPTR };
     mqd[idx(g::CP_HQD_ACTIVE)] = u32::from(map_queue.is_none());
     for (i, &word) in mqd.iter().enumerate() {
         // Sombra MC solo para inspección/control directo. HWS lee la copia GTT.
@@ -622,6 +630,7 @@ mod tests {
         runlist_present: bool,
         unmap_completes: bool,
         gart_table_mc: u64,
+        published_wptr: u32,
     }
 
     impl Inner {
@@ -646,6 +655,7 @@ mod tests {
                 runlist_present: false,
                 unmap_completes: true,
                 gart_table_mc: MC + 0x1280_0000,
+                published_wptr: 0,
             }
         }
 
@@ -756,7 +766,12 @@ mod tests {
             }
             let ring = (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE).unwrap_or(&0)) << 8)
                 | (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE_HI).unwrap_or(&0)) << 32);
-            let wptr = *self.regs.get(&g::CP_HQD_PQ_WPTR).unwrap_or(&0);
+            let wptr = self
+                .regs
+                .get(&g::CP_HQD_PQ_WPTR)
+                .copied()
+                .unwrap_or(0)
+                .max(self.published_wptr);
             let mut i = 0;
             while i < wptr {
                 let h = self.ring_word(ring, i);
@@ -841,6 +856,7 @@ mod tests {
         fn write32(&mut self, offset: usize, value: u32) -> Result<(), String> {
             let mut g = self.0.borrow_mut();
             g.bells.push((offset, value));
+            g.published_wptr = value;
             if g.execute && g.hws && g.mapped {
                 g.load_hqd_from_runlist();
             }
@@ -907,7 +923,11 @@ mod tests {
             inner.borrow_mut().gart_table_mc = gart.table_mc;
         }
         let mut map = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, sh: [u32; 4]| {
-            assert_eq!(sh, [0x6000_6000, 0x5e, 1, 0]);
+            assert_eq!(
+                sh,
+                [0x6000_6000, 0x378, 1, 0],
+                "MAP_PROCESS sigue update_qpd_vi, no gfx_v8_0_init_compute_vmid"
+            );
             let mut g = inner.borrow_mut();
             // La runlist no puede preceder a los recursos que le ordena cargar.
             let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as u64 + 128;
@@ -931,6 +951,12 @@ mod tests {
                 0
             );
             assert_ne!(*g.regs.get(&m::VM_CONTEXT1_CNTL).unwrap() & 1, 0);
+            let wptr = ((g::CP_HQD_PQ_WPTR - g::CP_MQD_BASE_ADDR) as u64 + 128) * 4;
+            assert_eq!(
+                g.host.borrow().get(&(mqd_host + wptr)),
+                Some(&0),
+                "WPTR no puede publicarse antes de aceptar MAP_QUEUES"
+            );
             g.mapped = runlist_present;
             Ok(())
         };
@@ -999,6 +1025,18 @@ mod tests {
                 && r != gmc::CP_HQD_PQ_WPTR
         }));
         assert!(!g.mapped);
+        assert!(!g.mapped);
+        let wptr = ((g::CP_HQD_PQ_WPTR - g::CP_MQD_BASE_ADDR) as usize + 128) * 4;
+        assert_eq!(
+            g.host
+                .borrow()
+                .get(&(IOVA + HWS_MQD_HOST_OFFSET as u64 + wptr as u64)),
+            Some(&0),
+            "HWS publica WPTR después del mapa, no anticipado en el MQD"
+        );
+        assert!(g.writes.iter().all(|&(r, _)| {
+            r != m::ATC_VMID0_PASID_MAPPING + HWS_VMID && r != o::IH_VMID_0_LUT + HWS_VMID
+        }));
     }
 
     #[test]

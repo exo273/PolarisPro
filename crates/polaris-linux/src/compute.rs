@@ -30,6 +30,8 @@ pub enum Error {
     SchedulerBusy(u32),
     ActiveQueue(u32),
     Doorbell(String),
+    /// SDMA no pudo releer por GART el IB antes de publicar la KIQ.
+    GartReadback(String),
     /// HIQ.MQD.queue_doorbell_id0 != 0 tras el fence: el MEC abandonó el unmap.
     PreemptionFailed(u32),
     Timeout {
@@ -97,11 +99,16 @@ pub struct KiqSeen {
     pub hqd_error: u32,
     pub cpc_status: u32,
     pub cpc_busy: u32,
+    pub resources_done: u32,
+    pub resources_release: u32,
 }
 
 /// Secuencia de la RELEASE_MEM y valor de SCRATCH_REG1.
 pub const RELEASE_SEQ: u32 = 0x4b49_5122;
 pub const SCRATCH1_PROOF: u32 = 0x4b49_5123;
+/// Frontera posterior a SET_RESOURCES y anterior a RUN_LIST.
+pub const RESOURCES_DONE: u32 = 0x5345_5452;
+pub const RESOURCES_RELEASE_SEQ: u32 = 0x5345_5453;
 /// Fence escrito por QUERY_STATUS cuando el MEC aceptó mapa o desalojo.
 pub const RUNLIST_DONE: u32 = 0x524c_494e;
 
@@ -114,8 +121,9 @@ enum Submission<'a> {
     },
     Unmap,
 }
-/// dwords publicados en el anillo KIQ (3 paquetes rellenados).
+/// Dwords publicados por J y por UNMAP. MAP añade una frontera propia y usa 64.
 pub const KIQ_WPTR: u32 = 32;
+pub const KIQ_MAP_WPTR: u32 = 64;
 
 fn select(c: &mut dyn Card, pipe: u32) {
     c.reg_write(o::SRBM_GFX_CNTL, (1 << 2) | pipe);
@@ -313,11 +321,11 @@ fn kiq_submit(
     for i in 0..1024 {
         v.write32(c, l.kiq_eop + i * 4, 0);
     }
-    for i in 0..4 {
+    for i in 0..6 {
         v.write32(c, l.kiq_wb + i * 4, 0);
     }
     c.reg_write(g::SCRATCH_REG1, 0xCAFE_DEAD);
-    let mut packet = [gfx::RING_NOP; KIQ_WPTR as usize];
+    let mut packet = [gfx::RING_NOP; KIQ_MAP_WPTR as usize];
     let mut stream = Stream::new(&mut packet);
     match submission {
         Submission::Probe => {
@@ -337,7 +345,33 @@ fn kiq_submit(
             for (i, &word) in words.iter().enumerate() {
                 ib.mem.write32(ib.offset + i * 4, word);
             }
+            // El MEC fetches el IB mediante GART; que el respaldo host llegue
+            // antes de publicar el RUN_LIST que lo referencia.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            flush_hdp(c);
+            let sdma = crate::rings::RingLayout::new(0x800_0000, l.mc_base);
+            crate::gart::readback_matches(
+                c,
+                &sdma,
+                ib.gpu_addr,
+                ib.mem,
+                ib.offset,
+                runlist::IB_DWORDS * 4,
+                l.end,
+                step,
+            )
+            .map_err(Error::GartReadback)?;
             runlist::set_resources(&mut stream).expect("caben");
+            // Sonda de frontera: si el fence final vuelve a faltar, estos dos
+            // valores distinguen SET_RESOURCES del procesamiento de la runlist.
+            runlist::query_status(&mut stream, l.mc(l.kiq_wb + 16), RESOURCES_DONE).expect("caben");
+            gfx::fence_compute(
+                &mut stream,
+                l.mc(l.kiq_wb + 20),
+                u64::from(RESOURCES_RELEASE_SEQ),
+                gfx::FenceFlags::default(),
+            )
+            .expect("caben");
             runlist::run_list(&mut stream, ib.gpu_addr).expect("IB GART prevalidado");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
@@ -402,10 +436,17 @@ fn kiq_submit(
     let mec = c.reg_read(g::CP_MEC_CNTL);
     c.reg_write(g::CP_MEC_CNTL, f::CP_MEC_CNTL::MEC_ME1_HALT.set(mec, 0));
     c.delay_us(50);
-    step("KIQ: publicar WPTR=32 en VRAM y BAR2[0], sondear fence (10 ms)");
-    v.write32(c, l.kiq_wb + 4, KIQ_WPTR);
+    let wptr = if matches!(submission, Submission::Map { .. }) {
+        KIQ_MAP_WPTR
+    } else {
+        KIQ_WPTR
+    };
+    step(&format!(
+        "KIQ: publicar WPTR={wptr} en VRAM y BAR2[0], sondear fence (10 ms)"
+    ));
+    v.write32(c, l.kiq_wb + 4, wptr);
     flush_hdp(c);
-    bar.write32(0, KIQ_WPTR).map_err(Error::Doorbell)?;
+    bar.write32(0, wptr).map_err(Error::Doorbell)?;
     let mut elapsed = 0;
     loop {
         invalidate_hdp(c);
@@ -480,6 +521,8 @@ pub fn seen(c: &mut dyn Card, l: &ComputeLayout) -> KiqSeen {
         hqd_error,
         cpc_status: c.reg_read(g::CP_CPC_STATUS),
         cpc_busy: c.reg_read(g::CP_CPC_BUSY_STAT),
+        resources_done: v.read32(c, l.kiq_wb + 16),
+        resources_release: v.read32(c, l.kiq_wb + 20),
     }
 }
 
