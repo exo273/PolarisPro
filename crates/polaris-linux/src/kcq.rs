@@ -206,24 +206,30 @@ fn teardown(
     direct_hqd: bool,
     step: &mut dyn FnMut(&str),
 ) -> bool {
-    step("U: teardown global; dequeue de la ranura de usuario en ambos caminos");
-    // Desaloja la ranura de usuario (MEC1/pipe0/q0) para limpiar CP_HQD_ACTIVE.
-    // El UNMAP_QUEUES (HWS) NO lo limpia en gfx8: el flag de la ranura queda en
-    // 1 aunque la cola salga de la runlist (verificado en HW: esperar
-    // TIMEOUT_US*4 tras el unmap no lo baja, y la corrida siguiente lo hereda:
-    // W abortaba con ActiveQueue(1) y U con DequeueTimeout). El camino directo
-    // ya hacía este dequeue; ahora el HWS también, con el mismo mecanismo. En
-    // el camino de fallo solo se escribe (sin leer ACTIVE): la GPU podría
-    // estar colgada y una lectura MMIO podría colgar la corrida.
-    select_user(c);
-    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
-    let drained = responsive
-        && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
-    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
-    if direct_hqd {
+    step("U: teardown global; re-halt MEC");
+    let drained = if direct_hqd {
+        // Camino directo: nosotros elegimos la ranura (MEC1/pipe0/q0) y
+        // publicamos su CP_HQD_ACTIVE=1, así que la desalojamos explícitamente.
+        select_user(c);
+        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
+        let drained = responsive
+            && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
+        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
         c.reg_write(g::CP_HQD_PQ_RPTR, 0);
         c.reg_write(g::CP_HQD_PQ_WPTR, 0);
-    }
+        drained
+    } else {
+        // Camino HWS: el MEC eligió la ranura de la cola de usuario (no
+        // necesariamente MEC1/pipe0/q0) y en este HW el UNMAP_QUEUES deja
+        // CP_HQD_ACTIVE latched en 1 en la ranura: ni esperar TIMEOUT_US*4
+        // (corrida 230823) ni un dequeue explícito de software (corrida
+        // 233231) lo bajan. amdgpu nunca lo lee tras el unmap: el fin del
+        // unmap se valida en el callback (fence RUNLIST_DONE + check de
+        // preemption queue_doorbell_id0, como check_preemption_failed). No se
+        // toca CP_HQD de una ranura no elegida (ver
+        // hws_unmap_failure_is_not_success_and_never_writes_a_guessed_hqd).
+        true
+    };
     c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     // Todo este estado se capturó antes de activar la cola: ninguna lectura
     // adicional puede bloquear el teardown tras un timeout de ejecución.
@@ -758,7 +764,15 @@ pub fn probe_kcq_pair(
     let active = c.reg_read(g::CP_HQD_ACTIVE);
     c.reg_write(o::SRBM_GFX_CNTL, srbm);
     if active & 1 != 0 {
-        return Err(Error::ActiveQueue(active));
+        // Esperado tras U: el UNMAP_QUEUES gestionado por el MEC deja
+        // CP_HQD_ACTIVE latched en 1 en MEC1/pipe0/q0 (corridas HW 221655,
+        // 230823 y 233231: ni el wait de 400 ms ni el dequeue explícito lo
+        // bajan). amdgpu nunca lo lee tras el unmap: valida con el check de
+        // preemption (queue_doorbell_id0), que pasó en las tres corridas.
+        // Las ranuras las asigna el MEC (no las duplica); si no puede
+        // asignar, el fence del mapa de W timeouts limpio. Se registra y se
+        // continúa.
+        step(&format!("W: MEC1/pipe0/q0 ACTIVE {active:#x} (residuo latched de U; continúo)"));
     }
     let fb = mc_base;
     let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as usize + 128;
@@ -1492,9 +1506,10 @@ mod tests {
             }
             g.mapped = false;
             // El UNMAP_QUEUES (HWS) NO limpia CP_HQD_ACTIVE en gfx8: la cola
-            // sale de la runlist, pero el flag de la ranura queda en 1 (verificado
-            // en HW). El flag lo limpia el dequeue explícito del teardown (ver
-            // handler CP_HQD_DEQUEUE_REQUEST), no este paquete.
+            // sale de la runlist, pero el flag de la ranura queda latched en 1
+            // (verificado en HW: ni el wait ni el dequeue explícito lo bajan).
+            // El teardown HWS no lo lee ni lo escribe: el fin del unmap se
+            // valida con el fence + el check de preemption (como amdgpu).
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
@@ -1548,6 +1563,7 @@ mod tests {
         assert!(g.writes.iter().all(|&(r, _)| {
             r != gmc::CP_MQD_BASE_ADDR
                 && r != gmc::CP_HQD_ACTIVE
+                && r != gmc::CP_HQD_DEQUEUE_REQUEST
                 && r != gmc::CP_HQD_PQ_RPTR
                 && r != gmc::CP_HQD_PQ_WPTR
         }));
@@ -1582,12 +1598,14 @@ mod tests {
         assert!(matches!(error, Error::Check(message) if message.contains("UNMAP_QUEUES")));
         let g = inner.borrow();
         assert!(g.mapped, "el fallo conserva el estado para VFIO reset");
-        // El teardown hace el dequeue explícito de la ranura de usuario en ambos
-        // caminos (incluso tras el fallo del UNMAP), así CP_HQD_DEQUEUE_REQUEST
-        // sí se escribe. Lo que sigue prohibido es tocar RPTR/WPTR (solo el
-        // camino directo los resetea) y adivinar el HQD por otro medio.
+        // El camino HWS nunca toca el HQD de una ranura que el MEC eligió:
+        // ni dequeue, ni RPTR, ni WPTR (aunque el UNMAP haya fallado). El
+        // flag CP_HQD_ACTIVE latched en 1 tras el UNMAP es esperado en este
+        // HW y no se intenta limpiar (ver corrida 233231).
         assert!(g.writes.iter().all(|&(r, _)| {
-            r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
+            r != gmc::CP_HQD_DEQUEUE_REQUEST
+                && r != gmc::CP_HQD_PQ_RPTR
+                && r != gmc::CP_HQD_PQ_WPTR
         }));
     }
 
