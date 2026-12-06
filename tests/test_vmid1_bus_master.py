@@ -22,6 +22,9 @@ class Vmid1BusMasterOrder(unittest.TestCase):
         buffers = stage.index("buffers_stage(vfio, &mut card, memsize, text, &mut summary, &save);")
         self.assertLess(probe, buffers, "Q/R necesita el control P antes de reutilizar las tablas")
         self.assertLess(buffers, restore, "Q/R también necesita bus mastering")
+        isolation = stage.index("isolation_stage(vfio, &mut card, memsize, text, &mut summary, &save);")
+        self.assertLess(buffers, isolation, "S necesita los controles Q/R antes de compartir las VA")
+        self.assertLess(isolation, restore, "S también necesita bus mastering")
 
 
 if __name__ == "__main__":

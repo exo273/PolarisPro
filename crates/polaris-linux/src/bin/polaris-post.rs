@@ -682,8 +682,9 @@ fn gfx_stages<M: Mmio>(
     }
     if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
     {
-        // F/G restaura PCI COMMAND antes de L. P/Q/R usan GART y páginas VFIO:
+        // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
         paso("P: habilitar bus master para VMID1 y fence por GART");
         match vfio.set_bus_master(true) {
@@ -691,6 +692,9 @@ fn gfx_stages<M: Mmio>(
                 vmid1_stage(vfio, &mut card, memsize, text, &mut summary, &save);
                 if std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1") {
                     buffers_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
+                if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
+                    isolation_stage(vfio, &mut card, memsize, text, &mut summary, &save);
                 }
                 if old & 4 == 0 {
                     let _ = vfio.set_bus_master(false);
@@ -702,6 +706,9 @@ fn gfx_stages<M: Mmio>(
                 if std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1") {
                     summary.push("gfx-Q: SALTADO (sin bus master)".into());
                     summary.push("gfx-R: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
+                    summary.push("gfx-S: SALTADO (sin bus master)".into());
                 }
                 save(text, &summary);
             }
@@ -940,6 +947,119 @@ fn buffers_stage(
                     summary.push(format!("gfx-R: FALLA ({})", error.message));
                 }
             }
+        }
+    }
+    save(text, summary);
+}
+
+/// Etapa S: aislamiento real entre VMID1 y VMID2, tras P/Q/R como controles.
+fn isolation_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_pro_core::buffer::BLOCK;
+    use polaris_pro_core::vm::Vm;
+    const HOST1: u64 = 0x4020_0000;
+    const HOST2: u64 = 0x4040_0000;
+    const FENCE: u64 = 0x4060_0000;
+    const VA: u64 = 0x1_0000_0000;
+    const POOL_VRAM: u64 = 0x1120_0000;
+    if !summary.iter().any(|l| l.starts_with("gfx-R: OK")) {
+        summary.push("gfx-S: SALTADO (R no pasó)".into());
+        save(text, summary);
+        return;
+    }
+    if memsize < POOL_VRAM + 4 * BLOCK {
+        summary.push("gfx-S: FALLA (VRAM insuficiente para tres buffers y guarda)".into());
+        save(text, summary);
+        return;
+    }
+    paso("S: aislamiento VMID1/VMID2 (EMPEZADA)");
+    summary.push("gfx-S: EMPEZADA (misma VA, respaldos distintos y remap solo VMID1)".into());
+    save(text, summary);
+    let _ = writeln!(text, "\n== S: aislamiento VMID1/VMID2 y remap selectivo");
+    let result = (|| -> Result<polaris_linux::isolation::IsolationReport, String> {
+        let fb = smu_load::vram_mc_base(card);
+        let vms = [
+            Vm::with_tables(1, fb + 0x1100_0000, fb + 0x1104_0000, VA, 1)
+                .map_err(|e| format!("VMID1: {e:?}"))?,
+            Vm::with_tables(2, fb + 0x1108_0000, fb + 0x110c_0000, VA, 1)
+                .map_err(|e| format!("VMID2: {e:?}"))?,
+        ];
+        let host1 = vfio
+            .map_dma(HOST1, (2 * BLOCK) as usize)
+            .map_err(|e| format!("MAP_DMA VMID1 {HOST1:#x}: {e}"))?;
+        let host2 = match vfio.map_dma(HOST2, (2 * BLOCK) as usize) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(host1);
+                return Err(format!("MAP_DMA VMID2 {HOST2:#x}: {e}"));
+            }
+        };
+        let fence = match vfio.map_dma(FENCE, 4096) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(host1);
+                drop(host2);
+                return Err(format!("MAP_DMA fence {FENCE:#x}: {e}"));
+            }
+        };
+        let gart = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, FENCE) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(host1);
+                drop(host2);
+                drop(fence);
+                return Err(format!("GART: {e:?}"));
+            }
+        };
+        paso("S: habilitar GART para los fences");
+        polaris_linux::gart::enable(card, &gart).map_err(|e| format!("GART: {e:?}"))?;
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        let result = polaris_linux::isolation::probe_isolation(
+            card,
+            &layout,
+            &vms,
+            [fb + 0x1110_0000, fb + 0x1111_0000],
+            [&host1, &host2],
+            gart.gpu_page,
+            &fence,
+            &mut |s| paso(s),
+        );
+        paso("S: probe_isolation retornó; apagar GART");
+        polaris_linux::gart::disable(card);
+        match result {
+            Ok(report) => {
+                drop(host1);
+                drop(host2);
+                drop(fence);
+                Ok(report)
+            }
+            Err(error) => {
+                // En fallo de VM/fence, VFIO liberará las páginas al cerrar.
+                std::mem::forget(host1);
+                std::mem::forget(host2);
+                std::mem::forget(fence);
+                Err(error)
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "S: {report:?}");
+            summary.push(format!(
+                "gfx-S: OK (VMID1 {:#x}, VMID2 {:#x}, remap VMID1 {:#x}; {} dwords, 16 PTE buffer VMID2 intactas, fault {:#x})",
+                report.first_mc, report.second_mc, report.remapped_mc, report.checked, report.fault
+            ));
+        }
+        Err(error) => {
+            let _ = writeln!(text, "S: {error}");
+            summary.push(format!("gfx-S: FALLA ({error})"));
         }
     }
     save(text, summary);
@@ -1694,6 +1814,13 @@ fn msi_stage(
     }
 }
 
+fn validate_gfx_requirement(mode: Mode, has_gfx: bool, vm_requested: bool) -> Result<(), String> {
+    if mode == Mode::Real && vm_requested && !has_gfx {
+        return Err("las etapas VMID/fase 5 requieren --gfx en --real".into());
+    }
+    Ok(())
+}
+
 fn run(
     dev: &PciDevice,
     out: &Path,
@@ -1702,6 +1829,10 @@ fn run(
     mc_dir: Option<&Path>,
     gfx_dir: Option<&Path>,
 ) -> Result<bool, String> {
+    let vm_requested = ["POLARIS_VMID1", "POLARIS_FASE5", "POLARIS_AISLAMIENTO"]
+        .iter()
+        .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
+    validate_gfx_requirement(mode, gfx_dir.is_some(), vm_requested)?;
     paso(&format!("{}: abrir por VFIO", dev.bdf));
     let vfio = VfioDevice::open_traced(dev, &mut |s| paso(&format!("  {s}")))
         .map_err(|e| format!("VFIO: {e}"))?;
@@ -1843,6 +1974,11 @@ fn run(
             {
                 ok = false;
             }
+            if gfx_failed_isolation(&lines)
+                && std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
+            {
+                ok = false;
+            }
             if gfx_failed(
                 &lines,
                 std::env::var("POLARIS_CARGA_S")
@@ -1935,6 +2071,11 @@ fn gfx_failed_phase5(lines: &[String]) -> bool {
     ["gfx-P: OK", "gfx-Q: OK", "gfx-R: OK"]
         .iter()
         .any(|prefix| !lines.iter().any(|line| line.starts_with(prefix)))
+}
+
+/// `--aislamiento` exige todos los controles y S.
+fn gfx_failed_isolation(lines: &[String]) -> bool {
+    gfx_failed_phase5(lines) || !lines.iter().any(|line| line.starts_with("gfx-S: OK"))
 }
 
 fn main() {
@@ -2141,6 +2282,36 @@ mod tests {
             "gfx-P: OK".into(),
             "gfx-Q: OK".into(),
             "gfx-R: EMPEZADA".into(),
+        ]));
+    }
+
+    #[test]
+    fn real_vm_stages_require_gfx_before_opening_vfio() {
+        assert!(validate_gfx_requirement(Mode::Real, false, true).is_err());
+        assert!(validate_gfx_requirement(Mode::Real, true, true).is_ok());
+        assert!(validate_gfx_requirement(Mode::Real, false, false).is_ok());
+        assert!(validate_gfx_requirement(Mode::DryRun, false, true).is_ok());
+    }
+
+    #[test]
+    fn requested_isolation_requires_every_control_and_s() {
+        let complete = vec![
+            "gfx-P: OK".into(),
+            "gfx-Q: OK".into(),
+            "gfx-R: OK".into(),
+            "gfx-S: OK".into(),
+        ];
+        assert!(!gfx_failed_isolation(&complete));
+        for missing in 0..4 {
+            let mut lines = complete.clone();
+            lines[missing] = "gfx-X: SALTADO".into();
+            assert!(gfx_failed_isolation(&lines), "falta etapa {missing}");
+        }
+        assert!(gfx_failed_isolation(&[
+            "gfx-P: OK".into(),
+            "gfx-Q: OK".into(),
+            "gfx-R: OK".into(),
+            "gfx-S: EMPEZADA".into(),
         ]));
     }
 

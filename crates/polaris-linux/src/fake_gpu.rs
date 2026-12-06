@@ -6,7 +6,7 @@
 //! WPTR (escrituras, fences, TRAP/EOP) y un IH que anota las interrupciones.
 #![cfg(test)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -39,6 +39,12 @@ pub struct FakeGpu {
     pub tlb: BTreeMap<(u32, u64), (u64, u64)>,
     /// Control negativo de pruebas: conservar traducciones aunque se pida invalidar.
     pub ignore_tlb_invalidate: bool,
+    /// Control negativo: indexar la TLB solo por VA, como si perdiera el VMID.
+    pub tlb_ignores_vmid: bool,
+    /// Control negativo: consumir COPY_LINEAR y dar los fences sin copiar datos.
+    pub sdma_skips_copies: Rc<Cell<bool>>,
+    /// Lecturas de RPTR/WPTR: el camino sin fence no debe hacer ninguna.
+    pub sdma_status_reads: usize,
     /// Lo que responde el SMC a `API_GetSclkFrequency` (10 kHz).
     pub sclk_reply: u32,
     smu_dram: u64,
@@ -191,7 +197,8 @@ impl FakeGpu {
         use gmc_8_1::mm as m;
         use polaris_pro_core::vm::translate;
         let page = addr & !0xfff;
-        if let Some((phys, flags)) = self.tlb.get(&(vmid, page)).copied() {
+        let key = if self.tlb_ignores_vmid { 0 } else { vmid };
+        if let Some((phys, flags)) = self.tlb.get(&(key, page)).copied() {
             return Some((phys + (addr & 0xfff), flags));
         }
         let base = if vmid < 8 {
@@ -210,7 +217,7 @@ impl FakeGpu {
         };
         match translate(pd, addr, &mut read) {
             Some((phys, flags)) => {
-                self.tlb.insert((vmid, page), (phys & !0xfff, flags));
+                self.tlb.insert((key, page), (phys & !0xfff, flags));
                 Some((phys, flags))
             }
             None => {
@@ -331,15 +338,17 @@ impl FakeGpu {
                                 };
                                 let src = u64::from(s0) | u64::from(s1) << 32;
                                 let dst = u64::from(d0) | u64::from(d1) << 32;
-                                for k in 0..n / 4 {
-                                    let Some(value) =
-                                        self.mc_read_vmid(vmid, src + u64::from(k) * 4)
-                                    else {
-                                        break;
-                                    };
-                                    self.mc_write_vmid(vmid, dst + u64::from(k) * 4, value);
+                                if !self.sdma_skips_copies.get() {
+                                    for k in 0..n / 4 {
+                                        let Some(value) =
+                                            self.mc_read_vmid(vmid, src + u64::from(k) * 4)
+                                        else {
+                                            break;
+                                        };
+                                        self.mc_write_vmid(vmid, dst + u64::from(k) * 4, value);
+                                    }
+                                    self.sdma_copied += u64::from(n);
                                 }
-                                self.sdma_copied += u64::from(n);
                                 pos += 7;
                             }
                             2 if pos + 4 <= len => {
@@ -590,6 +599,17 @@ impl Card for FakeGpu {
         // Las escrituras a BAR2 llegan asincrónicamente al motor antes del sondeo.
         if !self.pending_doorbells.borrow().is_empty() {
             self.flush_doorbells();
+        }
+        use oss_3_0::mm as o;
+        if [
+            o::SDMA0_GFX_RB_RPTR,
+            o::SDMA0_GFX_RB_WPTR,
+            o::SDMA1_GFX_RB_RPTR,
+            o::SDMA1_GFX_RB_WPTR,
+        ]
+        .contains(&reg)
+        {
+            self.sdma_status_reads += 1;
         }
         if reg == bif_5_0::mm::MM_DATA {
             return self.vram.get(&self.vram_pos()).copied().unwrap_or(0);

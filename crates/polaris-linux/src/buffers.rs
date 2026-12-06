@@ -48,20 +48,22 @@ fn fail<T>(stage: Stage, message: impl Into<String>) -> Result<T, BufferError> {
     })
 }
 
-fn map(
+fn map_len(
     c: &mut dyn Card,
     vm: &Vm,
     va: u64,
+    bytes: u64,
     backing: Backing,
     access: Access,
     out: &mut [Write],
 ) -> Result<(), String> {
     let fb = crate::smu_load::vram_mc_base(c);
     let n = vm
-        .map(va, BLOCK, backing, access, out)
+        .map(va, bytes, backing, access, out)
         .map_err(|e| format!("map VA {va:#x}: {e:?}"))?;
-    if n != (BLOCK / PAGE) as usize {
-        return Err(format!("map VA {va:#x}: {n} PTE, se esperaban 16"));
+    let expected = (bytes / PAGE) as usize;
+    if n != expected {
+        return Err(format!("map VA {va:#x}: {n} PTE, se esperaban {expected}"));
     }
     let mut vram = Vram::new();
     for w in out[..n].iter().copied() {
@@ -70,21 +72,56 @@ fn map(
     Ok(())
 }
 
-fn invalidate(c: &mut dyn Card, vmid: u32) {
+pub(crate) fn map(
+    c: &mut dyn Card,
+    vm: &Vm,
+    va: u64,
+    backing: Backing,
+    access: Access,
+    out: &mut [Write],
+) -> Result<(), String> {
+    map_len(c, vm, va, BLOCK, backing, access, out)
+}
+
+/// Un IB de 16 dwords necesita una página, no una ventana completa de 64 KiB.
+pub(crate) fn map_ib(
+    c: &mut dyn Card,
+    vm: &Vm,
+    va: u64,
+    backing: Backing,
+    access: Access,
+    out: &mut [Write],
+) -> Result<(), String> {
+    map_len(c, vm, va, PAGE, backing, access, out)
+}
+
+pub(crate) fn invalidate(c: &mut dyn Card, vmid: u32) {
     flush_hdp(c);
     // gmc_v8_0_flush_gpu_tlb: los bits 0-15 seleccionan el contexto.
     c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << vmid);
 }
 
-fn run_ib(
+pub(crate) struct Submission<'a> {
+    pub layout: &'a RingLayout,
+    pub fence_va: u64,
+    pub fence: &'a dyn HostMem,
+    pub step: &'a mut dyn FnMut(&str),
+}
+
+pub(crate) fn run_ib(
     c: &mut dyn Card,
-    layout: &RingLayout,
-    fence_va: u64,
-    fence: &dyn HostMem,
+    vmid: u32,
+    ib_va: u64,
     seq: u32,
-    step: &mut dyn FnMut(&str),
+    submission: &mut Submission<'_>,
 ) -> Result<(), String> {
-    step(&format!("Q/R: publicar copia, fence {seq:#x}"));
+    let Submission {
+        layout,
+        fence_va,
+        fence,
+        step,
+    } = submission;
+    step(&format!("SDMA VM{vmid}: publicar IB, fence {seq:#x}"));
     let mut vram = Vram::new();
     for i in 0..RING_BYTES / 4 {
         vram.write32(c, layout.sdma_ring + 4 * i, sdma::RING_NOP);
@@ -94,10 +131,10 @@ fn run_ib(
     rings::sdma_start(c, layout, 0, false, false, step);
     let mut ring = [sdma::RING_NOP; 32];
     let mut s = Stream::new(&mut ring);
-    sdma::fence(&mut s, fence_va + 4, u64::from(seq - 1), false).map_err(|_| "anillo lleno")?;
+    sdma::fence(&mut s, *fence_va + 4, u64::from(seq - 1), false).map_err(|_| "anillo lleno")?;
     s.emit(&[sdma::RING_NOP; 3]).map_err(|_| "anillo lleno")?;
-    sdma::indirect(&mut s, 1, VA_IB, IB_DWORDS).map_err(|_| "anillo lleno")?;
-    sdma::fence(&mut s, fence_va, u64::from(seq), false).map_err(|_| "anillo lleno")?;
+    sdma::indirect(&mut s, vmid, ib_va, IB_DWORDS).map_err(|_| "anillo lleno")?;
+    sdma::fence(&mut s, *fence_va, u64::from(seq), false).map_err(|_| "anillo lleno")?;
     for (i, dw) in ring.into_iter().enumerate() {
         vram.write32(c, layout.sdma_ring + i as u64 * 4, dw);
     }
@@ -107,23 +144,29 @@ fn run_ib(
     let halted = c.reg_read(o::SDMA0_F32_CNTL);
     c.reg_write(o::SDMA0_F32_CNTL, sf::SDMA0_F32_CNTL::HALT.set(halted, 0));
     c.reg_write(o::SDMA0_GFX_RB_WPTR, ring.len() as u32 * 4);
-    let elapsed = wait_for(c, TIMEOUT_US, |c| {
-        fence.read32(0) == seq
-            && fence.read32(4) == seq - 1
-            && c.reg_read(o::SDMA0_GFX_RB_RPTR) == c.reg_read(o::SDMA0_GFX_RB_WPTR)
+    // Mientras no haya fence visible en host no se leen registros del motor: si
+    // SDMA/VMID quedó bloqueado, una lectura PCIe puede impedir incluso el cleanup.
+    let elapsed = wait_for(c, TIMEOUT_US, |_c| {
+        fence.read32(0) == seq && fence.read32(4) == seq - 1
     });
+    let seen = fence.read32(0);
+    let pre = fence.read32(4);
     step(&format!(
-        "Q/R: fence {:#x}/{:#x}, espera {elapsed:?}",
-        fence.read32(0),
-        fence.read32(4)
+        "SDMA VM{vmid}: fence {seen:#x}/{pre:#x}, espera {elapsed:?}"
     ));
     if elapsed.is_none() {
+        return Err(format!("sin fence host: {seen:#x}/{pre:#x}"));
+    }
+    // El camino host ya completó; solo ahora es razonable consultar el drenado.
+    step(&format!(
+        "SDMA VM{vmid}: fence host llegó; comprobar RPTR/WPTR"
+    ));
+    let drained = wait_for(c, TIMEOUT_US, |c| {
+        c.reg_read(o::SDMA0_GFX_RB_RPTR) == c.reg_read(o::SDMA0_GFX_RB_WPTR)
+    });
+    if drained.is_none() {
         return Err(format!(
-            "sin fence o anillo no drenado: {:#x}/{:#x}, RPTR {:#x}, WPTR {:#x}",
-            fence.read32(0),
-            fence.read32(4),
-            c.reg_read(o::SDMA0_GFX_RB_RPTR),
-            c.reg_read(o::SDMA0_GFX_RB_WPTR)
+            "fence {seen:#x}/{pre:#x} llegó, pero el anillo no drenó"
         ));
     }
     Ok(())
@@ -276,7 +319,12 @@ pub fn probe_buffers(
             } else {
                 Access::RW
             };
-            map(c, vm, va, backing, access, &mut entries).map_err(|e| (Stage::Buffers, e))?;
+            if va == VA_IB {
+                map_ib(c, vm, va, backing, access, &mut entries)
+            } else {
+                map(c, vm, va, backing, access, &mut entries)
+            }
+            .map_err(|e| (Stage::Buffers, e))?;
         }
         for off in (0..BLOCK).step_by(4) {
             let i = (off / 4) as u32;
@@ -294,7 +342,19 @@ pub fn probe_buffers(
         for (i, dw) in ib.into_iter().enumerate() {
             vram.write32(c, scratch_mc - fb + PAGE + i as u64 * 4, dw);
         }
-        run_ib(c, layout, fence_va, fence, 0x51, step).map_err(|e| (Stage::Buffers, e))?;
+        run_ib(
+            c,
+            1,
+            VA_IB,
+            0x51,
+            &mut Submission {
+                layout,
+                fence_va,
+                fence,
+                step: &mut *step,
+            },
+        )
+        .map_err(|e| (Stage::Buffers, e))?;
         for off in (0..BLOCK).step_by(4) {
             let want = 0x5150_0000 ^ (off / 4) as u32;
             if host.read32((BLOCK + off) as usize) != want {
@@ -347,7 +407,19 @@ pub fn probe_buffers(
         for (i, dw) in ib.into_iter().enumerate() {
             vram.write32(c, scratch_mc - fb + PAGE + i as u64 * 4, dw);
         }
-        run_ib(c, layout, fence_va, fence, 0x62, step).map_err(|e| (Stage::Remap, e))?;
+        run_ib(
+            c,
+            1,
+            VA_IB,
+            0x62,
+            &mut Submission {
+                layout,
+                fence_va,
+                fence,
+                step: &mut *step,
+            },
+        )
+        .map_err(|e| (Stage::Remap, e))?;
         for off in (0..BLOCK).step_by(4) {
             let i = (off / 4) as u32;
             let got = host.read32((BLOCK + off) as usize);
@@ -499,6 +571,31 @@ mod tests {
         )
         .is_err());
         assert_eq!(g.reg(polaris_regs::gmc_8_1::mm::VM_CONTEXT1_CNTL), 0);
+    }
+
+    #[test]
+    fn missing_fence_does_not_read_sdma_status() {
+        let (mut g, layout, _vm, _gart) = fixture();
+        g.engines_run = false;
+        let fence = g.host_mem(HOST + 0x20_0000, 4096);
+        let error = super::run_ib(
+            &mut g,
+            1,
+            0x1_0004_0000,
+            0x51,
+            &mut super::Submission {
+                layout: &layout,
+                fence_va: GART_START,
+                fence: &fence,
+                step: &mut |_| {},
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("sin fence"), "{error}");
+        assert_eq!(
+            g.sdma_status_reads, 0,
+            "un SDMA bloqueado no debe recibir lecturas RPTR/WPTR"
+        );
     }
 
     #[test]
