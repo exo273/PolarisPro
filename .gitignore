@@ -2,3 +2,4 @@
 /target/
 *.o
 /.venv-torch/
+__pycache__/

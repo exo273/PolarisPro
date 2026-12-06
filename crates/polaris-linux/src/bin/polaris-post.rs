@@ -680,13 +680,18 @@ fn gfx_stages<M: Mmio>(
         );
         loop_diag_stage(vfio, &mut card, text, &mut summary, &save);
     }
-    if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1") {
-        // F/G restaura PCI COMMAND antes de L. P usa GART y una página VFIO:
+    if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1")
+    {
+        // F/G restaura PCI COMMAND antes de L. P/Q/R usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
         paso("P: habilitar bus master para VMID1 y fence por GART");
         match vfio.set_bus_master(true) {
             Ok(old) => {
                 vmid1_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                if std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1") {
+                    buffers_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
                 if old & 4 == 0 {
                     let _ = vfio.set_bus_master(false);
                 }
@@ -694,6 +699,10 @@ fn gfx_stages<M: Mmio>(
             }
             Err(e) => {
                 summary.push(format!("gfx-P: FALLA (habilitar bus master: {e})"));
+                if std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1") {
+                    summary.push("gfx-Q: SALTADO (sin bus master)".into());
+                    summary.push("gfx-R: SALTADO (sin bus master)".into());
+                }
                 save(text, &summary);
             }
         }
@@ -785,6 +794,154 @@ fn vmid1_stage(
         Ok(ok) => format!("gfx-P: OK ({ok})"),
         Err(e) => format!("gfx-P: FALLA ({e})"),
     });
+    save(text, summary);
+}
+
+/// Etapas Q/R de fase 5: buffers reales y remapeo sparse, tras el control P.
+fn buffers_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_pro_core::buffer::{BufferPool, BLOCK};
+    use polaris_pro_core::vm::{Vm, PD_BYTES};
+    const VM_TABLE_VRAM: u64 = 0x1100_0000;
+    const VM_SCRATCH_VRAM: u64 = 0x1105_0000;
+    const POOL_VRAM: u64 = 0x1120_0000;
+    const VA: u64 = 0x1_0000_0000;
+    const HOST_IOVA: u64 = 0x4020_0000;
+    const FENCE_IOVA: u64 = 0x4040_0000;
+    if !summary.iter().any(|l| l.starts_with("gfx-P: OK")) {
+        summary.push("gfx-Q: SALTADO (P no pasó)".into());
+        summary.push("gfx-R: SALTADO (P no pasó)".into());
+        save(text, summary);
+        return;
+    }
+    if memsize < POOL_VRAM + 3 * BLOCK {
+        summary.push("gfx-Q: FALLA (VRAM insuficiente)".into());
+        summary.push("gfx-R: SALTADO (Q no pasó)".into());
+        save(text, summary);
+        return;
+    }
+    paso("Q/R: buffers reales y remapeo sparse (EMPEZADA)");
+    summary.push("gfx-Q: EMPEZADA (64 KiB usuario -> VRAM -> usuario)".into());
+    summary.push("gfx-R: SALTADO (Q todavía no terminó)".into());
+    save(text, summary);
+    let _ = writeln!(text, "\n== Q/R: buffers reales y remapeo sparse de 64 KiB");
+    let result = (|| -> Result<polaris_linux::buffers::BufferReport, polaris_linux::buffers::BufferError> {
+        let fb = smu_load::vram_mc_base(card);
+        let vm = Vm::with_tables(1, fb + VM_TABLE_VRAM, fb + VM_TABLE_VRAM + PD_BYTES, VA, 1)
+            .map_err(|e| polaris_linux::buffers::BufferError {
+                stage: polaris_linux::buffers::Stage::Buffers,
+                message: format!("layout: {e:?}"),
+            })?;
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        let host = vfio.map_dma(HOST_IOVA, (2 * BLOCK) as usize).map_err(|e| {
+            polaris_linux::buffers::BufferError {
+                stage: polaris_linux::buffers::Stage::Buffers,
+                message: format!("MAP_DMA {HOST_IOVA:#x}: {e}"),
+            }
+        })?;
+        let fence = match vfio.map_dma(FENCE_IOVA, 4096) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(host);
+                return Err(polaris_linux::buffers::BufferError {
+                    stage: polaris_linux::buffers::Stage::Buffers,
+                    message: format!("MAP_DMA fence {FENCE_IOVA:#x}: {e}"),
+                });
+            }
+        };
+        let gart = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, FENCE_IOVA) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(host);
+                drop(fence);
+                return Err(polaris_linux::buffers::BufferError {
+                    stage: polaris_linux::buffers::Stage::Buffers,
+                    message: format!("layout GART: {e:?}"),
+                });
+            }
+        };
+        paso("Q/R: habilitar GART para fences visibles en host");
+        polaris_linux::gart::enable(card, &gart).map_err(|e| polaris_linux::buffers::BufferError {
+            stage: polaris_linux::buffers::Stage::Buffers,
+            message: format!("GART: {e:?}"),
+        })?;
+        let mut pool = BufferPool::<2>::new(POOL_VRAM, 2 * BLOCK).map_err(|e| {
+            polaris_linux::buffers::BufferError {
+                stage: polaris_linux::buffers::Stage::Buffers,
+                message: format!("pool: {e:?}"),
+            }
+        })?;
+        let mut trace = |line: &str| {
+            if line.starts_with("Q: copia bidireccional verificada; R:") {
+                summary.pop();
+                summary.push("gfx-R: EMPEZADA (desmapear, invalidar TLB y remapear 64 KiB)".into());
+                save(text, summary);
+            }
+            paso(line);
+        };
+        let result = polaris_linux::buffers::probe_buffers(
+            card,
+            &layout,
+            &vm,
+            fb + VM_SCRATCH_VRAM,
+            &mut pool,
+            &host,
+            gart.gpu_page,
+            &fence,
+            &mut trace,
+        );
+        paso("Q/R: probe_buffers retornó; apagar GART");
+        polaris_linux::gart::disable(card);
+        match result {
+            Ok(report) => {
+                pool.free(report.first).expect("buffer Q libre");
+                pool.free(report.second).expect("buffer R libre");
+                drop(host);
+                drop(fence);
+                Ok(report)
+            }
+            Err(error) => {
+                // Tras un fallo de VM/fence no se puede asegurar que UNMAP_DMA no espere
+                // una invalidación DMAR. VFIO liberará estas páginas al cerrar.
+                std::mem::forget(host);
+                std::mem::forget(fence);
+                Err(error)
+            }
+        }
+    })();
+    summary.pop();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "Q/R: {report:?}");
+            summary.push(
+                "gfx-Q: OK (64 KiB usuario -> VRAM -> usuario, 32768 dwords verificados)".into(),
+            );
+            summary.push(format!(
+                "gfx-R: OK (remap 64 KiB {:#x} -> {:#x}, buffer anterior y guarda intactos, fault {:#x})",
+                report.first_mc, report.second_mc, report.fault
+            ));
+        }
+        Err(error) => {
+            let _ = writeln!(text, "Q/R: {error:?}");
+            match error.stage {
+                polaris_linux::buffers::Stage::Buffers => {
+                    summary.push(format!("gfx-Q: FALLA ({})", error.message));
+                    summary.push("gfx-R: SALTADO (Q no pasó)".into());
+                }
+                polaris_linux::buffers::Stage::Remap => {
+                    summary.push("gfx-Q: OK (copia bidireccional verificada antes de R)".into());
+                    summary.push(format!("gfx-R: FALLA ({})", error.message));
+                }
+            }
+        }
+    }
     save(text, summary);
 }
 
@@ -1681,6 +1838,11 @@ fn run(
                 vec!["gfx-A: SALTADO (POST o MC no salieron bien)".into()]
             };
             let resumen = lines.join("\n") + "\n";
+            if gfx_failed_phase5(&lines)
+                && std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1")
+            {
+                ok = false;
+            }
             if gfx_failed(
                 &lines,
                 std::env::var("POLARIS_CARGA_S")
@@ -1766,6 +1928,13 @@ fn gfx_failed(
         || (requested_load && !ok("gfx-M: OK"))
         || (requested_gfx_load && !ok("gfx-O: OK"))
         || (requested_vmid1 && !ok("gfx-P: OK"))
+}
+
+/// `--fase5` exige el control P, la copia real Q y el remapeo R.
+fn gfx_failed_phase5(lines: &[String]) -> bool {
+    ["gfx-P: OK", "gfx-Q: OK", "gfx-R: OK"]
+        .iter()
+        .any(|prefix| !lines.iter().any(|line| line.starts_with(prefix)))
 }
 
 fn main() {
@@ -1957,6 +2126,22 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn requested_phase5_requires_control_buffers_and_remap() {
+        let complete = vec!["gfx-P: OK".into(), "gfx-Q: OK".into(), "gfx-R: OK".into()];
+        assert!(!gfx_failed_phase5(&complete));
+        for missing in 0..3 {
+            let mut lines = complete.clone();
+            lines[missing] = "gfx-X: SALTADO".into();
+            assert!(gfx_failed_phase5(&lines), "falta etapa {missing}");
+        }
+        assert!(gfx_failed_phase5(&[
+            "gfx-P: OK".into(),
+            "gfx-Q: OK".into(),
+            "gfx-R: EMPEZADA".into(),
+        ]));
     }
 
     #[test]

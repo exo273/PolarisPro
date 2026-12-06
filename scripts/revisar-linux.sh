@@ -119,6 +119,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   # N (--shader-probe): shaders gfx803 (golden de GFX y firma); O (--carga-gfx): carga GFX
   # con DPM y resultados comprobados; N5 es diagnóstico (DIAG, no cuenta).
   # P (--vmid1): directorio y tabla propios, IB SDMA VMID1 -> host; requiere K.
+  # Q/R (--fase5): buffers de 64 KiB, copia bidireccional y remapeo con TLB invalidada.
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -131,6 +132,11 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
     grep -v ": DIAG " "$r" | grep -qE "FALLA|EMPEZADA" && fallas=$((fallas + 1))
     if grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null; then
       grep -q '^gfx-P: OK' "$r" || { echo '!! se pidió --vmid1 y P no pasó'; fallas=$((fallas + 1)); }
+    fi
+    if grep -q '^fase5: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      for etapa in P Q R; do
+        grep -q "^gfx-$etapa: OK" "$r" || { echo "!! se pidió --fase5 y $etapa no pasó"; fallas=$((fallas + 1)); }
+      done
     fi
   fi
   echo

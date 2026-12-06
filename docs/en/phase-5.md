@@ -1,6 +1,6 @@
 # Phase 5: per-process memory and sparse mappings
 
-**Status:** in development. Hardware run `20261206-011555` passed stages A–L, DMA and P on one RX 580. An SDMA indirect buffer running under VMID1 wrote to the pinned host page through its own page tables, with the guard intact, both control fences received and no VM fault. The previous run `20261206-004743` failed because P ran without PCI Bus Master; the next run validated that correction. This demonstrates one page and one IB, not the full per-process memory and sparse criterion. The portable VRAM buffer allocator has only passed CPU tests; real buffers, hot remapping and `IOUserClient` remain pending.
+**Status:** in development. **P, Q and R have now passed on one RX 580:** a VMID1 host-page write (`20261206-011555`), bidirectional 64 KiB userspace/VRAM copies and sparse remapping of the same window to another allocation (`20261206-023337`). The latest run received both Q/R fence pairs, preserved the old buffer and guards, and reported no VM fault. Phase 5 is not closed: real process/VMID isolation, VMID 2–15, KCQ queues and `IOUserClient` remain. There is still no recovery policy for accesses to non-resident pages.
 
 ## Stage P: a host page from an SDMA indirect buffer
 
@@ -14,15 +14,26 @@ The probe requires signature `0xDEADBEEF`, an unchanged guard, fence `0x51`, a d
 
 **Warning:** `AMDGPU_PTE_PRT` (bit 51) is reserved on GMC8/VI according to `gmc_v8_0.c`. Do not claim that a non-resident page returns zero. For now, sparse mapping means an invalid PTE: live mapping/unmapping requires TLB invalidation and a defined response to non-resident accesses, tested on hardware.
 
-## Portable buffer allocator (offline preparation)
+## Stages Q/R: real buffers and sparse remapping (validated on hardware)
 
-`polaris-pro-core::buffer::BufferPool` does not use `alloc`: it reserves VRAM ranges in 64 KiB blocks with first-fit allocation, generation-checked handles and an in-flight operation counter. A retained range cannot be recycled. Tests cover free holes, fragmentation, exhaustion, overflow and map/unmap/remap of a 64 KiB virtual window using `vm` PTEs. That sequence only exercises translation on the CPU: the allocator does not yet program hardware, implement residency or define the result of accessing invalid pages.
+`--fase5` runs P as a control, then Q/R with Bus Master enabled throughout.
+
+- **Q:** allocates two 64 KiB buffers with `BufferPool`. A VMID1 SDMA IB copies 64 KiB from pinned userspace to the first VRAM allocation and back to another userspace window. It compares all 16,384 dwords in both directions and the unchanged source, not just a fence.
+- **R:** clears the first window's 16 PTEs, flushes HDP and writes the VMID1 bit to `VM_INVALIDATE_REQUEST`, following `gmc_v8_0_flush_gpu_tlb`. It maps the same VA to the second allocation, invalidates again and reads its distinct pattern through SDMA. The first buffer and a VRAM guard must remain intact, with no VM fault.
+
+The simulated GPU executes every IB packet and retains translations until invalidation. A negative control proves that R fails when invalidation is ignored. The probe does not deliberately access an invalid PTE because recovery from that fault is not implemented yet.
+
+**Hardware result (CachyOS VFIO, `20261206-023337`):** `gfx-P: OK`, `gfx-Q: OK` and `gfx-R: OK`. Q checked 32,768 dwords across output and source; R checked another 16,384 dwords from the new backing, for 49,152 total. Fences arrived as `0x51/0x50` for Q and `0x62/0x61` for R. Remapping moved from `0xf411200000` to `0xf411210000`, with the old buffer and guard intact and `fault=0`. `post-real: OK`, `fin: reinicio` and `revisar-linux.sh` reported zero differences. Evidence is on the Ventoy USB in `resultados/20261206-023337/post-real/0000-02-00.0/gfx.txt`, `gfx-resumen.txt`, `post-real-pasos.txt` and `resumen.txt`.
+
+From CachyOS live, run `sudo bash polaris-linux.sh --fase5`. The result must contain `gfx-P: OK`, `gfx-Q: OK` and `gfx-R: OK`; `scripts/revisar-linux.sh` requires all three. Do not combine `--fase5` with stress loads or shaders.
+
+## Portable buffer allocator
+
+`polaris-pro-core::buffer::BufferPool` does not use `alloc`: it reserves VRAM ranges in 64 KiB blocks with first-fit allocation, generation-checked handles and an in-flight operation counter. A retained range cannot be recycled. Tests cover free holes, fragmentation, exhaustion, overflow and map/unmap/remap of a 64 KiB virtual window using `vm` PTEs. The `no_std` core does not touch MMIO; `polaris-linux` applies those tables and performs the copies, now validated by Q/R. General residency and the result of accessing invalid pages remain unimplemented.
 
 ### Remaining work before closing phase 5
 
-- Extend the one-page host probe to real buffers and verify isolation between processes and VMIDs.
-- Integrate the allocator with real VRAM and verify bidirectional transfers from userspace.
-- Test 64 KiB mapping/unmapping with TLB invalidation and actual GPU accesses, not just PTE calculations.
-- Add VMID 2–15, KCQ queues and `IOUserClient` for macOS. The acceptance criterion in [the plan](plan.md) remains open.
+- Verify real process/VMID isolation and add VMID 2–15.
+- Add KCQ queues and `IOUserClient` for macOS. The acceptance criterion in [the plan](plan.md) remains open.
 
-From CachyOS live, run `sudo bash polaris-linux.sh --vmid1` once. On macOS, review results with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Do not combine `--vmid1` with stress loads or `--shader-probe` yet.
+To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review either result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Neither `--vmid1` nor `--fase5` can be combined with stress loads or `--shader-probe`.
