@@ -5,8 +5,9 @@
 //! A diferencia de la KIQ de la fase 3 (MEC1/pipe1/q0, VMID0, scheduler KMD),
 //! esta cola usa `CP_HQD_VMID = 8` y HWS elige su ranura: el anillo, el EOP y
 //! el write-back son direcciones virtuales del proceso, y el fence llega a una
-//! página host mapeada por esa misma VM. El MQD queda en VRAM direccionada por
-//! VMID0, como el GTT que reserva KFD; no es una VA exclusiva de VMID8. Receta:
+//! página host mapeada por esa misma VM. En el camino HWS el MQD vive en una
+//! página host publicada por GART/VMID0 (`q->gart_mqd_addr` en KFD), no en una
+//! dirección MC de VRAM ni en una VA exclusiva de VMID8. Receta:
 //! `init_mqd`/`__update_mqd`
 //! de `kfd_mqd_manager_vi.c` y `kgd_hqd_load` de `amdgpu_amdkfd_gfx_v8.c`
 //! (Linux v6.12). No toca `RLC_CP_SCHEDULERS`: eso es solo para la KIQ.
@@ -21,6 +22,7 @@ use polaris_regs::{
 };
 
 use crate::compute::DoorbellBar;
+use crate::gart::GART_START;
 use crate::rings::HostMem;
 use crate::runlist::QueueMap;
 use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, TIMEOUT_US};
@@ -36,6 +38,12 @@ pub const DOORBELL_BYTE: usize = DOORBELL_INDEX as usize * 4;
 pub const HWS_VMID: u32 = 8;
 /// PD + PT + ring/MQD/EOP/WB/dummy, por cola.
 pub const REGION_BYTES: u64 = 0x47000;
+/// Salida VMID8 + IB MES + MQD HWS en tres páginas host consecutivas.
+pub const HOST_BYTES: usize = 3 * PAGE as usize;
+pub const RUNLIST_IB_HOST_OFFSET: usize = PAGE as usize;
+pub const HWS_MQD_HOST_OFFSET: usize = 2 * PAGE as usize;
+pub const RUNLIST_IB_GTT: u64 = GART_START + PAGE;
+pub const HWS_MQD_GTT: u64 = GART_START + 2 * PAGE;
 const VA: u64 = 0x1_0000_0000;
 const VA_RING: u64 = VA + 0x1000;
 const VA_EOP: u64 = VA + 0x3000;
@@ -52,10 +60,11 @@ const RELEASE: u32 = 0x4b43_5102;
 const GUARD: u32 = 0xcafe_dead;
 
 /// Datos que el MEC necesita para cargar esta KCQ desde la runlist.
-pub fn queue_map(mc_base: u64, tables_vram: u64) -> QueueMap {
+/// La página host `HWS_MQD_HOST_OFFSET` debe estar publicada en `HWS_MQD_GTT`.
+pub fn queue_map() -> QueueMap {
     QueueMap {
         doorbell_index: DOORBELL_INDEX,
-        mqd_mc: mc_base + tables_vram + MQD_OFF,
+        mqd_gtt: HWS_MQD_GTT,
         wptr_va: VA_WB + 4,
     }
 }
@@ -264,7 +273,7 @@ pub fn probe_kcq(
         || mc_base
             .checked_add(tables_vram + REGION_BYTES)
             .is_none_or(|end| end > mc_base + (8 << 30))
-        || out.len() < PAGE as usize
+        || out.len() < if hws { HOST_BYTES } else { PAGE as usize }
         || !out.bus_addr().is_multiple_of(PAGE)
     {
         return Err(Error::Layout("región KCQ o página host inválida".into()));
@@ -383,11 +392,15 @@ pub fn probe_kcq(
     }
     mqd[idx(g::CP_HQD_PERSISTENT_STATE)] = f::CP_HQD_PERSISTENT_STATE::PRELOAD_REQ.set(0, 1)
         | f::CP_HQD_PERSISTENT_STATE::PRELOAD_SIZE.set(0, 0x53);
-    // KFD allocate_mqd usa el subasignador GTT y CP_MQD_CONTROL.VMID queda en
-    // cero. En esta sonda el respaldo está en VRAM, direccionado por MC/VMID0.
-    let mqd_mc = fb + tables_vram + MQD_OFF;
-    mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_mc as u32 & !3;
-    mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_mc >> 32) as u32;
+    // KFD allocate_mqd usa GTT y CP_MQD_CONTROL.VMID queda en cero. HWS recibe
+    // la dirección GART; el control directo conserva el respaldo MC de laboratorio.
+    let mqd_addr = if hws {
+        HWS_MQD_GTT
+    } else {
+        fb + tables_vram + MQD_OFF
+    };
+    mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_addr as u32 & !3;
+    mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_addr >> 32) as u32;
     // KFD init_mqd: PRIV_STATE (bit 8) + MTYPE_UC en cp_mqd_control.
     mqd[idx(g::CP_MQD_CONTROL)] = f::CP_MQD_CONTROL::MTYPE.set(1 << 8, 3);
     let ring = VA_RING >> 8;
@@ -426,7 +439,11 @@ pub fn probe_kcq(
     mqd[idx(g::CP_HQD_PQ_WPTR)] = WPTR;
     mqd[idx(g::CP_HQD_ACTIVE)] = u32::from(map_queue.is_none());
     for (i, &word) in mqd.iter().enumerate() {
+        // Sombra MC solo para inspección/control directo. HWS lee la copia GTT.
         vram.write32(c, tables_vram + MQD_OFF + i as u64 * 4, word);
+        if hws {
+            out.write32(HWS_MQD_HOST_OFFSET + i * 4, word);
+        }
     }
     for i in 0..1024u64 {
         vram.write32(c, tables_vram + RING_OFF + i * 4, gfx::RING_NOP);
@@ -604,6 +621,7 @@ mod tests {
         mapped: bool,
         runlist_present: bool,
         unmap_completes: bool,
+        gart_table_mc: u64,
     }
 
     impl Inner {
@@ -627,11 +645,38 @@ mod tests {
                 mapped: false,
                 runlist_present: false,
                 unmap_completes: true,
+                gart_table_mc: MC + 0x1280_0000,
             }
         }
 
         fn read_vram(&self, mc: u64) -> u32 {
-            *self.vram.get(&(mc - MC)).unwrap_or(&0)
+            let Some(offset) = mc.checked_sub(MC) else {
+                return 0;
+            };
+            *self.vram.get(&offset).unwrap_or(&0)
+        }
+
+        /// Resuelve una dirección GART mediante la PTE real de VM_CONTEXT0.
+        /// Un fallo es distinto de una palabra cero en IOVA o en la sombra MC.
+        fn gart_host_addr(&self, gtt: u64) -> Option<u64> {
+            use crate::gart::{GART_BYTES, GART_START, PTE_SYSTEM_RW};
+            if self.gart_table_mc == 0
+                || !(GART_START..GART_START + GART_BYTES).contains(&gtt)
+                || self.regs.get(&m::VM_CONTEXT0_CNTL).copied().unwrap_or(0) & 1 == 0
+            {
+                return None;
+            }
+            let table_mc = u64::from(
+                self.regs
+                    .get(&m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR)
+                    .copied()
+                    .unwrap_or(0),
+            ) << 12;
+            let table_vram = table_mc.checked_sub(MC)?;
+            let pte_off = (gtt - GART_START) / PAGE * 8;
+            let pte = u64::from(self.read_vram(MC + table_vram + pte_off))
+                | u64::from(self.read_vram(MC + table_vram + pte_off + 4)) << 32;
+            (pte & PTE_SYSTEM_RW == PTE_SYSTEM_RW).then_some(pte & !(PTE_SYSTEM_RW | (PAGE - 1)))
         }
 
         fn translate_va(&self, va: u64) -> Option<(u64, u64)> {
@@ -659,14 +704,25 @@ mod tests {
         }
 
         fn load_hqd_from_runlist(&mut self) {
-            // El MEC lee el MQD por VMID0 y carga el HQD elegido por HWS.
+            // En HWS el MEC lee la copia host a través de GART/VMID0. El control
+            // directo sí usa la sombra MC; compartirla aquí ocultaría el bug.
+            let mqd_word = |g: &Self, byte_offset: u64| {
+                if g.hws {
+                    let host = g
+                        .gart_host_addr(HWS_MQD_GTT + byte_offset)
+                        .expect("MQD GART debe tener una PTE válida");
+                    *g.host.borrow().get(&(host + byte_offset)).unwrap_or(&0)
+                } else {
+                    g.read_vram(MC + TABLES + MQD_OFF + byte_offset)
+                }
+            };
             let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as u64 + 128;
             for r in g::CP_HQD_VMID..=g::CP_HQD_EOP_CONTROL {
-                let value = self.read_vram(MC + TABLES + MQD_OFF + idx(r) * 4);
+                let value = mqd_word(self, idx(r) * 4);
                 self.regs.insert(r, value);
             }
             for r in g::CP_MQD_BASE_ADDR..=g::CP_HQD_ACTIVE {
-                let value = self.read_vram(MC + TABLES + MQD_OFF + idx(r) * 4);
+                let value = mqd_word(self, idx(r) * 4);
                 self.regs.insert(r, value);
             }
             // MAP_QUEUES activa el doorbell; __update_mqd solo guarda su índice.
@@ -689,7 +745,12 @@ mod tests {
                 | u64::from(*self.regs.get(&g::CP_MQD_BASE_ADDR_HI).unwrap_or(&0)) << 32;
             let mqd_vmid =
                 f::CP_MQD_CONTROL::VMID.get(*self.regs.get(&g::CP_MQD_CONTROL).unwrap_or(&0));
-            if mqd_base != MC + TABLES + MQD_OFF || mqd_vmid != 0 {
+            let expected_mqd = if self.hws {
+                HWS_MQD_GTT
+            } else {
+                MC + TABLES + MQD_OFF
+            };
+            if mqd_base != expected_mqd || mqd_vmid != 0 {
                 self.regs.insert(g::CP_HQD_ERROR, 2);
                 return;
             }
@@ -808,7 +869,7 @@ mod tests {
             IOVA
         }
         fn len(&self) -> usize {
-            4096
+            HOST_BYTES
         }
         fn read32(&self, off: usize) -> u32 {
             *self.0.borrow().get(&(IOVA + off as u64)).unwrap_or(&0)
@@ -832,15 +893,38 @@ mod tests {
         let host = SharedHost(inner.borrow().host.clone());
         let hws = inner.borrow().hws;
         let runlist_present = inner.borrow().runlist_present;
+        let missing_mqd_pte = inner.borrow().gart_table_mc == 0;
+        if hws {
+            let gart = crate::gart::GartLayout::new(0x1280_0000, MC, IOVA).unwrap();
+            crate::gart::enable(&mut card, &gart).unwrap();
+            for (pte_index, offset) in [(1, RUNLIST_IB_HOST_OFFSET), (2, HWS_MQD_HOST_OFFSET)] {
+                if missing_mqd_pte && pte_index == 2 {
+                    continue;
+                }
+                crate::gart::map_host_page(&mut card, &gart, pte_index, IOVA + offset as u64)
+                    .unwrap();
+            }
+            inner.borrow_mut().gart_table_mc = gart.table_mc;
+        }
         let mut map = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, sh: [u32; 4]| {
             assert_eq!(sh, [0x6000_6000, 0x5e, 1, 0]);
             let mut g = inner.borrow_mut();
             // La runlist no puede preceder a los recursos que le ordena cargar.
             let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as u64 + 128;
+            let mqd_host = g
+                .gart_host_addr(HWS_MQD_GTT)
+                .expect("MAP_QUEUES no puede leer un MQD sin PTE GART");
             assert_eq!(
-                g.read_vram(MC + TABLES + MQD_OFF + idx(g::CP_MQD_BASE_ADDR) * 4),
-                (MC + TABLES + MQD_OFF) as u32
+                g.host
+                    .borrow()
+                    .get(&(mqd_host + idx(g::CP_MQD_BASE_ADDR) * 4)),
+                Some(&(HWS_MQD_GTT as u32))
             );
+            assert_eq!(mqd_host, IOVA + HWS_MQD_HOST_OFFSET as u64);
+            let ib_host = g
+                .gart_host_addr(RUNLIST_IB_GTT)
+                .expect("RUN_LIST no puede leer un IB sin PTE GART");
+            assert_eq!(ib_host, IOVA + RUNLIST_IB_HOST_OFFSET as u64);
             assert!(g.translate_va(VA_RING).is_some());
             assert_ne!(
                 g.translate_va(VA_RING).unwrap().1 & polaris_pro_core::vm::pte::EXECUTABLE,
@@ -915,6 +999,14 @@ mod tests {
                 && r != gmc::CP_HQD_PQ_WPTR
         }));
         assert!(!g.mapped);
+    }
+
+    #[test]
+    #[should_panic(expected = "MAP_QUEUES no puede leer un MQD sin PTE GART")]
+    fn hws_cannot_load_mqd_without_a_gart_pte() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().gart_table_mc = 0;
+        let _ = run_hws(&inner, true);
     }
 
     #[test]

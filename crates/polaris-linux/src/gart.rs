@@ -138,6 +138,34 @@ pub fn enable(c: &mut dyn Card, g: &GartLayout) -> Result<(), GartError> {
     Ok(())
 }
 
+/// Publica otra página host dentro de la misma ventana GART. La GART debe estar
+/// habilitada y la IOVA debe seguir mapeada hasta después de `disable`.
+pub fn map_host_page(
+    c: &mut dyn Card,
+    g: &GartLayout,
+    pte_index: u64,
+    iova: u64,
+) -> Result<(), GartError> {
+    if pte_index >= GART_BYTES / PAGE || !iova.is_multiple_of(PAGE) {
+        return Err(GartError::Alignment);
+    }
+    if iova >= (1 << 40) {
+        return Err(GartError::PhysicalAddress);
+    }
+    let fb = crate::smu_load::vram_mc_base(c);
+    if g.table_mc < fb || g.table_mc + TABLE_BYTES + PAGE > fb + (8 << 30) {
+        return Err(GartError::PhysicalAddress);
+    }
+    let pte = iova | PTE_SYSTEM_RW;
+    let at = g.table_mc - fb + pte_index * 8;
+    let mut vram = Vram::new();
+    vram.write32(c, at, pte as u32);
+    vram.write32(c, at + 4, (pte >> 32) as u32);
+    flush_hdp(c);
+    c.reg_write(m::VM_INVALIDATE_REQUEST, 1);
+    Ok(())
+}
+
 /// Apaga VM_CONTEXT0 e invalida la TLB: hay que llamarlo antes de desmapear de la
 /// IOMMU la página a la que apunta la PTE.
 pub fn disable(c: &mut dyn Card) {

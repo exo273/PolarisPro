@@ -3,7 +3,7 @@
 //! Prueba mínima KIQ GFX8: MEC1/pipe1/q0; KCQ MEC1/pipe0/q0 solo inspección.
 //! Basada en gfx_v8_0_{mqd_init,mqd_commit,kiq_setting,kiq_init_queue} (Linux v6.12).
 //! No equivale a inicializar KCQ ni a ejecutar un kernel de cómputo.
-use crate::runlist::{self, MapRequest};
+use crate::runlist::{self, GttBuffer, MapRequest};
 use crate::smu_load::{flush_hdp, invalidate_hdp, Vram};
 use polaris_atombios::atom::Card;
 use polaris_pm4::{gfx, Stream};
@@ -106,9 +106,12 @@ pub const SCRATCH1_PROOF: u32 = 0x4b49_5123;
 pub const RUNLIST_DONE: u32 = 0x524c_494e;
 
 #[derive(Clone, Copy)]
-enum Submission {
+enum Submission<'a> {
     Probe,
-    Map(MapRequest),
+    Map {
+        request: MapRequest,
+        ib: GttBuffer<'a>,
+    },
     Unmap,
 }
 /// dwords publicados en el anillo KIQ (3 paquetes rellenados).
@@ -152,9 +155,30 @@ pub fn kiq_map_queue(
     l: &ComputeLayout,
     ucode_status: u32,
     request: MapRequest,
+    ib: GttBuffer<'_>,
     step: &mut dyn FnMut(&str),
 ) -> Result<Probe, Error> {
-    kiq_submit(c, bar, l, ucode_status, Submission::Map(request), step)
+    // Validación completa antes de escribir siquiera el MQD de la KIQ. En
+    // particular, KFD usa gpu_addr GART para el IB y gart_mqd_addr para el MQD.
+    let mut check = [0u32; runlist::IB_DWORDS];
+    runlist::build_ib(
+        &mut Stream::new(&mut check),
+        request.queue,
+        request.pd_pfn,
+        request.sh,
+    )
+    .map_err(|_| Error::Layout)?;
+    if !ib.fits(runlist::IB_DWORDS * 4) {
+        return Err(Error::Layout);
+    }
+    kiq_submit(
+        c,
+        bar,
+        l,
+        ucode_status,
+        Submission::Map { request, ib },
+        step,
+    )
 }
 
 /// Desaloja las colas no estáticas registradas por esta sonda y espera el fence
@@ -174,7 +198,7 @@ fn kiq_submit(
     bar: Option<&mut dyn DoorbellBar>,
     l: &ComputeLayout,
     ucode_status: u32,
-    submission: Submission,
+    submission: Submission<'_>,
     step: &mut dyn FnMut(&str),
 ) -> Result<Probe, Error> {
     step("KIQ: puerta de seguridad BAR2/firmware/layout");
@@ -300,21 +324,21 @@ fn kiq_submit(
             gfx::write_data_mem(&mut stream, l.mc(l.kiq_wb + 8), PROOF).expect("caben");
             gfx::write_reg(&mut stream, false, g::SCRATCH_REG1, SCRATCH1_PROOF).expect("caben");
         }
-        Submission::Map(request) => {
-            step("KIQ: RUN_LIST + MAP_PROCESS + MAP_QUEUES para la KCQ");
-            let mut ib = [0u32; runlist::IB_DWORDS];
+        Submission::Map { request, ib } => {
+            step("KIQ: IB MAP_PROCESS/MAP_QUEUES en GART y RUN_LIST para la KCQ");
+            let mut words = [0u32; runlist::IB_DWORDS];
             runlist::build_ib(
-                &mut Stream::new(&mut ib),
+                &mut Stream::new(&mut words),
                 request.queue,
                 request.pd_pfn,
                 request.sh,
             )
-            .expect("IB de runlist tiene capacidad exacta");
-            for (i, &word) in ib.iter().enumerate() {
-                v.write32(c, l.kcq_mqd + i as u64 * 4, word);
+            .expect("IB de runlist prevalidado");
+            for (i, &word) in words.iter().enumerate() {
+                ib.mem.write32(ib.offset + i * 4, word);
             }
             runlist::set_resources(&mut stream).expect("caben");
-            runlist::run_list(&mut stream, l.mc(l.kcq_mqd)).expect("caben");
+            runlist::run_list(&mut stream, ib.gpu_addr).expect("IB GART prevalidado");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
         Submission::Unmap => {
@@ -397,7 +421,7 @@ fn kiq_submit(
             Submission::Probe => {
                 query_status == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF
             }
-            Submission::Map(_) | Submission::Unmap => {
+            Submission::Map { .. } | Submission::Unmap => {
                 query_status == RUNLIST_DONE && release == RELEASE_SEQ
             }
         };

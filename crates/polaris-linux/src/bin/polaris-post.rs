@@ -1225,8 +1225,8 @@ fn missing_kcq_control(
 }
 
 /// Etapa U: cola de cómputo de usuario registrada en HWS por la KIQ de J.
-/// GFX8 asigna VMID8 a KFD; ring/EOP/WB salen por VA del proceso y el MQD usa
-/// MC/VMID0 como el GTT de KFD.
+/// GFX8 asigna VMID8 a KFD; ring/EOP/WB salen por VA del proceso. El IB MES y
+/// el MQD usan direcciones GART/VMID0 como en KFD, con respaldo en páginas host.
 fn kcq_stage(
     vfio: &VfioDevice,
     card: &mut dyn Card,
@@ -1256,7 +1256,7 @@ fn kcq_stage(
     save(text, summary);
     let _ = writeln!(
         text,
-        "\n== U: KCQ de usuario, ring/EOP/WB en VA de VMID8; MQD por VMID0"
+        "\n== U: KCQ de usuario, ring/EOP/WB en VA de VMID8; IB/MQD por GART de VMID0"
     );
     // Solo contiene qué leer después, no lecturas hechas mientras la GPU puede
     // estar colgada. El plan se marca post-reset: abrir/cerrar VFIO puede
@@ -1268,11 +1268,52 @@ fn kcq_stage(
         let compute_layout = compute::ComputeLayout::new(COMPUTE_VRAM, fb, memsize)
             .map_err(|e| format!("layout KIQ/runlist: {e:?}"))?;
         let host = vfio
-            .map_dma(IOVA, 4096)
+            .map_dma(IOVA, kcq::HOST_BYTES)
             .map_err(|e| format!("MAP_DMA {IOVA:#x}: {e}"))?;
+        let gart = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, IOVA) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(host);
+                return Err(format!("layout GART runlist: {e:?}"));
+            }
+        };
+        paso("U: GART PTE0 salida, PTE1 IB MES y PTE2 MQD HWS");
+        if let Err(e) = polaris_linux::gart::enable(card, &gart) {
+            drop(host);
+            return Err(format!("GART runlist: {e:?}"));
+        }
+        for (pte_index, host_offset) in [
+            (1, kcq::RUNLIST_IB_HOST_OFFSET),
+            (2, kcq::HWS_MQD_HOST_OFFSET),
+        ] {
+            if let Err(e) = polaris_linux::gart::map_host_page(
+                card,
+                &gart,
+                pte_index,
+                IOVA + host_offset as u64,
+            ) {
+                polaris_linux::gart::disable(card);
+                drop(host);
+                return Err(format!("GART PTE{pte_index} runlist: {e:?}"));
+            }
+        }
+        let ib = polaris_linux::runlist::GttBuffer {
+            gpu_addr: kcq::RUNLIST_IB_GTT,
+            mem: &host,
+            offset: kcq::RUNLIST_IB_HOST_OFFSET,
+        };
+        let _ = writeln!(
+            text,
+            "U GTT: IB {:#x} (host +{:#x}), MQD {:#x} (host +{:#x})",
+            ib.gpu_addr,
+            ib.offset,
+            kcq::HWS_MQD_GTT,
+            kcq::HWS_MQD_HOST_OFFSET
+        );
         let bar = match vfio.map_bar2() {
             Ok(b) => b,
             Err(e) => {
+                polaris_linux::gart::disable(card);
                 drop(host);
                 return Err(format!("BAR2: {e}"));
             }
@@ -1282,7 +1323,7 @@ fn kcq_stage(
         let operation = (|| -> Result<kcq::KcqReport, String> {
             let runlist_log = std::cell::RefCell::new(String::new());
             let request = polaris_linux::runlist::MapRequest {
-                queue: kcq::queue_map(fb, TABLES),
+                queue: kcq::queue_map(),
                 pd_pfn: ((fb + TABLES) >> 12) as u32,
                 sh: [0; 4],
             };
@@ -1294,6 +1335,7 @@ fn kcq_stage(
                         &compute_layout,
                         ucode_status,
                         polaris_linux::runlist::MapRequest { sh, ..request },
+                        ib,
                         &mut |s| paso(s),
                     )
                     .map_err(|e| format!("runlist/MAP_QUEUES: {e:?}"))?;
@@ -1356,6 +1398,8 @@ fn kcq_stage(
             Ok(report)
         })();
         polaris_linux::doorbell::enable_aperture(card, old != 0);
+        paso("U: apagar GART antes de liberar las páginas del runlist");
+        polaris_linux::gart::disable(card);
         match operation {
             Ok(report) => {
                 drop(host);

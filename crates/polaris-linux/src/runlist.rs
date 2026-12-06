@@ -10,6 +10,36 @@
 
 use polaris_pm4::{gfx::packet3, Full, Stream};
 
+use crate::{
+    gart::{GART_BYTES, GART_START},
+    rings::HostMem,
+};
+
+/// Una vista de memoria host ya mapeada por VFIO y por una PTE de la GART VMID0.
+/// `gpu_addr` corresponde a `mem[offset]`, como `amdgpu_bo_gpu_offset` en KFD.
+#[derive(Clone, Copy)]
+pub struct GttBuffer<'a> {
+    pub gpu_addr: u64,
+    pub mem: &'a dyn HostMem,
+    pub offset: usize,
+}
+
+impl GttBuffer<'_> {
+    pub fn fits(&self, bytes: usize) -> bool {
+        is_gtt(self.gpu_addr)
+            && self.gpu_addr.is_multiple_of(4)
+            && self.offset.is_multiple_of(4)
+            && self
+                .offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.mem.len())
+    }
+}
+
+fn is_gtt(addr: u64) -> bool {
+    (GART_START..GART_START + GART_BYTES).contains(&addr)
+}
+
 pub const SET_RESOURCES: u8 = 0xa0;
 pub const MAP_PROCESS: u8 = 0xa1;
 pub const MAP_QUEUES: u8 = 0xa2;
@@ -26,7 +56,8 @@ pub const QUERY_STATUS: u8 = 0xa4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueMap {
     pub doorbell_index: u32,
-    pub mqd_mc: u64,
+    /// `q->gart_mqd_addr`: dirección GART del MQD, no su respaldo IOVA ni MC.
+    pub mqd_gtt: u64,
     /// Dirección de la variable WPTR del proceso, no el valor actual de WPTR.
     pub wptr_va: u64,
 }
@@ -86,7 +117,11 @@ pub fn map_process(
 
 /// `pm_map_queues_vi`: slots elegidos por HWS, compute normal, doorbell en dwords.
 pub fn map_queue(s: &mut Stream, q: QueueMap) -> Result<(), Full> {
-    if q.doorbell_index >= (1 << 21) || q.mqd_mc & 3 != 0 || q.wptr_va & 3 != 0 {
+    if q.doorbell_index >= (1 << 21)
+        || !is_gtt(q.mqd_gtt)
+        || q.mqd_gtt & 3 != 0
+        || q.wptr_va & 3 != 0
+    {
         return Err(Full);
     }
     s.emit(&[
@@ -95,22 +130,23 @@ pub fn map_queue(s: &mut Stream, q: QueueMap) -> Result<(), Full> {
         // engine_sel=compute, num_queues=1 (bits 29..31).
         (1 << 4) | (1 << 29),
         q.doorbell_index << 2,
-        q.mqd_mc as u32,
-        (q.mqd_mc >> 32) as u32,
+        q.mqd_gtt as u32,
+        (q.mqd_gtt >> 32) as u32,
         q.wptr_va as u32,
         (q.wptr_va >> 32) as u32,
     ])
 }
 
 /// `pm_runlist_vi`: RUN_LIST válida para un proceso y un IB de 23 dwords.
-pub fn run_list(s: &mut Stream, ib_mc: u64) -> Result<(), Full> {
-    if ib_mc == 0 || ib_mc & 3 != 0 {
+/// KFD pasa `ib_buffer_obj->gpu_addr`, asignado en GART; no una dirección MC.
+pub fn run_list(s: &mut Stream, ib_gtt: u64) -> Result<(), Full> {
+    if !is_gtt(ib_gtt) || ib_gtt & 3 != 0 {
         return Err(Full);
     }
     s.emit(&[
         packet3(RUN_LIST, 2),
-        ib_mc as u32,
-        (ib_mc >> 32) as u32 & 0xffff,
+        ib_gtt as u32,
+        (ib_gtt >> 32) as u32 & 0xffff,
         IB_DWORDS as u32 | (1 << 23) | (1 << 24), // valid=1, process_cnt=1
     ])
 }
@@ -170,7 +206,7 @@ mod tests {
         let mut ib = [0u32; 23];
         let q = QueueMap {
             doorbell_index: 4,
-            mqd_mc: 0xf4_1244_2000,
+            mqd_gtt: crate::gart::GART_START + 2 * crate::smu_load::PAGE + 0x2000,
             wptr_va: 0x1_0000_4004,
         };
         let pd = (0xf4_1240_0000_u64 >> 12) as u32;
@@ -208,21 +244,25 @@ mod tests {
                 packet3(MAP_QUEUES, 5),
                 0x2000_0010,
                 0x0000_0010,
-                0x1244_2000,
-                0xf4,
+                0x0000_4000,
+                0xff,
                 0x4004,
                 1,
             ]
         );
 
         let mut rl = [0u32; 4];
-        run_list(&mut Stream::new(&mut rl), 0xf4_1250_0000).unwrap();
+        run_list(
+            &mut Stream::new(&mut rl),
+            crate::gart::GART_START + crate::smu_load::PAGE,
+        )
+        .unwrap();
         assert_eq!(
             rl,
             [
                 packet3(RUN_LIST, 2),
-                0x1250_0000,
-                0xf4,
+                0x0000_1000,
+                0xff,
                 23 | (1 << 23) | (1 << 24)
             ]
         );
@@ -250,10 +290,25 @@ mod tests {
     fn map_queue_rejects_misaligned_or_out_of_range_addresses() {
         let q = QueueMap {
             doorbell_index: 1 << 21,
-            mqd_mc: 0x1000,
+            mqd_gtt: 0x1000,
             wptr_va: 0x2000,
         };
         assert_eq!(map_queue(&mut Stream::new(&mut [0; 7]), q), Err(Full));
+        let mc_backed = QueueMap {
+            doorbell_index: 4,
+            mqd_gtt: 0xf4_1244_2000,
+            wptr_va: 0x1_0000_4004,
+        };
+        assert_eq!(
+            map_queue(&mut Stream::new(&mut [0; 7]), mc_backed),
+            Err(Full),
+            "KFD pasa q->gart_mqd_addr, no una dirección MC de VRAM"
+        );
         assert_eq!(run_list(&mut Stream::new(&mut [0; 4]), 0x1001), Err(Full));
+        assert_eq!(
+            run_list(&mut Stream::new(&mut [0; 4]), 0xf4_1250_0000),
+            Err(Full),
+            "RUN_LIST debe apuntar al IB GART, no a MC/VRAM"
+        );
     }
 }

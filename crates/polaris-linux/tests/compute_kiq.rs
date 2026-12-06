@@ -3,7 +3,9 @@
 use compute::{kiq_probe, ComputeLayout, DoorbellBar, Error};
 use polaris_atombios::atom::Card;
 use polaris_linux::compute;
-use polaris_regs::{bif_5_0::mm as b, gfx_8_0::mm as g, oss_3_0::mm as o};
+use polaris_linux::rings::HostMem;
+use polaris_linux::runlist::GttBuffer;
+use polaris_regs::{bif_5_0::mm as b, gfx_8_0::mm as g, gmc_8_1::mm as m, oss_3_0::mm as o};
 use std::collections::HashMap;
 
 use std::sync::{Arc, Mutex};
@@ -20,13 +22,23 @@ struct Fake {
     runlist_result: bool,
     preempt_doorbell: u32,
     release_result: bool,
+    iova_backing: Option<TestHost>,
 }
+
 impl Card for Fake {
     fn reg_read(&mut self, r: u32) -> u32 {
         if r == b::MM_DATA {
             if self.execute && !self.bells.lock().unwrap().is_empty() {
                 if self.index == 0x8100000 + 3 * 4096 + 8 {
-                    return if self.runlist_result {
+                    let valid = if self.vram.contains_key(&0x8100000)
+                        && self.vram[&(0x8100000 + 8 * 4)] == polaris_pm4::gfx::packet3(0xa5, 2)
+                    {
+                        self.runlist_ib_via_gart().is_ok()
+                    } else {
+                        // El control WRITE_DATA de J no transporta una runlist.
+                        true
+                    };
+                    return if self.runlist_result && valid {
                         compute::RUNLIST_DONE
                     } else {
                         0x4b49_5121
@@ -36,7 +48,11 @@ impl Card for Fake {
                     && self.release_result
                     && self.index == 0x8100000 + 3 * 4096 + 12
                 {
-                    return compute::RELEASE_SEQ;
+                    let has_runlist = self.vram.contains_key(&0x8100000)
+                        && self.vram[&(0x8100000 + 8 * 4)] == polaris_pm4::gfx::packet3(0xa5, 2);
+                    if !has_runlist || self.runlist_ib_via_gart().is_ok() {
+                        return compute::RELEASE_SEQ;
+                    }
                 }
             }
             if self.index == 0x8100000 + 4096 + 0x1b8 {
@@ -45,7 +61,15 @@ impl Card for Fake {
             return *self.vram.get(&self.index).unwrap_or(&0);
         }
         if self.execute && r == g::CP_HQD_PQ_RPTR {
-            return 16;
+            let has_runlist = self.vram.contains_key(&0x8100000)
+                && self.vram[&(0x8100000 + 8 * 4)] == polaris_pm4::gfx::packet3(0xa5, 2);
+            return if has_runlist && self.runlist_ib_via_gart().is_err() {
+                12
+            } else if has_runlist {
+                20
+            } else {
+                16
+            };
         }
         *self.regs.get(&r).unwrap_or(&0)
     }
@@ -61,6 +85,13 @@ impl Card for Fake {
         }
         if r == b::MM_DATA {
             self.vram.insert(self.index, v);
+            // El backing IOVA es una memoria distinta de la VRAM indexada.
+            // Solo la región asignada al IB se refleja aquí, al escribir KIQ.
+            if (IB_IOVA_BACKING_VRAM..IB_IOVA_BACKING_VRAM + 4096).contains(&self.index) {
+                if let Some(host) = &self.iova_backing {
+                    host.write32((self.index - IB_IOVA_BACKING_VRAM) as usize, v);
+                }
+            }
         }
     }
     fn delay_us(&mut self, us: u32) {
@@ -73,7 +104,10 @@ impl DoorbellBar for Fake {
         Ok(())
     }
 }
+const GART_TABLE_VRAM: u64 = 0x1100_0000;
+const IB_IOVA_BACKING_VRAM: u64 = 0x1244_2000;
 fn layout() -> ComputeLayout {
+    // El layout de KIQ conserva su ventana histórica; la GART se valida aparte.
     ComputeLayout::new(0x8100000, 0xf400000000, 0x8200000).unwrap()
 }
 fn run(f: &mut Fake, bar: bool) -> (Result<compute::Probe, Error>, Vec<String>) {
@@ -96,6 +130,153 @@ impl DoorbellBar for Bell {
         Ok(())
     }
 }
+
+/// Backing IOVA separado: la escritura de KIQ lo actualiza junto con la
+/// memoria indexada; no se prellena con una instantánea del IB esperado.
+#[derive(Clone, Default)]
+struct TestHost(Arc<Mutex<HashMap<usize, u32>>>);
+impl HostMem for TestHost {
+    fn bus_addr(&self) -> u64 {
+        0x4081_1000
+    }
+    fn len(&self) -> usize {
+        8192
+    }
+    fn read32(&self, off: usize) -> u32 {
+        *self.0.lock().unwrap().get(&off).unwrap_or(&0)
+    }
+    fn write32(&self, off: usize, value: u32) {
+        self.0.lock().unwrap().insert(off, value);
+    }
+}
+fn gtt_ib(host: &TestHost) -> GttBuffer<'_> {
+    GttBuffer {
+        gpu_addr: polaris_linux::gart::GART_START + 4096,
+        mem: host,
+        offset: 0,
+    }
+}
+
+impl Fake {
+    /// Traduce como la GART plana de VM_CONTEXT0 y lee los 23 dwords del IB
+    /// desde la página IOVA respaldada por la PTE, no directamente por índice.
+    fn runlist_ib_via_gart(&self) -> Result<Vec<u32>, &'static str> {
+        use polaris_linux::gart::{GART_BYTES, GART_START, PTE_SYSTEM_RW};
+        let l = layout();
+        let ib = u64::from(self.vram.get(&(l.kiq_ring + 9 * 4)).copied().unwrap_or(0))
+            | u64::from(self.vram.get(&(l.kiq_ring + 10 * 4)).copied().unwrap_or(0)) << 32;
+        if !(GART_START..GART_START + GART_BYTES).contains(&ib) {
+            return Err("RUN_LIST no apunta a la ventana GART");
+        }
+        let start = u64::from(
+            self.regs
+                .get(&m::VM_CONTEXT0_PAGE_TABLE_START_ADDR)
+                .copied()
+                .unwrap_or(0),
+        ) << 12;
+        let end = (u64::from(
+            self.regs
+                .get(&m::VM_CONTEXT0_PAGE_TABLE_END_ADDR)
+                .copied()
+                .unwrap_or(0),
+        ) + 1)
+            << 12;
+        if self.regs.get(&m::VM_CONTEXT0_CNTL).copied().unwrap_or(0) & 1 == 0
+            || !(start..end).contains(&ib)
+        {
+            return Err("VM_CONTEXT0 no habilita esa dirección");
+        }
+        let table_mc = u64::from(
+            self.regs
+                .get(&m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR)
+                .copied()
+                .unwrap_or(0),
+        ) << 12;
+        let pte_off = (ib - GART_START) / 4096 * 8;
+        let table_vram = table_mc - l.mc_base;
+        let pte = u64::from(self.vram.get(&(table_vram + pte_off)).copied().unwrap_or(0))
+            | u64::from(
+                self.vram
+                    .get(&(table_vram + pte_off + 4))
+                    .copied()
+                    .unwrap_or(0),
+            ) << 32;
+        if pte & PTE_SYSTEM_RW != PTE_SYSTEM_RW {
+            return Err("PTE del IB ausente o sin flags GART");
+        }
+        // Esta GART plana usa una PTE de 4 KiB; el offset dentro de la página
+        // también contribuye a la IOVA, igual que en el fetch del MEC.
+        let iova = (pte & !(PTE_SYSTEM_RW | 0xfff))
+            .checked_add(ib & 0xfff)
+            .ok_or("overflow IOVA del IB")?;
+        let host = self
+            .iova_backing
+            .as_ref()
+            .ok_or("sin backing IOVA para el IB")?;
+        let offset = iova
+            .checked_sub(host.bus_addr())
+            .ok_or("la PTE apunta antes del backing IOVA")? as usize;
+        if offset + polaris_linux::runlist::IB_DWORDS * 4 > host.len() {
+            return Err("el IB queda fuera del backing IOVA");
+        }
+        let ib = (0..polaris_linux::runlist::IB_DWORDS)
+            .map(|i| host.read32(offset + i * 4))
+            .collect::<Vec<_>>();
+        if ib[0] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_PROCESS, 14)
+            || ib[16] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_QUEUES, 5)
+            || ib[13] != 1
+        {
+            return Err("IB GART no contiene MAP_PROCESS + MAP_QUEUES válidos");
+        }
+        Ok(ib)
+    }
+}
+
+#[test]
+fn missing_ib_gart_pte_prevents_query_and_release() {
+    let l = layout();
+    let queue = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    f.iova_backing = Some(host.clone());
+    // El contexto está habilitado: falta únicamente la PTE del IB.
+    let gart =
+        polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, l.mc_base, host.bus_addr()).unwrap();
+    f.regs.insert(m::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    polaris_linux::gart::enable(&mut f, &gart).unwrap();
+    let result = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        polaris_linux::runlist::MapRequest {
+            queue,
+            pd_pfn: 1,
+            sh: [0; 4],
+        },
+        gtt_ib(&host),
+        &mut |_| {},
+    );
+    assert!(
+        matches!(result, Err(Error::Timeout { rptr: 12, .. })),
+        "sin PTE debe detenerse después de RUN_LIST: {result:?}"
+    );
+    assert_ne!(f.regs[&m::VM_CONTEXT0_CNTL] & 1, 0);
+    assert!(f
+        .runlist_ib_via_gart()
+        .is_err_and(|reason| reason.contains("PTE")));
+}
+
 #[test]
 fn no_bar_is_read_only_gate() {
     let mut f = Fake::default();
@@ -217,7 +398,7 @@ fn runlist_query_without_release_is_not_success() {
     let l = layout();
     let queue = polaris_linux::runlist::QueueMap {
         doorbell_index: 4,
-        mqd_mc: 0xf4_1244_2000,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
         wptr_va: 0x1_0000_4004,
     };
     let mut f = Fake {
@@ -227,6 +408,14 @@ fn runlist_query_without_release_is_not_success() {
         ..Fake::default()
     };
     let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    f.iova_backing = Some(host.clone());
+    // QUERY_STATUS sí llega: el único fence suprimido es RELEASE_MEM.
+    let gart =
+        polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, l.mc_base, host.bus_addr()).unwrap();
+    f.regs.insert(m::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    polaris_linux::gart::enable(&mut f, &gart).unwrap();
+    polaris_linux::gart::map_host_page(&mut f, &gart, 1, host.bus_addr()).unwrap();
     // Sin RELEASE_MEM no se acepta QUERY_STATUS por sí solo.
     f.vram.insert(l.kiq_wb + 12, 0);
     let result = compute::kiq_map_queue(
@@ -239,9 +428,54 @@ fn runlist_query_without_release_is_not_success() {
             pd_pfn: 1,
             sh: [0; 4],
         },
+        gtt_ib(&host),
         &mut |_| {},
     );
-    assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+    match result {
+        Err(Error::Timeout {
+            fence, rptr, seen, ..
+        }) => {
+            assert_eq!(fence, compute::RUNLIST_DONE, "faltó QUERY_STATUS");
+            assert_eq!(rptr, 20);
+            assert_eq!(seen.release_mem, 0, "RELEASE_MEM debía faltar");
+        }
+        other => panic!("QUERY_STATUS sin RELEASE_MEM debe ser timeout: {other:?}"),
+    }
+    assert!(f.runlist_ib_via_gart().is_ok());
+}
+
+#[test]
+fn mc_runlist_ib_is_rejected_before_any_kiq_write() {
+    let l = layout();
+    let queue = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let mut f = Fake::default();
+    let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    let bad_ib = GttBuffer {
+        gpu_addr: l.mc(l.kcq_mqd),
+        mem: &host,
+        offset: 0,
+    };
+    let result = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        polaris_linux::runlist::MapRequest {
+            queue,
+            pd_pfn: 1,
+            sh: [0; 4],
+        },
+        bad_ib,
+        &mut |_| {},
+    );
+    assert_eq!(result, Err(Error::Layout));
+    assert!(f.writes.is_empty());
+    assert!(f.bells.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -249,7 +483,7 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
     let l = layout();
     let queue = polaris_linux::runlist::QueueMap {
         doorbell_index: 4,
-        mqd_mc: 0xf4_1244_2000,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
         wptr_va: 0x1_0000_4004,
     };
     let pd = (0xf4_1240_0000_u64 >> 12) as u32;
@@ -260,6 +494,13 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
         ..Fake::default()
     };
     let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    let gart =
+        polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, l.mc_base, host.bus_addr()).unwrap();
+    f.regs.insert(m::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    polaris_linux::gart::enable(&mut f, &gart).unwrap();
+    polaris_linux::gart::map_host_page(&mut f, &gart, 1, host.bus_addr()).unwrap();
+    f.iova_backing = Some(host.clone());
     let report = compute::kiq_map_queue(
         &mut f,
         Some(&mut bell),
@@ -270,6 +511,7 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
             pd_pfn: pd,
             sh: [1, 2, 3, 4],
         },
+        gtt_ib(&host),
         &mut |_| {},
     )
     .unwrap();
@@ -283,16 +525,21 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
         f.vram[&(l.kiq_ring + 12 * 4)],
         polaris_pm4::gfx::packet3(0xa4, 6)
     );
-    assert_eq!(f.vram[&l.kcq_mqd], polaris_pm4::gfx::packet3(0xa1, 14));
-    assert_eq!(
-        f.vram[&(l.kcq_mqd + 16 * 4)],
-        polaris_pm4::gfx::packet3(0xa2, 5)
+    let ib_gtt = polaris_linux::gart::GART_START + 4096;
+    assert_eq!(f.vram[&(l.kiq_ring + 9 * 4)], ib_gtt as u32);
+    assert_eq!(f.vram[&(l.kiq_ring + 10 * 4)], (ib_gtt >> 32) as u32);
+    assert_eq!(host.read32(0), polaris_pm4::gfx::packet3(0xa1, 14));
+    assert_eq!(host.read32(16 * 4), polaris_pm4::gfx::packet3(0xa2, 5));
+    assert_eq!(host.read32(2 * 4), pd);
+    assert_eq!(host.read32(18 * 4), 16);
+    assert_eq!(host.read32(19 * 4), queue.mqd_gtt as u32);
+    assert_eq!(host.read32(20 * 4), (queue.mqd_gtt >> 32) as u32);
+    assert_eq!(host.read32(21 * 4), 0x4004);
+    assert_eq!(host.read32(22 * 4), 1);
+    assert!(
+        !f.vram.contains_key(&l.kcq_mqd),
+        "el IB MES no debe quedar en la antigua página MC"
     );
-    assert_eq!(f.vram[&(l.kcq_mqd + 2 * 4)], pd);
-    assert_eq!(f.vram[&(l.kcq_mqd + 18 * 4)], 16);
-    assert_eq!(f.vram[&(l.kcq_mqd + 19 * 4)], 0x1244_2000);
-    assert_eq!(f.vram[&(l.kcq_mqd + 21 * 4)], 0x4004);
-    assert_eq!(f.vram[&(l.kcq_mqd + 22 * 4)], 1);
 
     let mut f = Fake {
         execute: true,
