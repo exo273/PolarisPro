@@ -1241,6 +1241,9 @@ fn kcq_stage(
     let phase5 = std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1");
     let isolation = std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1");
     let sweep = std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1");
+    // Captura pre-reset del fault GMC al timeout (opt-in, vía --diag-post-reset):
+    // el único registro que sobrevive a la decisión fault vs estancamiento EOP_FLUSH.
+    let pre_fault = std::env::var("POLARIS_PRE_FAULT").ok().as_deref() == Some("1");
     if let Some(control) = missing_kcq_control(summary, phase5, isolation, sweep) {
         summary.push(format!("gfx-U: SALTADO (control {control} no pasó)"));
         save(text, summary);
@@ -1364,6 +1367,7 @@ fn kcq_stage(
                 ucode_status,
                 Some(&mut map_queue),
                 Some(&mut unmap_queue),
+                pre_fault,
                 &mut |s| paso(s),
             );
             text.push_str(&runlist_log.borrow());
@@ -1372,14 +1376,38 @@ fn kcq_stage(
                     proof,
                     release,
                     diagnostic,
+                    pre_fault,
                 } => {
+                    let pre_fault_line = match pre_fault {
+                        Some([status, addr, mcclient]) => {
+                            // gmc_8_1 VM_CONTEXT1_PROTECTION_FAULT_STATUS:
+                            // VMID bits 25-29, PROTECTIONS bits 0-7 (r=0x8 w=0x10 x=0x20).
+                            let vmid = (status >> 25) & 0x1f;
+                            let prot = status & 0xff;
+                            let desc = if status == 0 {
+                                "sin fault -> estancamiento EOP_FLUSH/cache".to_string()
+                            } else {
+                                format!(
+                                    "fault VMID{vmid} prot={prot:#x} (read={} write={} exec={} KCQ={})",
+                                    prot & 0x8 != 0,
+                                    prot & 0x10 != 0,
+                                    prot & 0x20 != 0,
+                                    vmid == kcq::HWS_VMID
+                                )
+                            };
+                            format!(
+                                "pre-fault GMC (antes del reset): status={status:#x} addr={addr:#x} mcclient={mcclient:#x} => {desc}\n"
+                            )
+                        }
+                        None => String::new(),
+                    };
                     let _ = write_synced(
                         &deferred_path,
                         format!(
-                            "plan opcional; no es una captura del estado original del timeout\n\
-                             modo=post-reset\n\
+                            "plan opcional; pre-fault = captura original antes del reset, el resto es post-reset\n\
                              proof={proof:#x} release={release:#x}\n\
-                             SRBM select={:#x} restore={:#x}\n{}",
+                             {}SRBM select={:#x} restore={:#x}\n{}",
+                            pre_fault_line,
                             diagnostic.srbm_select,
                             diagnostic.srbm_restore,
                             diagnostic
@@ -1389,9 +1417,14 @@ fn kcq_stage(
                                 .collect::<String>()
                         ),
                     );
-                    format!(
-                        "Timeout: proof={proof:#x}, release={release:#x}; ver kcq-timeout-plan.txt (post-reset opcional)"
-                    )
+                    match pre_fault {
+                        Some([status, addr, mcclient]) => format!(
+                            "Timeout: proof={proof:#x}, release={release:#x}; pre-fault status={status:#x} addr={addr:#x} mcclient={mcclient:#x} (ver kcq-timeout-plan.txt)"
+                        ),
+                        None => format!(
+                            "Timeout: proof={proof:#x}, release={release:#x}; ver kcq-timeout-plan.txt (post-reset opcional)"
+                        ),
+                    }
                 }
                 other => format!("{other:?}"),
             })?;
