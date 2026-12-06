@@ -19,7 +19,8 @@
 #     sudo bash polaris-linux.sh --vmid-sweep    # T: los quince VMID 1-15 con páginas host separadas
 #     sudo bash polaris-linux.sh --kcq           # U: KCQ HWS VMID8, registrada por la KIQ de J
 #     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S + T + U en una sola corrida VFIO
-#     sudo bash polaris-linux.sh --kcq --diag-post-reset # captura opcional, no estado original
+#     sudo bash polaris-linux.sh --kcq --diag-post-reset # al timeout captura el fault GMC pre-reset
+#                                                        # y luego un estado post-reset (no el original)
 #
 # --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
 # con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
@@ -135,6 +136,8 @@ export POLARIS_FASE5="$fase5"
 export POLARIS_AISLAMIENTO="$aislamiento"
 export POLARIS_VMID_SWEEP="$sweep"
 export POLARIS_KCQ="$kcq"
+# --diag-post-reset habilita también la captura pre-reset del fault GMC al timeout.
+export POLARIS_PRE_FAULT="$diag_post_reset"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -183,6 +186,7 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_AISLAMIENTO="$aislamiento" \
     --setenv=POLARIS_VMID_SWEEP="$sweep" \
     --setenv=POLARIS_KCQ="$kcq" \
+    --setenv=POLARIS_PRE_FAULT="$diag_post_reset" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."

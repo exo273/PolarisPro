@@ -113,6 +113,12 @@ pub enum Error {
         proof: u32,
         release: u32,
         diagnostic: Box<DeferredDiagnostic>,
+        // Capturado ANTES del reset (solo si se pidió la captura pre-fault):
+        // [STATUS, ADDR, MCCLIENT] del fault del GMC. No-nulo con VMID en el
+        // status localiza un fault de la KCQ (VMID8); todo cero sin fault
+        // apunta al estancamiento del EOP_FLUSH. La lectura del post-reset se
+        // limpia con el reset de VFIO, así que solo esta captura decide.
+        pre_fault: Option<[u32; 3]>,
     },
     DequeueTimeout,
     Check(String),
@@ -285,6 +291,11 @@ pub fn probe_kcq(
     // None: activación directa del HQD como control de laboratorio.
     map_queue: Option<&mut RunlistFn<'_>>,
     unmap_queue: Option<&mut RunlistFn<'_>>,
+    // Si es true, un timeout lee los 3 registros de fault del GMC ANTES del
+    // reset (captura original, no post-reset). Camina por el SRBM, no por la
+    // vía de memoria, pero en una GPU colgada cualquier lectura tiene riesgo:
+    // por eso el usuario debe pedirla explícitamente.
+    capture_pre_fault: bool,
     step: &mut dyn FnMut(&str),
 ) -> Result<KcqReport, Error> {
     step("U: puerta BAR2/firmware/layout de la KCQ");
@@ -567,11 +578,26 @@ pub fn probe_kcq(
             "U: host proof {proof:#x}, release {release:#x}, espera {elapsed:?}"
         ));
         if elapsed.is_none() {
-            step("U: timeout host; teardown sin lecturas GPU (plan post-reset opcional)");
+            // Por defecto no se lee nada (teardown sin lecturas GPU). Si el
+            // usuario pidió la captura, lee los 3 regs de fault del GMC
+            // (latched, vía SRBM) ANTES del reset: es el único registro que
+            // distingue un fault de la KCQ de un estancamiento en el EOP_FLUSH.
+            let pre_fault = if capture_pre_fault {
+                step("U: timeout host; captura pre-reset del fault GMC (opt-in)");
+                Some([
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR),
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT),
+                ])
+            } else {
+                step("U: timeout host; teardown sin lecturas GPU (plan post-reset opcional)");
+                None
+            };
             return Err(Error::Timeout {
                 proof,
                 release,
                 diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, hws)),
+                pre_fault,
             });
         }
         if out.read32(4) != GUARD || out.read32(12) != GUARD {
@@ -949,13 +975,14 @@ mod tests {
     }
 
     fn run(inner: &Rc<RefCell<Inner>>, ucode: u32) -> Result<KcqReport, Error> {
-        run_watched(inner, ucode, false)
+        run_watched(inner, ucode, false, false)
     }
 
     fn run_watched(
         inner: &Rc<RefCell<Inner>>,
         ucode: u32,
         watch_reads_after_host: bool,
+        capture_pre_fault: bool,
     ) -> Result<KcqReport, Error> {
         let mut card = FakeCard(inner.clone());
         let mut bar = FakeBar(inner.clone());
@@ -1033,6 +1060,7 @@ mod tests {
             ucode,
             map_queue,
             unmap_queue,
+            capture_pre_fault,
             &mut |line| {
                 if watch_reads_after_host && line.starts_with("U: timeout host;") {
                     inner.borrow_mut().watch_reads = true;
@@ -1196,7 +1224,7 @@ mod tests {
     fn timeout_cleanup_does_not_read_gpu_registers() {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().execute = false;
-        let error = run_watched(&inner, 0x5fe, true).unwrap_err();
+        let error = run_watched(&inner, 0x5fe, true, false).unwrap_err();
         assert!(matches!(error, Error::Timeout { .. }));
         assert_eq!(inner.borrow().reads_after_host, 0);
     }
@@ -1205,7 +1233,7 @@ mod tests {
     fn timeout_returns_deferred_diagnostic_without_gpu_reads() {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().execute = false;
-        let error = run_watched(&inner, 0x5fe, true).unwrap_err();
+        let error = run_watched(&inner, 0x5fe, true, false).unwrap_err();
         let Error::Timeout { diagnostic, .. } = error else {
             panic!("esperaba Timeout");
         };
@@ -1214,6 +1242,32 @@ mod tests {
         assert_eq!(diagnostic.regs[1].1, gmc::CP_HQD_PQ_RPTR);
         assert_eq!(diagnostic.regs[2].1, gmc::CP_HQD_PQ_WPTR);
         assert_eq!(inner.borrow().reads_after_host, 0);
+    }
+
+    #[test]
+    fn pre_reset_fault_capture_reads_gmc_status_before_teardown() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().execute = false;
+        // Fault latente en VMID8 (KCQ) con una VA, para que la captura lo reporte.
+        inner
+            .borrow_mut()
+            .regs
+            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, HWS_VMID << 25 | 0x1);
+        inner
+            .borrow_mut()
+            .regs
+            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, 0x1_005_000);
+        let error = run_watched(&inner, 0x5fe, true, true).unwrap_err();
+        let Error::Timeout { pre_fault, .. } = error else {
+            panic!("esperaba Timeout");
+        };
+        let Some([status, addr, _mcclient]) = pre_fault else {
+            panic!("la captura pre-fault debe estar presente");
+        };
+        assert_eq!(status, HWS_VMID << 25 | 0x1);
+        assert_eq!(addr, 0x1_005_000);
+        // Las 3 lecturas del GMC ocurren DESPUÉS del timeout host (opt-in).
+        assert_eq!(inner.borrow().reads_after_host, 3);
     }
 
     #[test]
