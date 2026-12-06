@@ -1329,6 +1329,7 @@ fn kcq_stage(
                 queue: kcq::queue_map(),
                 pd_pfn: ((fb + TABLES) >> 12) as u32,
                 sh: [0; 4],
+                vmid_mask: 1 << kcq::HWS_VMID,
             };
             let mut map_queue =
                 |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, sh: [u32; 4]| {
