@@ -1,5 +1,5 @@
 use polaris_atombios::atom::Card;
-use polaris_linux::gart::{enable, GartLayout, GART_BYTES, GART_START, TABLE_BYTES};
+use polaris_linux::gart::{enable, GartLayout, GART_BYTES, GART_START, PTE_SYSTEM_RW, TABLE_BYTES};
 use polaris_regs::gmc_8_1::mm;
 
 #[derive(Default)]
@@ -62,6 +62,24 @@ fn enable_writes_one_pte_and_protects_unmapped_pages() {
     );
     assert_eq!(c.vram.len(), (TABLE_BYTES / 4) as usize + 1);
     assert_eq!(c.vram[&(0x8002_0000 + TABLE_BYTES - 4)], 0);
+}
+
+#[test]
+fn additional_gtt_page_gets_its_own_pte_and_invalidation() {
+    let mut c = TestCard::default();
+    c.regs.insert(mm::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    let g = GartLayout::new(0x8002_0000, 0xf4_0000_0000, 0x4000_0000).unwrap();
+    enable(&mut c, &g).unwrap();
+    c.regs.insert(mm::VM_INVALIDATE_REQUEST, 0);
+    polaris_linux::gart::map_host_page(&mut c, &g, 2, 0x4000_2000).unwrap();
+    let at = 0x8002_0000 + 2 * 8;
+    assert_eq!(c.vram[&at], 0x4000_2000 | PTE_SYSTEM_RW as u32);
+    assert_eq!(c.vram[&(at + 4)], 0);
+    assert_eq!(c.regs[&mm::VM_INVALIDATE_REQUEST], 1);
+    assert_eq!(
+        polaris_linux::gart::map_host_page(&mut c, &g, 2, 0x4000_2001),
+        Err(polaris_linux::gart::GartError::Alignment)
+    );
 }
 
 #[test]

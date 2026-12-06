@@ -162,6 +162,30 @@ impl FakeGpu {
         }
     }
 
+    fn mc_read0(&mut self, addr: u64) -> Option<u32> {
+        if (MC_BASE..MC_BASE + (8 << 30)).contains(&addr) {
+            return self.vram.get(&Self::mc_to_vram(addr)).copied();
+        }
+        use gmc_8_1::mm as m;
+        let start = u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_START_ADDR)) << 12;
+        let end = (u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_END_ADDR)) + 1) << 12;
+        if !(start..end).contains(&addr) {
+            return None;
+        }
+        let table = u64::from(self.reg(m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR)) << 12;
+        let idx = (addr - start) / PAGE;
+        let at = Self::mc_to_vram(table) + idx * 8;
+        let pte = u64::from(self.vram.get(&at).copied().unwrap_or(0))
+            | u64::from(self.vram.get(&(at + 4)).copied().unwrap_or(0)) << 32;
+        if pte & 0x45 != 0x45 {
+            return None;
+        }
+        self.host
+            .borrow()
+            .get(&((pte & !0xfff) + (addr & 0xfff)))
+            .copied()
+    }
+
     /// Agrega una entrada al anillo IH si está habilitado.
     fn ih_push(&mut self, src_id: u32, ring_id: u32) {
         use oss_3_0::mm as o;
@@ -302,16 +326,32 @@ impl FakeGpu {
                     let n = u64::from(dw(self, rptr + 1)) / 4;
                     let src = u64::from(dw(self, rptr + 3)) | u64::from(dw(self, rptr + 4)) << 32;
                     let dst = u64::from(dw(self, rptr + 5)) | u64::from(dw(self, rptr + 6)) << 32;
-                    let (s0, d0) = (Self::mc_to_vram(src), Self::mc_to_vram(dst));
-                    let words: Vec<(u64, u32)> = self
-                        .vram
-                        .range(s0..s0 + 4 * n)
-                        .map(|(&a, &v)| (a - s0, v))
-                        .collect();
-                    for (k, v) in words {
-                        self.vram.insert(d0 + k, v);
+                    if !self.sdma_skips_copies.get() {
+                        let src_vram = (MC_BASE..MC_BASE + (8 << 30)).contains(&src);
+                        let dst_vram = (MC_BASE..MC_BASE + (8 << 30)).contains(&dst);
+                        if src_vram && dst_vram {
+                            // La carga llena solo marcas dispersas de bloques de
+                            // 1 MiB. Conservar la copia por rango evita recorrer
+                            // miles de millones de huecos que la VRAM lee como 0.
+                            let (s0, d0) = (Self::mc_to_vram(src), Self::mc_to_vram(dst));
+                            let words: Vec<(u64, u32)> = self
+                                .vram
+                                .range(s0..s0 + 4 * n)
+                                .map(|(&a, &v)| (a - s0, v))
+                                .collect();
+                            for (k, v) in words {
+                                self.vram.insert(d0 + k, v);
+                            }
+                        } else {
+                            for k in 0..n {
+                                let Some(value) = self.mc_read0(src + 4 * k) else {
+                                    break;
+                                };
+                                self.mc_write(dst + 4 * k, value);
+                            }
+                        }
+                        self.sdma_copied += 4 * n;
                     }
-                    self.sdma_copied += 4 * n;
                     rptr += 7;
                 }
                 2 => {

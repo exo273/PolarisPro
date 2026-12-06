@@ -123,7 +123,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   # Q/R (--fase5): buffers de 64 KiB, copia bidireccional y remapeo con TLB invalidada.
   # S (--aislamiento): VMID1/VMID2, mismas VA y remap selectivo con datos distintos.
   # T (--vmid-sweep): los quince VMID 1-15, una página host por contexto y control cruzado.
-  # U (--kcq): cola de usuario MEC1/pipe0/q0 con CP_HQD_VMID=1 y fence en host.
+  # U (--kcq): KCQ HWS con VMID8, runlist por la KIQ de J y fence en host.
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -150,7 +150,9 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
       grep -q '^gfx-T: OK' "$r" || { echo '!! se pidió --vmid-sweep y T no pasó'; fallas=$((fallas + 1)); }
     fi
     if grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null; then
-      grep -q '^gfx-U: OK' "$r" || { echo '!! se pidió --kcq y U no pasó'; fallas=$((fallas + 1)); }
+      grep -q '^gfx-J: OK' "$r" || { echo '!! se pidió --kcq y el control J (KIQ) no pasó'; fallas=$((fallas + 1)); }
+      grep -q '^gfx-P: OK' "$r" || { echo '!! se pidió --kcq y el control P (VMID1) no pasó'; fallas=$((fallas + 1)); }
+      grep -q '^gfx-U: OK (KCQ VMID8 vía runlist MEC:' "$r" || { echo '!! se pidió --kcq y U no pasó'; fallas=$((fallas + 1)); }
     fi
   fi
   echo

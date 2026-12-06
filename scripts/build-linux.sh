@@ -12,7 +12,7 @@ cargo build --release -p polaris-linux --target x86_64-unknown-linux-musl \
   --config 'target.x86_64-unknown-linux-musl.linker="rust-lld"'
 rel=target/x86_64-unknown-linux-musl/release
 bins=("$rel/polaris-mmio" "$rel/polaris-vfio" "$rel/polaris-fwcheck" "$rel/polaris-smcdump" \
-  "$rel/polaris-post" "$rel/polaris-dma")
+  "$rel/polaris-post" "$rel/polaris-dma" "$rel/polaris-kcq-diag")
 file "${bins[@]}"
 if [ -d /Volumes/Ventoy ]; then
   mkdir -p /Volumes/Ventoy/polaris

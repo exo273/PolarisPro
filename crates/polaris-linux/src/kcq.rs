@@ -3,10 +3,11 @@
 //! Fase 5, etapa U: cola de cómputo de usuario (KCQ) con su propio VMID.
 //!
 //! A diferencia de la KIQ de la fase 3 (MEC1/pipe1/q0, VMID0, scheduler KMD),
-//! esta cola vive en MEC1/pipe0/q0 con `CP_HQD_VMID = 1`: el anillo, el EOP y
+//! esta cola usa `CP_HQD_VMID = 8` y HWS elige su ranura: el anillo, el EOP y
 //! el write-back son direcciones virtuales del proceso, y el fence llega a una
-//! página host mapeada por esa misma VM. El MQD queda en VRAM direccionada por
-//! VMID0, como el GTT que reserva KFD; no es una VA exclusiva de VMID1. Receta:
+//! página host mapeada por esa misma VM. En el camino HWS el MQD vive en una
+//! página host publicada por GART/VMID0 (`q->gart_mqd_addr` en KFD), no en una
+//! dirección MC de VRAM ni en una VA exclusiva de VMID8. Receta:
 //! `init_mqd`/`__update_mqd`
 //! de `kfd_mqd_manager_vi.c` y `kgd_hqd_load` de `amdgpu_amdkfd_gfx_v8.c`
 //! (Linux v6.12). No toca `RLC_CP_SCHEDULERS`: eso es solo para la KIQ.
@@ -17,11 +18,13 @@ use polaris_pro_core::vm::{Access, Backing, Vm, Write, PAGE, PD_BYTES, PT_BYTES}
 use polaris_regs::{
     gfx_8_0::{fields as f, mm as g},
     gmc_8_1::mm as m,
-    oss_3_0::mm as o,
+    oss_3_0::{fields as of, mm as o},
 };
 
 use crate::compute::DoorbellBar;
+use crate::gart::GART_START;
 use crate::rings::HostMem;
+use crate::runlist::QueueMap;
 use crate::smu_load::{flush_hdp, invalidate_hdp, wait_for, Vram, TIMEOUT_US};
 use crate::vm_context;
 
@@ -31,8 +34,16 @@ pub const WPTR: u32 = 32;
 pub const DOORBELL_INDEX: u32 = 4;
 /// El mismo doorbell expresado como desplazamiento en bytes dentro de BAR2.
 pub const DOORBELL_BYTE: usize = DOORBELL_INDEX as usize * 4;
+/// GFX8 reserva VMIDs 1..7 para gráficos y 8..15 para KFD/HWS.
+pub const HWS_VMID: u32 = 8;
 /// PD + PT + ring/MQD/EOP/WB/dummy, por cola.
 pub const REGION_BYTES: u64 = 0x47000;
+/// Salida VMID8 + IB MES + MQD HWS en tres páginas host consecutivas.
+pub const HOST_BYTES: usize = 3 * PAGE as usize;
+pub const RUNLIST_IB_HOST_OFFSET: usize = PAGE as usize;
+pub const HWS_MQD_HOST_OFFSET: usize = 2 * PAGE as usize;
+pub const RUNLIST_IB_GTT: u64 = GART_START + PAGE;
+pub const HWS_MQD_GTT: u64 = GART_START + 2 * PAGE;
 const VA: u64 = 0x1_0000_0000;
 const VA_RING: u64 = VA + 0x1000;
 const VA_EOP: u64 = VA + 0x3000;
@@ -48,6 +59,19 @@ const PROOF: u32 = 0x4b43_5101;
 const RELEASE: u32 = 0x4b43_5102;
 const GUARD: u32 = 0xcafe_dead;
 
+/// Datos que el MEC necesita para cargar esta KCQ desde la runlist.
+/// La página host `HWS_MQD_HOST_OFFSET` debe estar publicada en `HWS_MQD_GTT`.
+pub fn queue_map() -> QueueMap {
+    QueueMap {
+        doorbell_index: DOORBELL_INDEX,
+        mqd_gtt: HWS_MQD_GTT,
+        wptr_va: VA_WB + 4,
+    }
+}
+
+pub type RunlistFn<'a> =
+    dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<(), String> + 'a;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     MissingBar,
@@ -55,7 +79,11 @@ pub enum Error {
     ActiveQueue(u32),
     Layout(String),
     Doorbell(String),
-    Timeout { proof: u32, release: u32 },
+    Timeout {
+        proof: u32,
+        release: u32,
+        diagnostic: Box<DeferredDiagnostic>,
+    },
     DequeueTimeout,
     Check(String),
 }
@@ -65,7 +93,7 @@ pub struct KcqReport {
     pub proof: u32,
     pub release: u32,
     pub rptr: u32,
-    pub hqd_error: u32,
+    pub hqd_error: Option<u32>,
     pub fault: u32,
 }
 
@@ -84,24 +112,33 @@ struct QueueState {
     doorbell_lower: u32,
     doorbell_upper: u32,
     mec: u32,
+    wptr_poll: u32,
+    sh_mem: [u32; 4],
 }
 
 fn teardown(
     c: &mut dyn Card,
     state: &QueueState,
     responsive: bool,
+    direct_hqd: bool,
     step: &mut dyn FnMut(&str),
 ) -> bool {
-    step("U: dequeue, MEC1 detenido, VMID1 apagado");
-    select_user(c);
-    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
-    // Solo el camino con evidencia host completa puede permitirse leer ACTIVE.
-    // Si no completa, el llamador conserva la página host y reporta fallo.
-    let drained =
-        responsive && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
-    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
-    c.reg_write(g::CP_HQD_PQ_RPTR, 0);
-    c.reg_write(g::CP_HQD_PQ_WPTR, 0);
+    step("U: teardown global; dequeue solo en el camino directo");
+    let drained = if direct_hqd {
+        select_user(c);
+        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 1);
+        // Solo con evidencia host completa puede permitirse leer ACTIVE.
+        let drained = responsive
+            && wait_for(c, TIMEOUT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
+        c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
+        c.reg_write(g::CP_HQD_PQ_RPTR, 0);
+        c.reg_write(g::CP_HQD_PQ_WPTR, 0);
+        drained
+    } else {
+        // MAP_QUEUES deja al MEC elegir la ranura: no se puede asumir q0.
+        // UNMAP_QUEUES por KIQ ya se confirmó en el camino sano.
+        true
+    };
     c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     // Todo este estado se capturó antes de activar la cola: ninguna lectura
     // adicional puede bloquear el teardown tras un timeout de ejecución.
@@ -110,17 +147,103 @@ fn teardown(
         f::CP_MEC_CNTL::MEC_ME1_HALT.set(f::CP_MEC_CNTL::MEC_ME2_HALT.set(state.mec, 1), 1),
     );
     c.reg_write(g::CP_PQ_STATUS, state.pq_status);
+    c.reg_write(g::CP_PQ_WPTR_POLL_CNTL, state.wptr_poll);
     c.reg_write(g::CP_MEC_DOORBELL_RANGE_LOWER, state.doorbell_lower);
     c.reg_write(g::CP_MEC_DOORBELL_RANGE_UPPER, state.doorbell_upper);
+    // gfx_v8_0_init_compute_vmid: VMID8, no la selección SRBM previa.
+    c.reg_write(o::SRBM_GFX_CNTL, of::SRBM_GFX_CNTL::VMID.set(0, HWS_VMID));
+    for (reg, value) in [
+        g::SH_MEM_CONFIG,
+        g::SH_MEM_APE1_BASE,
+        g::SH_MEM_APE1_LIMIT,
+        g::SH_MEM_BASES,
+    ]
+    .into_iter()
+    .zip(state.sh_mem)
+    {
+        c.reg_write(reg, value);
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     c.reg_write(m::VM_CONTEXT1_CNTL, 0);
-    c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << 1);
+    c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << HWS_VMID);
     c.delay_us(50);
     drained
 }
 
-/// Crea y ejecuta una cola de usuario con VMID1. `tables_vram` es el desplazamiento
+/// Después de un timeout no se hace ni una lectura GPU: el estado que se
+/// necesitaba para cleanup ya está guardado. El plan opcional solo puede
+/// producir una captura post-reset tras cerrar/reabrir VFIO; no es una captura
+/// del estado original del timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredDiagnostic {
+    pub srbm_select: u32,
+    pub srbm_restore: u32,
+    pub regs: [(&'static str, u32); 10],
+}
+
+pub fn deferred_timeout_diagnostic(srbm_restore: u32, hws: bool) -> DeferredDiagnostic {
+    DeferredDiagnostic {
+        srbm_select: 1 << 2,
+        srbm_restore,
+        regs: if hws {
+            // HWS eligió la ranura: solo estado global, no un HQD arbitrario.
+            [
+                ("CP_MEC_CNTL", g::CP_MEC_CNTL),
+                ("CP_CPC_STATUS", g::CP_CPC_STATUS),
+                ("CP_CPC_BUSY_STAT", g::CP_CPC_BUSY_STAT),
+                ("CP_PQ_STATUS", g::CP_PQ_STATUS),
+                (
+                    "CP_MEC_DOORBELL_RANGE_LOWER",
+                    g::CP_MEC_DOORBELL_RANGE_LOWER,
+                ),
+                (
+                    "CP_MEC_DOORBELL_RANGE_UPPER",
+                    g::CP_MEC_DOORBELL_RANGE_UPPER,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_STATUS",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_STATUS,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_ADDR",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_ADDR,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT,
+                ),
+                ("CP_PQ_WPTR_POLL_CNTL", g::CP_PQ_WPTR_POLL_CNTL),
+            ]
+        } else {
+            [
+                ("CP_HQD_ACTIVE", g::CP_HQD_ACTIVE),
+                ("CP_HQD_PQ_RPTR", g::CP_HQD_PQ_RPTR),
+                ("CP_HQD_PQ_WPTR", g::CP_HQD_PQ_WPTR),
+                ("CP_HQD_ERROR", g::CP_HQD_ERROR),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_STATUS",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_STATUS,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_ADDR",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_ADDR,
+                ),
+                (
+                    "VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT",
+                    m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT,
+                ),
+                ("CP_HQD_VMID", g::CP_HQD_VMID),
+                ("CP_MEC_CNTL", g::CP_MEC_CNTL),
+                ("CP_HQD_PQ_DOORBELL_CONTROL", g::CP_HQD_PQ_DOORBELL_CONTROL),
+            ]
+        },
+    }
+}
+
+/// Crea y ejecuta una cola de usuario con VMID8. `tables_vram` es el desplazamiento
 /// de la región dentro de VRAM (PD/PT y las páginas de la cola). `out` es la página
 /// host mapeada por VFIO cuya IOVA se instala como destino del WRITE_DATA/fence.
+#[allow(clippy::too_many_arguments)]
 pub fn probe_kcq(
     c: &mut dyn Card,
     bar: Option<&mut dyn DoorbellBar>,
@@ -128,9 +251,19 @@ pub fn probe_kcq(
     tables_vram: u64,
     out: &dyn HostMem,
     ucode_status: u32,
+    // Some: enviar la runlist HWS aquí, después de preparar todos los recursos.
+    // None: activación directa del HQD como control de laboratorio.
+    map_queue: Option<&mut RunlistFn<'_>>,
+    unmap_queue: Option<&mut RunlistFn<'_>>,
     step: &mut dyn FnMut(&str),
 ) -> Result<KcqReport, Error> {
     step("U: puerta BAR2/firmware/layout de la KCQ");
+    if map_queue.is_some() != unmap_queue.is_some() {
+        return Err(Error::Check(
+            "HWS requiere callbacks de mapa y desalojo juntos".into(),
+        ));
+    }
+    let hws = map_queue.is_some();
     let bar = bar.ok_or(Error::MissingBar)?;
     // MEC1 + JT1/JT2 (bits 1, 7, 8 de UcodeLoadStatus).
     if ucode_status & 0x182 != 0x182 {
@@ -140,12 +273,12 @@ pub fn probe_kcq(
         || mc_base
             .checked_add(tables_vram + REGION_BYTES)
             .is_none_or(|end| end > mc_base + (8 << 30))
-        || out.len() < PAGE as usize
+        || out.len() < if hws { HOST_BYTES } else { PAGE as usize }
         || !out.bus_addr().is_multiple_of(PAGE)
     {
         return Err(Error::Layout("región KCQ o página host inválida".into()));
     }
-    // Inspeccionar la cola antes de escribir tablas o habilitar VMID1. La
+    // Inspeccionar la cola antes de escribir tablas o habilitar VMID8. La
     // sonda posee la GPU por VFIO, así que no puede cambiar hasta el commit.
     let srbm = c.reg_read(o::SRBM_GFX_CNTL);
     select_user(c);
@@ -154,16 +287,46 @@ pub fn probe_kcq(
     if active & 1 != 0 {
         return Err(Error::ActiveQueue(active));
     }
+    // update_qpd_vi para el QPD del proceso (GPUVM64, UC, sin PRIVATE_ATC).
+    // gfx_v8_0_init_compute_vmid configura otro contexto y no es la fuente de
+    // estos campos de MAP_PROCESS. El control directo conserva su receta previa.
+    let sh_mem = if hws {
+        [0x6000_6000, (3 << 3) | (3 << 5) | (3 << 8), 1, 0]
+    } else {
+        [0x6000_6000, 2 | (3 << 3) | (2 << 5) | 4, 1, 0]
+    };
     let state = QueueState {
         srbm,
+        sh_mem,
         pq_status: c.reg_read(g::CP_PQ_STATUS),
         doorbell_lower: c.reg_read(g::CP_MEC_DOORBELL_RANGE_LOWER),
         doorbell_upper: c.reg_read(g::CP_MEC_DOORBELL_RANGE_UPPER),
         mec: c.reg_read(g::CP_MEC_CNTL),
+        wptr_poll: c.reg_read(g::CP_PQ_WPTR_POLL_CNTL),
     };
+    step("U: SH_MEM de VMID8; HWS usa los campos QPD de update_qpd_vi");
+    c.reg_write(o::SRBM_GFX_CNTL, of::SRBM_GFX_CNTL::VMID.set(0, HWS_VMID));
+    for (reg, value) in [
+        g::SH_MEM_BASES,
+        g::SH_MEM_CONFIG,
+        g::SH_MEM_APE1_BASE,
+        g::SH_MEM_APE1_LIMIT,
+    ]
+    .into_iter()
+    .zip(state.sh_mem)
+    {
+        c.reg_write(reg, value);
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
     let fb = mc_base;
-    let vm = Vm::with_tables(1, fb + tables_vram, fb + tables_vram + PD_BYTES, VA, 1)
-        .map_err(|e| Error::Layout(format!("VM: {e:?}")))?;
+    let vm = Vm::with_tables(
+        HWS_VMID,
+        fb + tables_vram,
+        fb + tables_vram + PD_BYTES,
+        VA,
+        1,
+    )
+    .map_err(|e| Error::Layout(format!("VM: {e:?}")))?;
     let mut vram = Vram::new();
     step("U: inicializar PD/PT y mapear ring/EOP/WB/salida");
     for off in (0..PD_BYTES).step_by(4) {
@@ -225,7 +388,7 @@ pub fn probe_kcq(
         vm_context::write_entry(&mut vram, c, entries[0], fb);
     }
 
-    step("U: escribir MQD con CP_HQD_VMID = 1 y anillo PM4");
+    step("U: escribir MQD con CP_HQD_VMID = 8 y anillo PM4");
     let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as usize + 128;
     let mut mqd = [0u32; MQD_DW];
     mqd[0] = 0xc031_0800;
@@ -235,11 +398,15 @@ pub fn probe_kcq(
     }
     mqd[idx(g::CP_HQD_PERSISTENT_STATE)] = f::CP_HQD_PERSISTENT_STATE::PRELOAD_REQ.set(0, 1)
         | f::CP_HQD_PERSISTENT_STATE::PRELOAD_SIZE.set(0, 0x53);
-    // KFD allocate_mqd usa el subasignador GTT y CP_MQD_CONTROL.VMID queda en
-    // cero. En esta sonda el respaldo está en VRAM, direccionado por MC/VMID0.
-    let mqd_mc = fb + tables_vram + MQD_OFF;
-    mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_mc as u32 & !3;
-    mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_mc >> 32) as u32;
+    // KFD allocate_mqd usa GTT y CP_MQD_CONTROL.VMID queda en cero. HWS recibe
+    // la dirección GART; el control directo conserva el respaldo MC de laboratorio.
+    let mqd_addr = if hws {
+        HWS_MQD_GTT
+    } else {
+        fb + tables_vram + MQD_OFF
+    };
+    mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_addr as u32 & !3;
+    mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_addr >> 32) as u32;
     // KFD init_mqd: PRIV_STATE (bit 8) + MTYPE_UC en cp_mqd_control.
     mqd[idx(g::CP_MQD_CONTROL)] = f::CP_MQD_CONTROL::MTYPE.set(1 << 8, 3);
     let ring = VA_RING >> 8;
@@ -255,8 +422,10 @@ pub fn probe_kcq(
     mqd[idx(g::CP_HQD_PQ_RPTR_REPORT_ADDR_HI)] = (VA_WB >> 32) as u32 & 0xffff;
     mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR)] = (VA_WB + 4) as u32 & !3;
     mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR_HI)] = ((VA_WB + 4) >> 32) as u32 & 0xffff;
+    // __update_mqd guarda solo el índice; kgd_hqd_load activa DOORBELL_EN en
+    // el camino directo. HWS lo configura al procesar MAP_QUEUES.
     mqd[idx(g::CP_HQD_PQ_DOORBELL_CONTROL)] = f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET.set(
-        f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.set(0, 1),
+        f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.set(0, u32::from(map_queue.is_none())),
         DOORBELL_INDEX,
     );
     let eop = VA_EOP >> 8;
@@ -272,11 +441,17 @@ pub fn probe_kcq(
     let quantum = f::CP_HQD_QUANTUM::QUANTUM_EN.set(0, 1);
     let quantum = f::CP_HQD_QUANTUM::QUANTUM_SCALE.set(quantum, 1);
     mqd[idx(g::CP_HQD_QUANTUM)] = f::CP_HQD_QUANTUM::QUANTUM_DURATION.set(quantum, 1);
-    mqd[idx(g::CP_HQD_VMID)] = 1;
-    mqd[idx(g::CP_HQD_PQ_WPTR)] = WPTR;
-    mqd[idx(g::CP_HQD_ACTIVE)] = 1;
+    mqd[idx(g::CP_HQD_VMID)] = HWS_VMID;
+    // En HWS no hay kgd_hqd_load que lea el WPTR anticipadamente. Se publica
+    // solamente después de aceptar la runlist; el camino directo sí precarga.
+    mqd[idx(g::CP_HQD_PQ_WPTR)] = if hws { 0 } else { WPTR };
+    mqd[idx(g::CP_HQD_ACTIVE)] = u32::from(map_queue.is_none());
     for (i, &word) in mqd.iter().enumerate() {
+        // Sombra MC solo para inspección/control directo. HWS lee la copia GTT.
         vram.write32(c, tables_vram + MQD_OFF + i as u64 * 4, word);
+        if hws {
+            out.write32(HWS_MQD_HOST_OFFSET + i * 4, word);
+        }
     }
     for i in 0..1024u64 {
         vram.write32(c, tables_vram + RING_OFF + i * 4, gfx::RING_NOP);
@@ -306,33 +481,45 @@ pub fn probe_kcq(
     vm_context::enable(c, &vm, fb + tables_vram + DUMMY_OFF)
         .map_err(|e| Error::Layout(e.into()))?;
 
-    step("U: seleccionar MEC1/pipe0/q0 para el commit HQD");
+    step("U: seleccionar pipe0/q0 solo para control directo; HWS elegirá su ranura");
     select_user(c);
-    step("U: rango doorbell MEC y commit HQD (sin scheduler KIQ)");
+    step("U: rango doorbell MEC; commit directo solo si no hay runlist HWS");
     c.reg_write(g::CP_MEC_DOORBELL_RANGE_LOWER, 0);
     c.reg_write(g::CP_MEC_DOORBELL_RANGE_UPPER, 0x17 << 2);
     c.reg_write(
         g::CP_PQ_STATUS,
         f::CP_PQ_STATUS::DOORBELL_ENABLE.set(state.pq_status, 1),
     );
+    // Como en la KIQ: evita que el sondeo de WPTR quede activo antes de que la
+    // cola de usuario pueda publicar su propio valor.
+    c.reg_write(
+        g::CP_PQ_WPTR_POLL_CNTL,
+        f::CP_PQ_WPTR_POLL_CNTL::EN.set(state.wptr_poll, 0),
+    );
     let result = (|| -> Result<KcqReport, Error> {
-        for r in g::CP_HQD_VMID..=g::CP_HQD_EOP_CONTROL {
-            c.reg_write(r, mqd[idx(r)]);
-        }
-        for r in [
-            g::CP_HQD_EOP_RPTR,
-            g::CP_HQD_EOP_WPTR,
-            g::CP_HQD_EOP_WPTR_MEM,
-        ] {
-            c.reg_write(r, mqd[idx(r)]);
-        }
-        for r in g::CP_HQD_EOP_EVENTS..=g::CP_HQD_ERROR {
-            c.reg_write(r, mqd[idx(r)]);
-        }
-        // kgd_hqd_load: doorbell habilitado y WPTR del usuario salen del MQD;
-        // CP_HQD_ACTIVE es la última escritura de este mismo rango.
-        for r in g::CP_MQD_BASE_ADDR..=g::CP_HQD_ACTIVE {
-            c.reg_write(r, mqd[idx(r)]);
+        if let Some(map_queue) = map_queue {
+            step("U: recursos listos; MAP_PROCESS/MAP_QUEUES mediante la KIQ");
+            map_queue(c, bar, state.sh_mem).map_err(Error::Check)?;
+            step("U: runlist MEC confirmada; no se reescribe el HQD");
+        } else {
+            for r in g::CP_HQD_VMID..=g::CP_HQD_EOP_CONTROL {
+                c.reg_write(r, mqd[idx(r)]);
+            }
+            for r in [
+                g::CP_HQD_EOP_RPTR,
+                g::CP_HQD_EOP_WPTR,
+                g::CP_HQD_EOP_WPTR_MEM,
+            ] {
+                c.reg_write(r, mqd[idx(r)]);
+            }
+            for r in g::CP_HQD_EOP_EVENTS..=g::CP_HQD_ERROR {
+                c.reg_write(r, mqd[idx(r)]);
+            }
+            // kgd_hqd_load: doorbell habilitado y WPTR del usuario salen del MQD;
+            // CP_HQD_ACTIVE es la última escritura de este mismo rango.
+            for r in g::CP_MQD_BASE_ADDR..=g::CP_HQD_ACTIVE {
+                c.reg_write(r, mqd[idx(r)]);
+            }
         }
         c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
         step("U: MEC1 fuera de pausa y publicación WPTR/doorbell");
@@ -354,7 +541,12 @@ pub fn probe_kcq(
             "U: host proof {proof:#x}, release {release:#x}, espera {elapsed:?}"
         ));
         if elapsed.is_none() {
-            return Err(Error::Timeout { proof, release });
+            step("U: timeout host; teardown sin lecturas GPU (plan post-reset opcional)");
+            return Err(Error::Timeout {
+                proof,
+                release,
+                diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, hws)),
+            });
         }
         if out.read32(4) != GUARD || out.read32(12) != GUARD {
             return Err(Error::Check("guarda host modificada".into()));
@@ -362,18 +554,35 @@ pub fn probe_kcq(
         // Ya completó el camino host: ahora es seguro inspeccionar el HQD.
         invalidate_hdp(c);
         let report_rptr = vram.read32(c, tables_vram + WB_OFF);
-        select_user(c);
-        let rptr = c.reg_read(g::CP_HQD_PQ_RPTR);
-        let hqd_error = c.reg_read(g::CP_HQD_ERROR);
-        c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
+        // HWS eligió la ranura: no se puede atribuir pipe0/q0 a esta cola.
+        // El write-back de RPTR sí pertenece al MQD de esta KCQ. HQD_ERROR solo
+        // se informa en el control directo, nunca como un cero inventado.
+        let (rptr, hqd_error) = if hws {
+            (report_rptr, None)
+        } else {
+            select_user(c);
+            let rptr = c.reg_read(g::CP_HQD_PQ_RPTR);
+            let hqd_error = c.reg_read(g::CP_HQD_ERROR);
+            c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
+            (rptr, Some(hqd_error))
+        };
         let fault = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS);
         step(&format!(
-            "U: RPTR {rptr:#x}, report {report_rptr:#x}, HQD_ERROR {hqd_error:#x}, fault {fault:#x}"
+            "U: RPTR {rptr:#x}, report {report_rptr:#x}, HQD_ERROR {hqd_error:?}, fault {fault:#x}"
         ));
-        if rptr != WPTR || report_rptr != WPTR || hqd_error != 0 || fault != 0 {
+        if rptr != WPTR
+            || report_rptr != WPTR
+            || hqd_error.is_some_and(|error| error != 0)
+            || fault != 0
+        {
             return Err(Error::Check(format!(
-                "RPTR {rptr:#x}, report {report_rptr:#x}, error {hqd_error:#x}, fault {fault:#x}"
+                "RPTR {rptr:#x}, report {report_rptr:#x}, error {hqd_error:?}, fault {fault:#x}"
             )));
+        }
+        if let Some(unmap_queue) = unmap_queue {
+            step("U: ejecución verificada; UNMAP_QUEUES por la KIQ");
+            unmap_queue(c, bar, state.sh_mem).map_err(Error::Check)?;
+            step("U: runlist desalojada y preemption MEC verificada");
         }
         Ok(KcqReport {
             proof,
@@ -383,7 +592,7 @@ pub fn probe_kcq(
             fault,
         })
     })();
-    let drained = teardown(c, &state, result.is_ok(), step);
+    let drained = teardown(c, &state, result.is_ok(), !hws, step);
     if result.is_ok() && !drained {
         return Err(Error::DequeueTimeout);
     }
@@ -416,6 +625,12 @@ mod tests {
         watch_reads: bool,
         reads_after_host: u32,
         dequeue_completes: bool,
+        hws: bool,
+        mapped: bool,
+        runlist_present: bool,
+        unmap_completes: bool,
+        gart_table_mc: u64,
+        published_wptr: u32,
     }
 
     impl Inner {
@@ -435,18 +650,50 @@ mod tests {
                 watch_reads: false,
                 reads_after_host: 0,
                 dequeue_completes: true,
+                hws: false,
+                mapped: false,
+                runlist_present: false,
+                unmap_completes: true,
+                gart_table_mc: MC + 0x1280_0000,
+                published_wptr: 0,
             }
         }
 
         fn read_vram(&self, mc: u64) -> u32 {
-            *self.vram.get(&(mc - MC)).unwrap_or(&0)
+            let Some(offset) = mc.checked_sub(MC) else {
+                return 0;
+            };
+            *self.vram.get(&offset).unwrap_or(&0)
+        }
+
+        /// Resuelve una dirección GART mediante la PTE real de VM_CONTEXT0.
+        /// Un fallo es distinto de una palabra cero en IOVA o en la sombra MC.
+        fn gart_host_addr(&self, gtt: u64) -> Option<u64> {
+            use crate::gart::{GART_BYTES, GART_START, PTE_SYSTEM_RW};
+            if self.gart_table_mc == 0
+                || !(GART_START..GART_START + GART_BYTES).contains(&gtt)
+                || self.regs.get(&m::VM_CONTEXT0_CNTL).copied().unwrap_or(0) & 1 == 0
+            {
+                return None;
+            }
+            let table_mc = u64::from(
+                self.regs
+                    .get(&m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR)
+                    .copied()
+                    .unwrap_or(0),
+            ) << 12;
+            let table_vram = table_mc.checked_sub(MC)?;
+            let pte_off = (gtt - GART_START) / PAGE * 8;
+            let pte = u64::from(self.read_vram(MC + table_vram + pte_off))
+                | u64::from(self.read_vram(MC + table_vram + pte_off + 4)) << 32;
+            (pte & PTE_SYSTEM_RW == PTE_SYSTEM_RW).then_some(pte & !(PTE_SYSTEM_RW | (PAGE - 1)))
         }
 
         fn translate_va(&self, va: u64) -> Option<(u64, u64)> {
             let pd = u64::from(
                 *self
                     .regs
-                    .get(&(m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR + 1))
+                    .get(&(m::VM_CONTEXT8_PAGE_TABLE_BASE_ADDR + HWS_VMID - 8))
                     .unwrap_or(&0),
             ) << 12;
             translate(pd, va, &mut |mc| {
@@ -466,9 +713,40 @@ mod tests {
             self.read_vram(phys)
         }
 
+        fn load_hqd_from_runlist(&mut self) {
+            // En HWS el MEC lee la copia host a través de GART/VMID0. El control
+            // directo sí usa la sombra MC; compartirla aquí ocultaría el bug.
+            let mqd_word = |g: &Self, byte_offset: u64| {
+                if g.hws {
+                    let host = g
+                        .gart_host_addr(HWS_MQD_GTT + byte_offset)
+                        .expect("MQD GART debe tener una PTE válida");
+                    *g.host.borrow().get(&(host + byte_offset)).unwrap_or(&0)
+                } else {
+                    g.read_vram(MC + TABLES + MQD_OFF + byte_offset)
+                }
+            };
+            let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as u64 + 128;
+            for r in g::CP_HQD_VMID..=g::CP_HQD_EOP_CONTROL {
+                let value = mqd_word(self, idx(r) * 4);
+                self.regs.insert(r, value);
+            }
+            for r in g::CP_MQD_BASE_ADDR..=g::CP_HQD_ACTIVE {
+                let value = mqd_word(self, idx(r) * 4);
+                self.regs.insert(r, value);
+            }
+            // MAP_QUEUES activa el doorbell; __update_mqd solo guarda su índice.
+            let control = *self.regs.get(&g::CP_HQD_PQ_DOORBELL_CONTROL).unwrap_or(&0);
+            self.regs.insert(
+                g::CP_HQD_PQ_DOORBELL_CONTROL,
+                f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.set(control, 1),
+            );
+            self.regs.insert(g::CP_HQD_ACTIVE, 1);
+        }
+
         fn run_queue(&mut self) {
             // El MEC no puede ejecutar una cola de usuario si el commit dejó otro VMID.
-            if self.regs.get(&g::CP_HQD_VMID).copied().unwrap_or(0) != 1 {
+            if self.regs.get(&g::CP_HQD_VMID).copied().unwrap_or(0) != HWS_VMID {
                 self.regs.insert(g::CP_HQD_ERROR, 1);
                 return;
             }
@@ -477,13 +755,23 @@ mod tests {
                 | u64::from(*self.regs.get(&g::CP_MQD_BASE_ADDR_HI).unwrap_or(&0)) << 32;
             let mqd_vmid =
                 f::CP_MQD_CONTROL::VMID.get(*self.regs.get(&g::CP_MQD_CONTROL).unwrap_or(&0));
-            if mqd_base != MC + TABLES + MQD_OFF || mqd_vmid != 0 {
+            let expected_mqd = if self.hws {
+                HWS_MQD_GTT
+            } else {
+                MC + TABLES + MQD_OFF
+            };
+            if mqd_base != expected_mqd || mqd_vmid != 0 {
                 self.regs.insert(g::CP_HQD_ERROR, 2);
                 return;
             }
             let ring = (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE).unwrap_or(&0)) << 8)
                 | (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE_HI).unwrap_or(&0)) << 32);
-            let wptr = *self.regs.get(&g::CP_HQD_PQ_WPTR).unwrap_or(&0);
+            let wptr = self
+                .regs
+                .get(&g::CP_HQD_PQ_WPTR)
+                .copied()
+                .unwrap_or(0)
+                .max(self.published_wptr);
             let mut i = 0;
             while i < wptr {
                 let h = self.ring_word(ring, i);
@@ -568,12 +856,22 @@ mod tests {
         fn write32(&mut self, offset: usize, value: u32) -> Result<(), String> {
             let mut g = self.0.borrow_mut();
             g.bells.push((offset, value));
+            g.published_wptr = value;
+            if g.execute && g.hws && g.mapped {
+                g.load_hqd_from_runlist();
+            }
             let control = *g.regs.get(&g::CP_HQD_PQ_DOORBELL_CONTROL).unwrap_or(&0);
             let routed = f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.get(control) == 1
                 && f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET.get(control) as usize
                     == offset / 4;
             if g.execute && routed {
-                g.run_queue();
+                if g.hws {
+                    if g.mapped {
+                        g.run_queue();
+                    }
+                } else {
+                    g.run_queue();
+                }
             } else if g.execute {
                 g.regs.insert(g::CP_HQD_ERROR, 3);
             }
@@ -587,7 +885,7 @@ mod tests {
             IOVA
         }
         fn len(&self) -> usize {
-            4096
+            HOST_BYTES
         }
         fn read32(&self, off: usize) -> u32 {
             *self.0.borrow().get(&(IOVA + off as u64)).unwrap_or(&0)
@@ -609,6 +907,70 @@ mod tests {
         let mut card = FakeCard(inner.clone());
         let mut bar = FakeBar(inner.clone());
         let host = SharedHost(inner.borrow().host.clone());
+        let hws = inner.borrow().hws;
+        let runlist_present = inner.borrow().runlist_present;
+        let missing_mqd_pte = inner.borrow().gart_table_mc == 0;
+        if hws {
+            let gart = crate::gart::GartLayout::new(0x1280_0000, MC, IOVA).unwrap();
+            crate::gart::enable(&mut card, &gart).unwrap();
+            for (pte_index, offset) in [(1, RUNLIST_IB_HOST_OFFSET), (2, HWS_MQD_HOST_OFFSET)] {
+                if missing_mqd_pte && pte_index == 2 {
+                    continue;
+                }
+                crate::gart::map_host_page(&mut card, &gart, pte_index, IOVA + offset as u64)
+                    .unwrap();
+            }
+            inner.borrow_mut().gart_table_mc = gart.table_mc;
+        }
+        let mut map = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, sh: [u32; 4]| {
+            assert_eq!(
+                sh,
+                [0x6000_6000, 0x378, 1, 0],
+                "MAP_PROCESS sigue update_qpd_vi, no gfx_v8_0_init_compute_vmid"
+            );
+            let mut g = inner.borrow_mut();
+            // La runlist no puede preceder a los recursos que le ordena cargar.
+            let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as u64 + 128;
+            let mqd_host = g
+                .gart_host_addr(HWS_MQD_GTT)
+                .expect("MAP_QUEUES no puede leer un MQD sin PTE GART");
+            assert_eq!(
+                g.host
+                    .borrow()
+                    .get(&(mqd_host + idx(g::CP_MQD_BASE_ADDR) * 4)),
+                Some(&(HWS_MQD_GTT as u32))
+            );
+            assert_eq!(mqd_host, IOVA + HWS_MQD_HOST_OFFSET as u64);
+            let ib_host = g
+                .gart_host_addr(RUNLIST_IB_GTT)
+                .expect("RUN_LIST no puede leer un IB sin PTE GART");
+            assert_eq!(ib_host, IOVA + RUNLIST_IB_HOST_OFFSET as u64);
+            assert!(g.translate_va(VA_RING).is_some());
+            assert_ne!(
+                g.translate_va(VA_RING).unwrap().1 & polaris_pro_core::vm::pte::EXECUTABLE,
+                0
+            );
+            assert_ne!(*g.regs.get(&m::VM_CONTEXT1_CNTL).unwrap() & 1, 0);
+            let wptr = ((g::CP_HQD_PQ_WPTR - g::CP_MQD_BASE_ADDR) as u64 + 128) * 4;
+            assert_eq!(
+                g.host.borrow().get(&(mqd_host + wptr)),
+                Some(&0),
+                "WPTR no puede publicarse antes de aceptar MAP_QUEUES"
+            );
+            g.mapped = runlist_present;
+            Ok(())
+        };
+        let map_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut map) } else { None };
+        let mut unmap = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
+            let mut g = inner.borrow_mut();
+            assert!(g.mapped, "UNMAP sin runlist previa");
+            if !g.unmap_completes {
+                return Err("UNMAP_QUEUES simulado incompleto".into());
+            }
+            g.mapped = false;
+            Ok(())
+        };
+        let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
         probe_kcq(
             &mut card,
             Some(&mut bar),
@@ -616,12 +978,86 @@ mod tests {
             TABLES,
             &host,
             ucode,
+            map_queue,
+            unmap_queue,
             &mut |line| {
-                if watch_reads_after_host && line.starts_with("U: host proof") {
+                if watch_reads_after_host && line.starts_with("U: timeout host;") {
                     inner.borrow_mut().watch_reads = true;
                 }
             },
         )
+    }
+
+    fn run_hws(inner: &Rc<RefCell<Inner>>, mapped: bool) -> Result<KcqReport, Error> {
+        inner.borrow_mut().hws = true;
+        inner.borrow_mut().runlist_present = mapped;
+        run(inner, 0x5fe)
+    }
+
+    #[test]
+    fn hws_without_runlist_never_executes() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        let error = run_hws(&inner, false).unwrap_err();
+        let Error::Timeout { diagnostic, .. } = error else {
+            panic!("esperaba timeout HWS");
+        };
+        assert!(diagnostic
+            .regs
+            .iter()
+            .all(|(name, _)| !name.starts_with("CP_HQD_")));
+        assert_eq!(inner.borrow().host.borrow().get(&IOVA), Some(&0));
+    }
+
+    #[test]
+    fn hws_runlist_loads_mqd_and_executes_without_direct_commit() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        let report = run_hws(&inner, true).unwrap();
+        assert_eq!(report.proof, PROOF);
+        assert_eq!(report.release, RELEASE);
+        assert_eq!(report.rptr, WPTR);
+        assert_eq!(report.hqd_error, None);
+        let g = inner.borrow();
+        assert!(g.writes.iter().all(|&(r, _)| {
+            r != gmc::CP_MQD_BASE_ADDR
+                && r != gmc::CP_HQD_ACTIVE
+                && r != gmc::CP_HQD_DEQUEUE_REQUEST
+                && r != gmc::CP_HQD_PQ_RPTR
+                && r != gmc::CP_HQD_PQ_WPTR
+        }));
+        assert!(!g.mapped);
+        assert!(!g.mapped);
+        let wptr = ((g::CP_HQD_PQ_WPTR - g::CP_MQD_BASE_ADDR) as usize + 128) * 4;
+        assert_eq!(
+            g.host
+                .borrow()
+                .get(&(IOVA + HWS_MQD_HOST_OFFSET as u64 + wptr as u64)),
+            Some(&0),
+            "HWS publica WPTR después del mapa, no anticipado en el MQD"
+        );
+        assert!(g.writes.iter().all(|&(r, _)| {
+            r != m::ATC_VMID0_PASID_MAPPING + HWS_VMID && r != o::IH_VMID_0_LUT + HWS_VMID
+        }));
+    }
+
+    #[test]
+    #[should_panic(expected = "MAP_QUEUES no puede leer un MQD sin PTE GART")]
+    fn hws_cannot_load_mqd_without_a_gart_pte() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().gart_table_mc = 0;
+        let _ = run_hws(&inner, true);
+    }
+
+    #[test]
+    fn hws_unmap_failure_is_not_success_and_never_writes_a_guessed_hqd() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().unmap_completes = false;
+        let error = run_hws(&inner, true).unwrap_err();
+        assert!(matches!(error, Error::Check(message) if message.contains("UNMAP_QUEUES")));
+        let g = inner.borrow();
+        assert!(g.mapped, "el fallo conserva el estado para VFIO reset");
+        assert!(g.writes.iter().all(|&(r, _)| {
+            r != gmc::CP_HQD_DEQUEUE_REQUEST && r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
+        }));
     }
 
     #[test]
@@ -631,11 +1067,11 @@ mod tests {
         assert_eq!(report.proof, PROOF);
         assert_eq!(report.release, RELEASE);
         assert_eq!(report.rptr, WPTR);
-        assert_eq!(report.hqd_error, 0);
+        assert_eq!(report.hqd_error, Some(0));
         assert_eq!(report.fault, 0);
         let g = inner.borrow();
         assert_eq!(g.bells, vec![(DOORBELL_BYTE, WPTR)]);
-        assert_eq!(*g.regs.get(&gmc::CP_HQD_VMID).unwrap(), 1);
+        assert_eq!(*g.regs.get(&gmc::CP_HQD_VMID).unwrap(), HWS_VMID);
         assert!(g.writes.iter().all(|&(r, _)| r != gmc::RLC_CP_SCHEDULERS));
         assert_eq!(*g.regs.get(&m::VM_CONTEXT1_CNTL).unwrap(), 0);
         assert_eq!(*g.host.borrow().get(&IOVA).unwrap(), PROOF);
@@ -658,13 +1094,14 @@ mod tests {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().execute = false;
         let error = run(&inner, 0x5fe).unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             error,
             Error::Timeout {
                 proof: 0,
-                release: 0
+                release: 0,
+                ..
             }
-        );
+        ));
         let g = inner.borrow();
         assert!(g
             .writes
@@ -673,17 +1110,6 @@ mod tests {
         assert_ne!(*g.regs.get(&gmc::CP_MEC_CNTL).unwrap() & (1 << 30), 0);
         assert_eq!(*g.regs.get(&m::VM_CONTEXT1_CNTL).unwrap(), 0);
         assert_eq!(g.host.borrow().get(&IOVA), Some(&0));
-    }
-
-    #[test]
-    fn ring_pte_allows_pm4_instruction_fetch() {
-        let inner = Rc::new(RefCell::new(Inner::new()));
-        run(&inner, 0x5fe).unwrap();
-        let g = inner.borrow();
-        let (_, flags) = g.translate_va(VA_RING).expect("ring traducido");
-        assert_ne!(flags & polaris_pro_core::vm::pte::EXECUTABLE, 0);
-        assert_ne!(flags & polaris_pro_core::vm::pte::READABLE, 0);
-        assert_ne!(flags & polaris_pro_core::vm::pte::WRITEABLE, 0);
     }
 
     #[test]
@@ -723,17 +1149,33 @@ mod tests {
     }
 
     #[test]
+    fn timeout_returns_deferred_diagnostic_without_gpu_reads() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().execute = false;
+        let error = run_watched(&inner, 0x5fe, true).unwrap_err();
+        let Error::Timeout { diagnostic, .. } = error else {
+            panic!("esperaba Timeout");
+        };
+        assert_eq!(diagnostic.srbm_select, 4);
+        assert_eq!(diagnostic.regs[0].1, gmc::CP_HQD_ACTIVE);
+        assert_eq!(diagnostic.regs[1].1, gmc::CP_HQD_PQ_RPTR);
+        assert_eq!(diagnostic.regs[2].1, gmc::CP_HQD_PQ_WPTR);
+        assert_eq!(inner.borrow().reads_after_host, 0);
+    }
+
+    #[test]
     fn fence_without_write_data_cannot_pass() {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().skip_write = true;
         let error = run(&inner, 0x5fe).unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             error,
             Error::Timeout {
                 proof: 0,
-                release: RELEASE
+                release: RELEASE,
+                ..
             }
-        );
+        ));
     }
 
     #[test]

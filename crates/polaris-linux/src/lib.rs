@@ -33,6 +33,7 @@ pub mod load;
 pub mod load_gfx;
 pub mod mc_fw;
 pub mod rings;
+pub mod runlist;
 pub mod smu_load;
 pub mod vfio;
 pub mod vm_context;

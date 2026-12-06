@@ -17,8 +17,9 @@
 #     sudo bash polaris-linux.sh --fase5          # P + Q: buffers reales + R: remapeo sparse
 #     sudo bash polaris-linux.sh --aislamiento    # P/Q/R + S: aislar VMID1/VMID2 y remap selectivo
 #     sudo bash polaris-linux.sh --vmid-sweep    # T: los quince VMID 1-15 con páginas host separadas
-#     sudo bash polaris-linux.sh --kcq           # U: cola de cómputo de usuario con su propio VMID
+#     sudo bash polaris-linux.sh --kcq           # U: KCQ HWS VMID8, registrada por la KIQ de J
 #     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S + T + U en una sola corrida VFIO
+#     sudo bash polaris-linux.sh --kcq --diag-post-reset # captura opcional, no estado original
 #
 # --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
 # con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
@@ -76,6 +77,7 @@ fase5=0
 aislamiento=0
 sweep=0
 kcq=0
+diag_post_reset=0
 completa=0
 for a in "$@"; do
   case "$a" in
@@ -92,6 +94,7 @@ for a in "$@"; do
   --aislamiento) aislamiento=1; fase5=1 ;;
   --vmid-sweep) sweep=1 ;;
   --kcq) kcq=1 ;;
+  --diag-post-reset) diag_post_reset=1 ;;
   --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
@@ -116,6 +119,10 @@ if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ];
 fi
 if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
   echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq requiere POST real y VFIO" >&2
+  exit 2
+fi
+if [ "$diag_post_reset" = 1 ] && [ "$kcq" != 1 ]; then
+  echo "--diag-post-reset requiere --kcq o --fase5-completa" >&2
   exit 2
 fi
 # Tiempo extra de las cargas largas para los límites (servicio, post-real, reloj).
@@ -256,6 +263,7 @@ echo "== Polaris: pruebas de Linux -> $out"
   echo "aislamiento: $aislamiento"
   echo "sweep: $sweep"
   echo "kcq: $kcq"
+  echo "diag_post_reset: $diag_post_reset"
   echo "completa: $completa"
 } > "$out/sistema.txt"
 cat "$out/sistema.txt"
@@ -278,7 +286,7 @@ pacman -Q linux-firmware-amdgpu linux-firmware 2>/dev/null > "$out/linux-firmwar
 # exFAT no guarda el bit de ejecución: los binarios van a /tmp.
 bin=/tmp/polaris-bin
 mkdir -p "$bin"
-for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post polaris-dma; do
+for b in polaris-mmio polaris-vfio polaris-fwcheck polaris-smcdump polaris-post polaris-dma polaris-kcq-diag; do
   src="$here/$b"
   # Desde el repo (tools/), los binarios están en target/.
   [ -f "$src" ] || src="${POLARIS_ORIGEN:-$here}/../target/x86_64-unknown-linux-musl/release/$b"
@@ -532,6 +540,7 @@ else
         # GFX/SDMA por el SMU y pruebas de anillo SDMA0/GFX (3.6, etapas A-C).
         [ -d /tmp/polaris-fw ] && mc_fw=(--mc-fw /tmp/polaris-fw --gfx /tmp/polaris-fw)
         # Con --carga o --carga-gfx, la etapa M u O dura eso más.
+        export POLARIS_DIAG_OUT="$out/post-real/0000-02-00.0"
         run post-real $((120 + extra_s)) "$bin/polaris-post" --real "$out/post-real" \
           --expect "$out/esperados.txt" "${mc_fw[@]}" --pasos "$out/post-real-pasos.txt"
       fi
@@ -545,6 +554,19 @@ else
   sleep 1
   kill "$kmsg" 2>/dev/null
   pkill -f "dmesg -w --time-format iso" 2>/dev/null
+fi
+
+# Captura OPCIONAL posterior al cierre/reapertura de VFIO. Puede ser post-reset;
+# nunca se presenta como estado original del timeout ni afecta el veredicto.
+if [ "$diag_post_reset" = 1 ]; then
+  for plan in "$out"/post-real/*/kcq-timeout-plan.txt; do
+    [ -s "$plan" ] || continue
+    card_dir="$(dirname "$plan")"
+    grep -q '^gfx-U: FALLA (Timeout:' "$card_dir/gfx-resumen.txt" 2>/dev/null || continue
+    timeout -k 2 20 "$bin/polaris-kcq-diag" "$plan" "$card_dir/kcq-post-reset.txt" \
+      > "$card_dir/kcq-post-reset.log" 2>&1 || true
+    sync
+  done
 fi
 
 # ---- 6. Fin ----------------------------------------------------------------------
