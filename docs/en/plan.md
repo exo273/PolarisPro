@@ -216,7 +216,7 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 
 ### Phase 5 — Memory, per-process VM and sparse (open)
 - Buffer manager, per-process VM, sparse 64 KiB page mapping, `IOUserClient` with amdgpu-like ABI.
-- **Current hardware slice:** VMID1 SDMA IB wrote through VM page tables to one host page; signature/fences verified, guard intact, no VM fault (`20261206-011555`). `no_std` VRAM buffer manager passed CPU tests only. **Not closed:** actual buffers, sparse remapping, VMID 2–15 and userspace interface remain ([phase 5](phase-5.md)).
+- **Current hardware slice:** VMID1 SDMA IB wrote through VM page tables to one host page; signature/fences verified, guard intact, no VM fault (`20261206-011555`). Q/R real-buffer and sparse-remap probes pass in simulation. **Not closed:** Q/R hardware validation, VMID 2–15 isolation, KCQ and the userspace interface remain ([phase 5](phase-5.md)).
 - **Criterion:** userspace reads a buffer filled by SDMA and sparse pages can be mapped/unmapped live.
 - **Proposed macOS driver work:** native PCIe Resizable BAR. The test RX 580 advertises BAR0 sizes 256 MB–8 GB (Linux capability 0x200) but still uses 256 MB. There is no resizing code or bridge test; keep original aperture fallback and safe recovery.
 - **Proposed tools:** SwiftUI installation/diagnostics/recovery app, basic denoising, adaptive studio denoising and local GPU eye-contact correction. These are neither implemented nor benchmarked.

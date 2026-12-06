@@ -68,7 +68,7 @@ pub fn enable(c: &mut dyn Card, vm: &Vm, dummy_page_mc: u64) -> Result<(), &'sta
 }
 
 /// Escribe las 64 bits de una entrada de tabla mediante MM_INDEX/MM_DATA.
-fn write_entry(vram: &mut Vram, c: &mut dyn Card, w: Write, fb: u64) {
+pub(crate) fn write_entry(vram: &mut Vram, c: &mut dyn Card, w: Write, fb: u64) {
     let off = w.at_mc - fb;
     vram.write32(c, off, w.value as u32);
     vram.write32(c, off + 4, (w.value >> 32) as u32);

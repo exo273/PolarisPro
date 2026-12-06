@@ -46,9 +46,9 @@ el proceso.
   niveles, máx 59 °C y sin cuelgues. Pendientes que no bloquean: DIDT y AVFS.
 - **Fase 5:** el IB SDMA bajo VMID1 escribió mediante sus tablas en una página host
   de la RX 580: firma y fences verificados, guarda intacta y sin fallo VM
-  (`20261206-011555`; [detalle](fase-5.md)). El gestor `no_std` de buffers VRAM
-  pasa las pruebas de CPU, sin integración real todavía. La fase sigue abierta:
-  buffers reales, sparse, VMID 2-15 y `IOUserClient` están pendientes.
+  (`20261206-011555`; [detalle](fase-5.md)). Q/R (buffers reales y remapeo
+  sparse) están implementadas y pasan en simulación, todavía no en hardware.
+  La fase sigue abierta: validación de Q/R, VMID 2-15, KCQ e `IOUserClient`.
 - **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:

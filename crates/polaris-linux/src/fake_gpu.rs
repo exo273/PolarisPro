@@ -35,6 +35,10 @@ pub struct FakeGpu {
     pub pending_doorbells: Rc<RefCell<Vec<(u32, u32)>>>,
     /// Bytes copiados por COPY_LINEAR del SDMA (para medir carga en pruebas).
     pub sdma_copied: u64,
+    /// Traducciones ya usadas: un remap no las cambia hasta VM_INVALIDATE_REQUEST.
+    pub tlb: BTreeMap<(u32, u64), (u64, u64)>,
+    /// Control negativo de pruebas: conservar traducciones aunque se pida invalidar.
+    pub ignore_tlb_invalidate: bool,
     /// Lo que responde el SMC a `API_GetSclkFrequency` (10 kHz).
     pub sclk_reply: u32,
     smu_dram: u64,
@@ -186,6 +190,10 @@ impl FakeGpu {
     fn vm_translate(&mut self, vmid: u32, addr: u64) -> Option<(u64, u64)> {
         use gmc_8_1::mm as m;
         use polaris_pro_core::vm::translate;
+        let page = addr & !0xfff;
+        if let Some((phys, flags)) = self.tlb.get(&(vmid, page)).copied() {
+            return Some((phys + (addr & 0xfff), flags));
+        }
         let base = if vmid < 8 {
             m::VM_CONTEXT0_PAGE_TABLE_BASE_ADDR + vmid
         } else {
@@ -201,7 +209,10 @@ impl FakeGpu {
                 | u64::from(self.vram.get(&(off + 4)).copied().unwrap_or(0)) << 32
         };
         match translate(pd, addr, &mut read) {
-            Some(v) => Some(v),
+            Some((phys, flags)) => {
+                self.tlb.insert((vmid, page), (phys & !0xfff, flags));
+                Some((phys, flags))
+            }
             None => {
                 self.vm_access_fault(addr);
                 None
@@ -248,7 +259,7 @@ impl FakeGpu {
         }
     }
 
-    /// SDMA0/1: ejecuta WRITE_LINEAR, FENCE y TRAP entre RPTR y el nuevo WPTR.
+    /// SDMA0/1: ejecuta WRITE_LINEAR, FENCE, COPY_LINEAR e INDIRECT entre RPTR y WPTR.
     fn run_sdma(&mut self, off: u32) {
         use oss_3_0::mm as o;
         let r = |x: u32| x + off;
@@ -274,13 +285,10 @@ impl FakeGpu {
             let h = dw(self, rptr);
             let addr = |g: &Self| u64::from(dw(g, rptr + 1)) | (u64::from(dw(g, rptr + 2)) << 32);
             match h & 0xff {
-                // COPY_LINEAR: count en bytes, src en +3/+4, dst en +5/+6.
                 1 => {
                     let n = u64::from(dw(self, rptr + 1)) / 4;
                     let src = u64::from(dw(self, rptr + 3)) | u64::from(dw(self, rptr + 4)) << 32;
                     let dst = u64::from(dw(self, rptr + 5)) | u64::from(dw(self, rptr + 6)) << 32;
-                    // Solo lo escrito (la VRAM del fake es dispersa): copiar 1 MiB dword a
-                    // dword sería lento.
                     let (s0, d0) = (Self::mc_to_vram(src), Self::mc_to_vram(dst));
                     let words: Vec<(u64, u32)> = self
                         .vram
@@ -306,28 +314,51 @@ impl FakeGpu {
                     let vmid = (h >> 16) & 0xf;
                     let ib = u64::from(dw(self, rptr + 1)) | u64::from(dw(self, rptr + 2)) << 32;
                     let len = u64::from(dw(self, rptr + 3));
-                    if len >= 5 {
-                        // El IB también es una VA del VMID: la lectura debe
-                        // pasar por la VM, igual que el acceso de datos.
-                        let rd = |g: &mut Self, i: u64| g.mc_read_vmid(vmid, ib + 4 * i);
-                        let Some(op) = rd(self, 0) else {
-                            rptr += 6;
-                            continue;
-                        };
-                        if op & 0xff == 2 {
-                            let (Some(d0), Some(d1), Some(count)) =
-                                (rd(self, 1), rd(self, 2), rd(self, 3))
-                            else {
-                                rptr += 6;
-                                continue;
-                            };
-                            let dest = u64::from(d0) | u64::from(d1) << 32;
-                            for k in 0..count.min((len - 4) as u32) {
-                                let Some(value) = rd(self, 4 + u64::from(k)) else {
+                    let rd = |g: &mut Self, i: u64| g.mc_read_vmid(vmid, ib + 4 * i);
+                    let mut pos = 0;
+                    while pos < len {
+                        let Some(op) = rd(self, pos) else { break };
+                        match op & 0xff {
+                            1 if pos + 7 <= len => {
+                                let (Some(n), Some(s0), Some(s1), Some(d0), Some(d1)) = (
+                                    rd(self, pos + 1),
+                                    rd(self, pos + 3),
+                                    rd(self, pos + 4),
+                                    rd(self, pos + 5),
+                                    rd(self, pos + 6),
+                                ) else {
                                     break;
                                 };
-                                self.mc_write_vmid(vmid, dest + u64::from(k) * 4, value);
+                                let src = u64::from(s0) | u64::from(s1) << 32;
+                                let dst = u64::from(d0) | u64::from(d1) << 32;
+                                for k in 0..n / 4 {
+                                    let Some(value) =
+                                        self.mc_read_vmid(vmid, src + u64::from(k) * 4)
+                                    else {
+                                        break;
+                                    };
+                                    self.mc_write_vmid(vmid, dst + u64::from(k) * 4, value);
+                                }
+                                self.sdma_copied += u64::from(n);
+                                pos += 7;
                             }
+                            2 if pos + 4 <= len => {
+                                let (Some(d0), Some(d1), Some(count)) =
+                                    (rd(self, pos + 1), rd(self, pos + 2), rd(self, pos + 3))
+                                else {
+                                    break;
+                                };
+                                let dest = u64::from(d0) | u64::from(d1) << 32;
+                                for k in 0..count.min((len - pos - 4) as u32) {
+                                    let Some(value) = rd(self, pos + 4 + u64::from(k)) else {
+                                        break;
+                                    };
+                                    self.mc_write_vmid(vmid, dest + u64::from(k) * 4, value);
+                                }
+                                pos += 4 + u64::from(count);
+                            }
+                            0 => pos += 1,
+                            _ => break,
                         }
                     }
                     rptr += 6;
@@ -335,7 +366,6 @@ impl FakeGpu {
                 5 => {
                     let a = addr(self);
                     let v = dw(self, rptr + 3);
-                    // VMID0: el FENCE puede apuntar a VRAM o a una VA GART.
                     self.mc_write(a, v);
                     rptr += 4;
                 }
@@ -603,6 +633,9 @@ impl Card for FakeGpu {
             value
         };
         self.regs.insert(reg, value);
+        if reg == gmc_8_1::mm::VM_INVALIDATE_REQUEST && !self.ignore_tlb_invalidate {
+            self.tlb.retain(|&(vmid, _), _| value & (1 << vmid) == 0);
+        }
         match reg {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),
             r if r == oss_3_0::mm::SDMA0_GFX_RB_WPTR => self.run_sdma(0),
