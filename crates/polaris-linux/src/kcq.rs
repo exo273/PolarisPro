@@ -394,19 +394,31 @@ pub fn probe_kcq(
                 execute: true,
             },
         ),
+        // amdgpu/KFD aloja anillo, EOP y WPTR en el mismo BO y lo mapea con
+        // execute: el CP trae el PM4 y el estado de end-of-pipe por la vía de
+        // instruction fetch. Una PTE del EOP sin EXECUTABLE produce un fault de
+        // protección (PROTECTIONS 0x20) al leer el buffer EOP bajo VMID8.
         (
             VA_EOP,
             Backing::Vram {
                 mc: fb + tables_vram + EOP_OFF,
             },
-            Access::RW,
+            Access {
+                read: true,
+                write: true,
+                execute: true,
+            },
         ),
         (
             VA_WB,
             Backing::Vram {
                 mc: fb + tables_vram + WB_OFF,
             },
-            Access::RW,
+            Access {
+                read: true,
+                write: true,
+                execute: true,
+            },
         ),
         (
             VA_OUT,
