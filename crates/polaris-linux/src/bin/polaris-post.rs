@@ -690,6 +690,7 @@ fn gfx_stages<M: Mmio>(
         || std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_TLB").ok().as_deref() == Some("1")
     {
         // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
@@ -702,6 +703,9 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
                     isolation_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
+                if std::env::var("POLARIS_TLB").ok().as_deref() == Some("1") {
+                    tlb_stage(vfio, &mut card, memsize, text, &mut summary, &save);
                 }
                 if std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1") {
                     sweep_stage(vfio, &mut card, memsize, text, &mut summary, &save);
@@ -730,6 +734,9 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1") {
                     summary.push("gfx-S: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_TLB").ok().as_deref() == Some("1") {
+                    summary.push("gfx-V: SALTADO (sin bus master)".into());
                 }
                 if std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1") {
                     summary.push("gfx-T: SALTADO (sin bus master)".into());
@@ -1087,6 +1094,123 @@ fn isolation_stage(
         Err(error) => {
             let _ = writeln!(text, "S: {error}");
             summary.push(format!("gfx-S: FALLA ({error})"));
+        }
+    }
+    save(text, summary);
+}
+
+/// Etapa V: preservación de la TLB de VMID2. Prueba la entrada *stale* que la
+/// etapa S no puede distinguir: remapa la PTE de VMID2 sin invalidar su TLB y
+/// verifica que la re-lectura dé el respaldo OLD (TLB preservada); luego invalida
+/// solo VMID2 (debe dar NEW) y solo VMID1 (VMID2 sigue NEW, sin fault).
+fn tlb_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_pro_core::buffer::BLOCK;
+    use polaris_pro_core::vm::Vm;
+    // IOVAs propios (no chocan con S: 0x4020/0x4040/0x4060).
+    const HOST1: u64 = 0x40a0_0000;
+    const HOST2: u64 = 0x40c0_0000;
+    const FENCE: u64 = 0x40e0_0000;
+    const VA: u64 = 0x1_0000_0000;
+    const POOL_VRAM: u64 = 0x1120_0000;
+    if memsize < POOL_VRAM + 4 * BLOCK {
+        summary.push("gfx-V: FALLA (VRAM insuficiente para tres buffers y guarda)".into());
+        save(text, summary);
+        return;
+    }
+    paso("V: preservación de la TLB de VMID2 (EMPEZADA)");
+    summary.push(
+        "gfx-V: EMPEZADA (entrada stale, remap sin invalidación, invalidación por VMID)".into(),
+    );
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== V: preservación de la TLB de VMID2 (stale / invalidación por VMID)"
+    );
+    let result = (|| -> Result<polaris_linux::isolation::TlbReport, String> {
+        let fb = smu_load::vram_mc_base(card);
+        let vms = [
+            Vm::with_tables(1, fb + 0x1100_0000, fb + 0x1104_0000, VA, 1)
+                .map_err(|e| format!("VMID1: {e:?}"))?,
+            Vm::with_tables(2, fb + 0x1108_0000, fb + 0x110c_0000, VA, 1)
+                .map_err(|e| format!("VMID2: {e:?}"))?,
+        ];
+        let host1 = vfio
+            .map_dma(HOST1, (2 * BLOCK) as usize)
+            .map_err(|e| format!("MAP_DMA VMID1 {HOST1:#x}: {e}"))?;
+        let host2 = match vfio.map_dma(HOST2, (2 * BLOCK) as usize) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(host1);
+                return Err(format!("MAP_DMA VMID2 {HOST2:#x}: {e}"));
+            }
+        };
+        let fence = match vfio.map_dma(FENCE, 4096) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(host1);
+                drop(host2);
+                return Err(format!("MAP_DMA fence {FENCE:#x}: {e}"));
+            }
+        };
+        let gart = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, FENCE) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(host1);
+                drop(host2);
+                drop(fence);
+                return Err(format!("GART: {e:?}"));
+            }
+        };
+        paso("V: habilitar GART para los fences");
+        polaris_linux::gart::enable(card, &gart).map_err(|e| format!("GART: {e:?}"))?;
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        let result = polaris_linux::isolation::probe_tlb_preservation(
+            card,
+            &layout,
+            &vms,
+            [fb + 0x1110_0000, fb + 0x1111_0000],
+            [&host1, &host2],
+            gart.gpu_page,
+            &fence,
+            &mut |s| paso(s),
+        );
+        paso("V: probe_tlb_preservation retornó; apagar GART");
+        polaris_linux::gart::disable(card);
+        match result {
+            Ok(report) => {
+                drop(host1);
+                drop(host2);
+                drop(fence);
+                Ok(report)
+            }
+            Err(error) => {
+                // En fallo de VM/fence, VFIO liberará las páginas al cerrar.
+                std::mem::forget(host1);
+                std::mem::forget(host2);
+                std::mem::forget(fence);
+                Err(error)
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "V: {report:?}");
+            summary.push(format!(
+                "gfx-V: OK (TLB VMID2: stale {:#x} = OLD preservado, fresh {:#x} = NEW tras invalidar, fault {:#x})",
+                report.stale_read, report.fresh_read, report.fault
+            ));
+        }
+        Err(error) => {
+            let _ = writeln!(text, "V: {error}");
+            summary.push(format!("gfx-V: FALLA ({error})"));
         }
     }
     save(text, summary);
