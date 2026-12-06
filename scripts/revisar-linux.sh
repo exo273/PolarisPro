@@ -94,6 +94,7 @@ done
 
 # Fase 3.4: el ensayo y, si corrió, el POST real. Se recorre cada carpeta de tarjeta,
 # no los resúmenes: si la máquina se colgó, post-resumen.txt no llega a existir.
+resumenes_gfx=0
 for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   [ -d "$t" ] || continue
   t="${t%/}"
@@ -120,6 +121,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   # con DPM y resultados comprobados; N5 es diagnóstico (DIAG, no cuenta).
   # P (--vmid1): directorio y tabla propios, IB SDMA VMID1 -> host; requiere K.
   # Q/R (--fase5): buffers de 64 KiB, copia bidireccional y remapeo con TLB invalidada.
+  # S (--aislamiento): VMID1/VMID2, mismas VA y remap selectivo con datos distintos.
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -128,6 +130,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   fi
   r="$t/gfx-resumen.txt"
   if [ -s "$r" ]; then
+    resumenes_gfx=$((resumenes_gfx + 1))
     cat "$r"
     grep -v ": DIAG " "$r" | grep -qE "FALLA|EMPEZADA" && fallas=$((fallas + 1))
     if grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null; then
@@ -138,9 +141,22 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
         grep -q "^gfx-$etapa: OK" "$r" || { echo "!! se pidió --fase5 y $etapa no pasó"; fallas=$((fallas + 1)); }
       done
     fi
+    if grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-S: OK' "$r" || { echo '!! se pidió --aislamiento y S no pasó'; fallas=$((fallas + 1)); }
+    fi
   fi
   echo
 done
+
+# Pedir P/Q/R/S y no producir ningún informe GFX también es un fallo: una corrida
+# con --sin-post, un POST omitido o un proceso muerto no puede terminar en 0.
+if { grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^fase5: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
+  [ "$resumenes_gfx" -eq 0 ]; then
+  echo '!! se pidió VMID1/fase 5/aislamiento pero post-real quedó sin gfx-resumen.txt'
+  fallas=$((fallas + 1))
+fi
 
 # Paso previo a 3.6: mapeo DMA por la IOMMU, sin la GPU.
 if [ -f "$dir/dma.txt" ]; then

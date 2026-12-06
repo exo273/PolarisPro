@@ -1,6 +1,6 @@
 # Phase 5: per-process memory and sparse mappings
 
-**Status:** in development. **P, Q and R have now passed on one RX 580:** a VMID1 host-page write (`20261206-011555`), bidirectional 64 KiB userspace/VRAM copies and sparse remapping of the same window to another allocation (`20261206-023337`). The latest run received both Q/R fence pairs, preserved the old buffer and guards, and reported no VM fault. Phase 5 is not closed: real process/VMID isolation, VMID 2–15, KCQ queues and `IOUserClient` remain. There is still no recovery policy for accesses to non-resident pages.
+**Status:** in development. **P, Q and R have now passed on one RX 580:** a VMID1 host-page write (`20261206-011555`), bidirectional 64 KiB userspace/VRAM copies and sparse remapping of the same window to another allocation (`20261206-023337`). The latest run received both Q/R fence pairs, preserved the old buffer and guards, and reported no VM fault. **S is implemented and passes in simulation, but has not run on hardware yet.** Phase 5 is not closed: real process/VMID isolation, hardware validation of VMID2, VMID 3–15, KCQ queues and `IOUserClient` remain. There is still no recovery policy for accesses to non-resident pages.
 
 ## Stage P: a host page from an SDMA indirect buffer
 
@@ -27,13 +27,27 @@ The simulated GPU executes every IB packet and retains translations until invali
 
 From CachyOS live, run `sudo bash polaris-linux.sh --fase5`. The result must contain `gfx-P: OK`, `gfx-Q: OK` and `gfx-R: OK`; `scripts/revisar-linux.sh` requires all three. Do not combine `--fase5` with stress loads or shaders.
 
+## Stage S: VMID1/VMID2 isolation (implemented; hardware validation pending)
+
+`--aislamiento` also enables `--fase5`, runs P/Q/R as controls, and then runs S with Bus Master enabled. VMID1 and VMID2 receive separate page directories, page tables and userspace memory, but use the same VAs for their IBs and 64 KiB buffers. S checks:
+
+1. A complete bidirectional copy for VMID1 and then VMID2. Each VA must resolve to distinct VRAM backing and return exactly its own pattern.
+2. Remapping only VMID1 to a third buffer, with selective TLB invalidation. VMID1 must read the new pattern while VMID2 retains its own.
+3. Unchanged 16 PTEs for the VMID2 buffer, intact old buffer and guard, four correct fence pairs, 131,072 dword comparisons, and `VM_CONTEXT1_PROTECTION_FAULT_STATUS = 0`.
+
+The old VMID2 output is cleared before rereading it: an IB consumed with fences but without a copy cannot pass using stale data. `RPTR/WPTR` are not read until the host fence arrives; after a timeout the probe returns to write-only cleanup. Each IB uses one 4 KiB PTE and the guard is a fourth pool allocation, with overlap checks before touching hardware.
+
+`polaris-linux/src/isolation.rs` executes the existing SDMA IBs rather than adding a special copy path for the fixture. Four tests cover the complete flow and negative controls: a TLB that loses VMID, an omitted final copy with fences, scratch overlapping the guard, and the PTE after the IB. A separate `buffers` test requires a missing fence to cause no SDMA status reads. The invalidation mask selects VMID1; **S does not prove that the VMID2 TLB remains intact**, because rereading after an invalidation would produce the same result. These tests are not evidence of isolation on the RX 580 either: a hardware run is still required.
+
+From CachyOS live, run `sudo bash polaris-linux.sh --aislamiento`. The result must contain `gfx-P/Q/R/S: OK`; `scripts/revisar-linux.sh` requires S in addition to all controls. Hardware will report `gfx-S: OK|FALLA|SALTADO`, with `EMPEZADA` synchronized before accessing the GPU. Do not combine this option with stress loads or shaders.
+
 ## Portable buffer allocator
 
 `polaris-pro-core::buffer::BufferPool` does not use `alloc`: it reserves VRAM ranges in 64 KiB blocks with first-fit allocation, generation-checked handles and an in-flight operation counter. A retained range cannot be recycled. Tests cover free holes, fragmentation, exhaustion, overflow and map/unmap/remap of a 64 KiB virtual window using `vm` PTEs. The `no_std` core does not touch MMIO; `polaris-linux` applies those tables and performs the copies, now validated by Q/R. General residency and the result of accessing invalid pages remain unimplemented.
 
 ### Remaining work before closing phase 5
 
-- Verify real process/VMID isolation and add VMID 2–15.
+- Run S on the RX 580 to verify real VMID1/VMID2 isolation and add VMID 3–15.
 - Add KCQ queues and `IOUserClient` for macOS. The acceptance criterion in [the plan](plan.md) remains open.
 
-To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review either result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Neither `--vmid1` nor `--fase5` can be combined with stress loads or `--shader-probe`.
+To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review either result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. None of `--vmid1`, `--fase5` or `--aislamiento` can be combined with stress loads or `--shader-probe`.
