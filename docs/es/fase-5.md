@@ -1,6 +1,6 @@
 # Fase 5: memoria por proceso y sparse
 
-**Estado:** en desarrollo. La corrida de hardware `20261206-011555` pasó A–L, DMA y **P** en una RX 580: el IB SDMA de VMID1 escribió en la página host fijada, con guarda intacta, fences de control y cero fallos VM. La corrida anterior `20261206-004743` falló porque P se ejecutó sin PCI Bus Master; la corrección se validó en la corrida nueva. Esto demuestra una página y un IB, **no** el criterio completo de memoria por proceso/sparse. Las etapas Q/R ya integran buffers reales y remapeo en el banco VFIO, pero solo pasan en simulación: falta validarlas en la RX 580. Aislamiento con VMID 2–15, colas KCQ e `IOUserClient` siguen pendientes.
+**Estado:** en desarrollo. En una RX 580 ya pasaron **P, Q y R en hardware**: una página host bajo VMID1 (`20261206-011555`), copias bidireccionales de 64 KiB entre usuario y VRAM y remapeo sparse de la misma ventana a otra reserva (`20261206-023337`). En la última corrida los fences de Q/R llegaron, el buffer anterior y las guardas quedaron intactos y no hubo fallo VM. Esto no cierra la fase: falta demostrar aislamiento real entre procesos/VMID, añadir VMID 2–15, colas KCQ e `IOUserClient`. El acceso a páginas no residentes sigue sin una política de recuperación implementada.
 
 ## Etapa P — VMID1: una página de host desde un IB SDMA
 
@@ -12,25 +12,26 @@ En Linux VFIO, `--vmid1` ejecuta la etapa P **después de K** y en el mismo `pol
 
 **Advertencia:** `AMDGPU_PTE_PRT` (bit 51) figura reservado en GMC8/VI según `gmc_v8_0.c`. No afirmar que una página no residente devuelve ceros. Por ahora el mapeo sparse equivale a PTE inválida: mapear/desmapear en caliente requiere invalidar TLB y definir cómo responderá el driver a accesos no residentes, con pruebas en hardware.
 
-## Etapas Q/R — buffers reales y remapeo sparse (pendientes de hardware)
+## Etapas Q/R — buffers reales y remapeo sparse (validadas en hardware)
 
-`--fase5` ejecuta P como control y luego Q/R con Bus Master encendido durante las tres. **Todavía no hay una corrida de hardware de Q/R.**
+`--fase5` ejecuta P como control y luego Q/R con Bus Master encendido durante las tres.
 
 - **Q:** reserva dos buffers de 64 KiB con `BufferPool`. Un IB SDMA de VMID1 copia 64 KiB desde memoria de usuario fijada a la primera reserva de VRAM y los copia de vuelta a otra ventana de usuario. Se comparan los 16 384 dwords de ida y vuelta y el origen, no solo el fence.
 - **R:** pone a cero las 16 PTE de la primera ventana, vacía HDP y escribe el bit de VMID1 en `VM_INVALIDATE_REQUEST`, como `gmc_v8_0_flush_gpu_tlb`. Después mapea la misma VA a la segunda reserva, invalida otra vez y lee su patrón distinto mediante SDMA. Exige que el primer buffer y una guarda de VRAM permanezcan intactos y que no haya fallo VM.
 
 El banco simulado ejecuta todos los paquetes del IB y conserva traducciones en TLB hasta la invalidación. Hay un control negativo que demuestra que R falla si se ignora la invalidación. No se accede deliberadamente a una PTE inválida: la recuperación de ese fallo todavía no está implementada.
 
+**Resultado real (CachyOS VFIO, `20261206-023337`):** `gfx-P: OK`, `gfx-Q: OK` y `gfx-R: OK`. Q verificó 32 768 dwords entre salida y origen; R verificó otros 16 384 dwords del nuevo respaldo: 49 152 en total. Los fences llegaron como `0x51/0x50` en Q y `0x62/0x61` en R. El remapeo fue de `0xf411200000` a `0xf411210000`, con el primer buffer y la guarda intactos y `fault=0`. `post-real: OK`, `fin: reinicio` y `revisar-linux.sh` reportó 0 diferencias. Evidencia: `resultados/20261206-023337/post-real/0000-02-00.0/gfx.txt`, `gfx-resumen.txt`, `post-real-pasos.txt` y `resumen.txt` en el USB Ventoy.
+
 En el CachyOS live: `sudo bash polaris-linux.sh --fase5`. Deben quedar `gfx-P: OK`, `gfx-Q: OK` y `gfx-R: OK`; `scripts/revisar-linux.sh` exige las tres. `--fase5` no se combina con cargas ni shaders.
 
-## Gestor portátil de buffers (preparación offline)
+## Gestor portátil de buffers
 
-`polaris-pro-core::buffer::BufferPool` no usa `alloc`: reserva ventanas de VRAM en bloques de 64 KiB con first-fit, handles con generación para rechazar referencias caducadas y contador de operaciones en vuelo. No recicla un rango mientras una operación lo retenga. Las pruebas verifican huecos, fragmentación, saturación, desbordamientos y una secuencia de mapear/desmapear/remapear una ventana virtual de 64 KiB con las PTE de `vm`. Esa secuencia **solo traduce en CPU**: el gestor todavía no programa hardware, no implementa residencia ni garantiza qué devuelve un acceso a páginas inválidas.
+`polaris-pro-core::buffer::BufferPool` no usa `alloc`: reserva ventanas de VRAM en bloques de 64 KiB con first-fit, handles con generación para rechazar referencias caducadas y contador de operaciones en vuelo. No recicla un rango mientras una operación lo retenga. Las pruebas verifican huecos, fragmentación, saturación, desbordamientos y una secuencia de mapear/desmapear/remapear una ventana virtual de 64 KiB con las PTE de `vm`. El núcleo `no_std` no toca MMIO; `polaris-linux` aplica esas tablas y ejecuta las copias, ya validadas en Q/R. La residencia general y el resultado de accesos a páginas inválidas siguen sin implementarse.
 
 ### Pendiente antes de cerrar la fase
 
-- Validar Q/R en la RX 580 y revisar fences, patrones, guardas y estado VM.
-- Verificar aislamiento entre procesos/VMID y añadir VMID 2-15.
+- Verificar aislamiento real entre procesos/VMID y añadir VMID 2-15.
 - Colas KCQ y `IOUserClient` para macOS. El criterio de `plan.md` sigue abierto.
 
 Para repetir solo el control P: `sudo bash polaris-linux.sh --vmid1`. Para leer cualquier resultado en macOS: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Ni `--vmid1` ni `--fase5` se mezclan con cargas ni `--shader-probe`.
