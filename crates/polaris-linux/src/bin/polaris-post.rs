@@ -690,6 +690,7 @@ fn gfx_stages<M: Mmio>(
         || std::env::var("POLARIS_AISLAMIENTO").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_VMID_SWEEP").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_TLB").ok().as_deref() == Some("1")
     {
         // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
@@ -721,6 +722,17 @@ fn gfx_stages<M: Mmio>(
                         &save,
                     );
                 }
+                if std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1") {
+                    kcq2_stage(
+                        vfio,
+                        &mut card,
+                        memsize,
+                        ucode_status,
+                        text,
+                        &mut summary,
+                        &save,
+                    );
+                }
                 if old & 4 == 0 {
                     let _ = vfio.set_bus_master(false);
                 }
@@ -743,6 +755,9 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1") {
                     summary.push("gfx-U: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1") {
+                    summary.push("gfx-W: SALTADO (sin bus master)".into());
                 }
                 save(text, &summary);
             }
@@ -1584,6 +1599,205 @@ fn kcq_stage(
         Err(e) => {
             let _ = writeln!(text, "U: {e}");
             summary.push(format!("gfx-U: FALLA ({e})"));
+        }
+    }
+    save(text, summary);
+}
+
+/// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9). Cada cola tiene su
+/// propio anillo/EOP/WB/salida (región VRAM `TABLES2`, 2 x REGION_BYTES) y su
+/// IB/MQD por GART (4 PTE); ambas se registran en la runlist del MEC (una KIQ
+/// submission por cola, con su `vmid_mask`) y el pase exige el fence de ambas.
+fn kcq2_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    ucode_status: u32,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    const TABLES2: u64 = 0x1300_0000;
+    const IOVA2: u64 = 0x4100_0000;
+    if memsize < TABLES2 + 2 * kcq::REGION_BYTES {
+        summary.push("gfx-W: FALLA (VRAM insuficiente para 2 KCQ)".into());
+        save(text, summary);
+        return;
+    }
+    paso("W: dos colas KCQ concurrentes VMID8+VMID9 (EMPEZADA)");
+    summary.push("gfx-W: EMPEZADA (2 KCQ concurrentes, cada una fencea)".into());
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== W: 2 KCQ concurrentes (VMID8 y VMID9), cada una con anillo/EOP/WB/salida"
+    );
+    let result = (|| -> Result<kcq::KcqPairReport, String> {
+        let fb = smu_load::vram_mc_base(card);
+        let compute_layout = compute::ComputeLayout::new(COMPUTE_VRAM, fb, memsize)
+            .map_err(|e| format!("layout KIQ/runlist: {e:?}"))?;
+        let host = vfio
+            .map_dma(IOVA2, kcq::HOST2_BYTES)
+            .map_err(|e| format!("MAP_DMA {IOVA2:#x}: {e}"))?;
+        let gart = match polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, IOVA2) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(host);
+                return Err(format!("layout GART runlist2: {e:?}"));
+            }
+        };
+        paso("W: GART PTE1-4 = IB8/MQD8/IB9/MQD9");
+        if let Err(e) = polaris_linux::gart::enable(card, &gart) {
+            drop(host);
+            return Err(format!("GART runlist2: {e:?}"));
+        }
+        for (pte_index, host_offset) in [
+            (1, kcq::IB8_HOST_OFF),
+            (2, kcq::MQD8_HOST_OFF),
+            (3, kcq::IB9_HOST_OFF),
+            (4, kcq::MQD9_HOST_OFF),
+        ] {
+            if let Err(e) = polaris_linux::gart::map_host_page(
+                card,
+                &gart,
+                pte_index,
+                IOVA2 + host_offset as u64,
+            ) {
+                polaris_linux::gart::disable(card);
+                drop(host);
+                return Err(format!("GART PTE{pte_index} runlist2: {e:?}"));
+            }
+        }
+        let ib8 = polaris_linux::runlist::GttBuffer {
+            gpu_addr: kcq::IB8_GTT,
+            mem: &host,
+            offset: kcq::IB8_HOST_OFF,
+        };
+        let ib9 = polaris_linux::runlist::GttBuffer {
+            gpu_addr: kcq::IB9_GTT,
+            mem: &host,
+            offset: kcq::IB9_HOST_OFF,
+        };
+        let bar = match vfio.map_bar2() {
+            Ok(b) => b,
+            Err(e) => {
+                polaris_linux::gart::disable(card);
+                drop(host);
+                return Err(format!("BAR2: {e}"));
+            }
+        };
+        let old = polaris_linux::doorbell::enable_aperture(card, true);
+        let mut bell = KiqBell(&bar);
+        let operation = (|| -> Result<kcq::KcqPairReport, String> {
+            let runlist_log = std::cell::RefCell::new(String::new());
+            let queue9 = polaris_linux::runlist::QueueMap {
+                doorbell_index: kcq::DOORBELL9_INDEX,
+                mqd_gtt: kcq::MQD9_GTT,
+                wptr_va: kcq::queue_map().wptr_va,
+            };
+            let request0 = polaris_linux::runlist::MapRequest {
+                queue: kcq::queue_map(),
+                pd_pfn: ((fb + TABLES2) >> 12) as u32,
+                sh: [0; 4],
+                vmid_mask: 1 << kcq::HWS_VMID,
+            };
+            let request1 = polaris_linux::runlist::MapRequest {
+                queue: queue9,
+                pd_pfn: ((fb + TABLES2 + kcq::REGION_BYTES) >> 12) as u32,
+                sh: [0; 4],
+                vmid_mask: 1 << kcq::HWS_VMID9,
+            };
+            let mut map_queue = |card: &mut dyn Card,
+                                 bell: &mut dyn compute::DoorbellBar,
+                                 idx: usize,
+                                 sh: [u32; 4]| {
+                let (request, ib) = if idx == 0 {
+                    (request0, ib8)
+                } else {
+                    (request1, ib9)
+                };
+                let map = compute::kiq_map_queue(
+                    card,
+                    Some(bell),
+                    &compute_layout,
+                    ucode_status,
+                    polaris_linux::runlist::MapRequest { sh, ..request },
+                    ib,
+                    &mut |s| paso(s),
+                )
+                .map_err(|e| format!("runlist/MAP_QUEUES cola {idx}: {e:?}"))?;
+                let _ = writeln!(runlist_log.borrow_mut(), "W runlist map cola {idx}: {map:?}");
+                Ok(())
+            };
+            let mut unmap_queue = |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar| {
+                let unmap = compute::kiq_unmap_queue(
+                    card,
+                    Some(bell),
+                    &compute_layout,
+                    ucode_status,
+                    &mut |s| paso(s),
+                )
+                .map_err(|e| format!("UNMAP_QUEUES: {e:?}"))?;
+                let _ = writeln!(runlist_log.borrow_mut(), "W runlist unmap: {unmap:?}");
+                Ok(())
+            };
+            let report = kcq::probe_kcq_pair(
+                card,
+                Some(&mut bell),
+                fb,
+                TABLES2,
+                &host,
+                ucode_status,
+                Some(&mut map_queue),
+                Some(&mut unmap_queue),
+                &mut |s| paso(s),
+            );
+            text.push_str(&runlist_log.borrow());
+            let report = report.map_err(|e| match e {
+                kcq::Error::Timeout { proof, release, .. } => {
+                    // proof: 16 bits bajos = cola 0 (VMID8), altos = cola 1 (VMID9).
+                    format!(
+                        "Timeout: proof8 {:#x}/proof9 {:#x}, rel8 {:#x}/rel9 {:#x}",
+                        proof & 0xffff,
+                        proof >> 16,
+                        release & 0xffff,
+                        release >> 16
+                    )
+                }
+                other => format!("{other:?}"),
+            })?;
+            Ok(report)
+        })();
+        polaris_linux::doorbell::enable_aperture(card, old != 0);
+        paso("W: apagar GART antes de liberar las páginas del runlist");
+        polaris_linux::gart::disable(card);
+        match operation {
+            Ok(report) => {
+                drop(host);
+                Ok(report)
+            }
+            Err(e) => {
+                std::mem::forget(host);
+                Err(e)
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(report) => {
+            let _ = writeln!(text, "W: {report:?}");
+            summary.push(format!(
+                "gfx-W: OK (VMID8 proof {:#x}/rel {:#x}, VMID9 proof {:#x}/rel {:#x}, ACTIVE {:#x}, fault {:#x})",
+                report.proof[0],
+                report.release[0],
+                report.proof[1],
+                report.release[1],
+                report.active,
+                report.fault
+            ));
+        }
+        Err(e) => {
+            let _ = writeln!(text, "W: {e}");
+            summary.push(format!("gfx-W: FALLA ({e})"));
         }
     }
     save(text, summary);
@@ -2515,6 +2729,11 @@ fn run(
                 ok = false;
             }
             if std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1") && !kcq_succeeded(&lines) {
+                ok = false;
+            }
+            if std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1")
+                && !lines.iter().any(|line| line.starts_with("gfx-W: OK"))
+            {
                 ok = false;
             }
             if gfx_failed(

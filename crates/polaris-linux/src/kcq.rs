@@ -58,6 +58,24 @@ const MQD_DW: usize = 0x810 / 4;
 const PROOF: u32 = 0x4b43_5101;
 const RELEASE: u32 = 0x4b43_5102;
 const GUARD: u32 = 0xcafe_dead;
+/// W: segunda cola concurrente. VMID9 (KFD/HWS reserva 8..15), doorbell 5.
+pub const HWS_VMID9: u32 = 9;
+pub const DOORBELL9_INDEX: u32 = 5;
+const PROOF9: u32 = 0x4b43_5109;
+const RELEASE9: u32 = 0x4b43_510a;
+/// W: host de 6 páginas para dos colas: [out8, IB8, MQD8, out9, IB9, MQD9].
+pub const HOST2_BYTES: usize = 6 * PAGE as usize;
+pub const OUT8_HOST_OFF: usize = 0;
+pub const IB8_HOST_OFF: usize = PAGE as usize;
+pub const MQD8_HOST_OFF: usize = 2 * PAGE as usize;
+pub const OUT9_HOST_OFF: usize = 3 * PAGE as usize;
+pub const IB9_HOST_OFF: usize = 4 * PAGE as usize;
+pub const MQD9_HOST_OFF: usize = 5 * PAGE as usize;
+/// W: GTT de los IB/MQD de las dos colas (4 PTE GART, VMID0).
+pub const IB8_GTT: u64 = GART_START + PAGE;
+pub const MQD8_GTT: u64 = GART_START + 2 * PAGE;
+pub const IB9_GTT: u64 = GART_START + 3 * PAGE;
+pub const MQD9_GTT: u64 = GART_START + 4 * PAGE;
 
 /// `SH_MEM_CONFIG` del VMID8 de la KCQ, verificado al bit contra amdgpu.
 ///
@@ -102,6 +120,18 @@ pub fn queue_map() -> QueueMap {
 pub type RunlistFn<'a> =
     dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<(), String> + 'a;
 
+/// W: closures de mapa/desalojo de una de las dos colas concurrentes. El `usize`
+/// es el índice de la cola (0 = VMID8, 1 = VMID9); el host construye el
+/// MapRequest/IB de esa cola y lanza una KIQ submission por llamada.
+pub type MapQueue2Fn<'a> = dyn FnMut(
+    &mut dyn Card,
+    &mut dyn DoorbellBar,
+    usize,
+    [u32; 4],
+) -> Result<(), String> + 'a;
+pub type UnmapQueue2Fn<'a> =
+    dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar) -> Result<(), String> + 'a;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     MissingBar,
@@ -130,6 +160,23 @@ pub struct KcqReport {
     pub release: u32,
     pub rptr: u32,
     pub hqd_error: Option<u32>,
+    pub fault: u32,
+}
+
+/// Informe de la etapa W (dos colas KCQ concurrentes, VMID8 + VMID9).
+/// `ok` exige que llegue el fence de AMBAS colas; cada cola tiene su propio
+/// `proof`/`release` y su estado de fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KcqPairReport {
+    /// Los dos fences llegaron (ambas colas ejecutaron) y no hubo fault.
+    pub ok: bool,
+    /// Estado de CP_HQD_ACTIVE tras publicar los WPTR.
+    pub active: u32,
+    /// `proof[i]`/`release[i]`: lo que vio en la página de salida de la cola i.
+    pub proof: [u32; 2],
+    pub release: [u32; 2],
+    /// VM_CONTEXT1_PROTECTION_FAULT_STATUS global tras los fences (0 = sin
+    /// fault; `>> 34` = VMID responsable si hubo).
     pub fault: u32,
 }
 
@@ -663,9 +710,391 @@ pub fn probe_kcq(
     result
 }
 
+/// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9), cada una con su propio
+/// VMID, anillo, EOP, write-back, página de salida y fence. Ambas se registran
+/// en la runlist del MEC (una KIQ submission por cola, con su `vmid_mask`) y
+/// quedan activas a la vez; se publican los dos WPTR y se suenan los dos
+/// doorbells, y el pase exige que llegue el fence de AMBAS.
+///
+/// A diferencia de U (una cola), esto demuestra ejecución concurrente real de
+/// dos colas de usuario con VMIDs distintos: la prueba de "memoria por proceso"
+/// de la fase 5. Las dos colas comparten la misma ventana VA (diferentes VMIDs,
+/// backings distintos en VRAM y en la página host de salida).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_kcq_pair(
+    c: &mut dyn Card,
+    bar: Option<&mut dyn DoorbellBar>,
+    mc_base: u64,
+    tables_vram: u64,
+    host: &dyn HostMem,
+    ucode_status: u32,
+    map_queue: Option<&mut MapQueue2Fn<'_>>,
+    unmap_queue: Option<&mut UnmapQueue2Fn<'_>>,
+    step: &mut dyn FnMut(&str),
+) -> Result<KcqPairReport, Error> {
+    step("W: puerta BAR2/firmware/layout de 2 KCQ");
+    if map_queue.is_some() != unmap_queue.is_some() {
+        return Err(Error::Check(
+            "HWS requiere callbacks de mapa y desalojo juntos".into(),
+        ));
+    }
+    let bar = bar.ok_or(Error::MissingBar)?;
+    if ucode_status & 0x182 != 0x182 {
+        return Err(Error::MissingMecFirmware(ucode_status));
+    }
+    if !tables_vram.is_multiple_of(PAGE)
+        || mc_base
+            .checked_add(tables_vram + 2 * REGION_BYTES)
+            .is_none_or(|end| end > mc_base + (8 << 30))
+        || host.len() < HOST2_BYTES
+        || !host.bus_addr().is_multiple_of(PAGE)
+    {
+        return Err(Error::Layout("región KCQ2 o host inválido".into()));
+    }
+    let srbm = c.reg_read(o::SRBM_GFX_CNTL);
+    select_user(c);
+    let active = c.reg_read(g::CP_HQD_ACTIVE);
+    c.reg_write(o::SRBM_GFX_CNTL, srbm);
+    if active & 1 != 0 {
+        return Err(Error::ActiveQueue(active));
+    }
+    let fb = mc_base;
+    let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as usize + 128;
+    let vmid = [HWS_VMID, HWS_VMID9];
+    let proof = [PROOF, PROOF9];
+    let release = [RELEASE, RELEASE9];
+    let doorbell = [DOORBELL_INDEX, DOORBELL9_INDEX];
+    let out_off = [OUT8_HOST_OFF, OUT9_HOST_OFF];
+    let mqd_gtt = [MQD8_GTT, MQD9_GTT];
+    let mqd_off = [MQD8_HOST_OFF, MQD9_HOST_OFF];
+    let tables = [tables_vram, tables_vram + REGION_BYTES];
+    let sh_mem = [0x6000_6000u32, sh_mem_config(true), 1, 0];
+    let state = QueueState {
+        srbm,
+        sh_mem,
+        pq_status: c.reg_read(g::CP_PQ_STATUS),
+        doorbell_lower: c.reg_read(g::CP_MEC_DOORBELL_RANGE_LOWER),
+        doorbell_upper: c.reg_read(g::CP_MEC_DOORBELL_RANGE_UPPER),
+        mec: c.reg_read(g::CP_MEC_CNTL),
+        wptr_poll: c.reg_read(g::CP_PQ_WPTR_POLL_CNTL),
+    };
+    // SH_MEM del proceso (GPUVM64, UC) para AMBOS VMIDs.
+    for v in [HWS_VMID, HWS_VMID9] {
+        c.reg_write(o::SRBM_GFX_CNTL, of::SRBM_GFX_CNTL::VMID.set(0, v));
+        for (reg, value) in [
+            g::SH_MEM_BASES,
+            g::SH_MEM_CONFIG,
+            g::SH_MEM_APE1_BASE,
+            g::SH_MEM_APE1_LIMIT,
+        ]
+        .into_iter()
+        .zip(sh_mem)
+        {
+            c.reg_write(reg, value);
+        }
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, srbm);
+    let mut vram = Vram::new();
+    for q in 0..2 {
+        step(&format!("W: cola {q} (VMID{}): PD/PT + ring/EOP/WB/salida", vmid[q]));
+        let vm = Vm::with_tables(
+            vmid[q],
+            fb + tables[q],
+            fb + tables[q] + PD_BYTES,
+            VA,
+            1,
+        )
+        .map_err(|e| Error::Layout(format!("VM: {e:?}")))?;
+        for off in (0..PD_BYTES).step_by(4) {
+            vram.write32(c, tables[q] + off, 0);
+        }
+        for off in (0..PT_BYTES).step_by(4) {
+            vram.write32(c, tables[q] + PD_BYTES + off, 0);
+        }
+        let mut directory = [Write { at_mc: 0, value: 0 }; 1];
+        let n = vm
+            .init_directory(&mut directory)
+            .map_err(|e| Error::Layout(format!("directorio: {e:?}")))?;
+        for w in directory[..n].iter().copied() {
+            vm_context::write_entry(&mut vram, c, w, fb);
+        }
+        let mut entries = [Write { at_mc: 0, value: 0 }; 1];
+        for (va, backing, access) in [
+            (
+                VA_RING,
+                Backing::Vram {
+                    mc: fb + tables[q] + RING_OFF,
+                },
+                // El CP hace instruction fetch del PM4 del anillo: una PTE RW
+                // sin EXECUTABLE provoca una protección antes de la escritura.
+                Access {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            ),
+            (
+                VA_EOP,
+                Backing::Vram {
+                    mc: fb + tables[q] + EOP_OFF,
+                },
+                Access {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            ),
+            (
+                VA_WB,
+                Backing::Vram {
+                    mc: fb + tables[q] + WB_OFF,
+                },
+                Access {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            ),
+            (
+                VA_OUT,
+                Backing::System {
+                    bus: host.bus_addr() + out_off[q] as u64,
+                },
+                Access::RW,
+            ),
+        ] {
+            let n = vm
+                .map(va, PAGE, backing, access, &mut entries)
+                .map_err(|e| Error::Layout(format!("map {va:#x}: {e:?}")))?;
+            if n != 1 {
+                return Err(Error::Layout(format!("map {va:#x}: {n} PTE")));
+            }
+            vm_context::write_entry(&mut vram, c, entries[0], fb);
+        }
+        // MQD (GART) + sombra host, con CP_HQD_VMID y DOORBELL de esta cola.
+        let mut mqd = [0u32; MQD_DW];
+        mqd[0] = 0xc031_0800;
+        mqd[11] = 1;
+        for i in [23, 24, 26, 27] {
+            mqd[i] = u32::MAX;
+        }
+        mqd[idx(g::CP_HQD_PERSISTENT_STATE)] =
+            f::CP_HQD_PERSISTENT_STATE::PRELOAD_REQ.set(0, 1)
+                | f::CP_HQD_PERSISTENT_STATE::PRELOAD_SIZE.set(0, 0x53);
+        mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_gtt[q] as u32 & !3;
+        mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_gtt[q] >> 32) as u32;
+        mqd[idx(g::CP_MQD_CONTROL)] = f::CP_MQD_CONTROL::MTYPE.set(1 << 8, 3);
+        let ring = VA_RING >> 8;
+        mqd[idx(g::CP_HQD_PQ_BASE)] = ring as u32;
+        mqd[idx(g::CP_HQD_PQ_BASE_HI)] = (ring >> 32) as u32;
+        let mut pq = 0;
+        pq = f::CP_HQD_PQ_CONTROL::QUEUE_SIZE.set(pq, 9);
+        pq = f::CP_HQD_PQ_CONTROL::RPTR_BLOCK_SIZE.set(pq, 5);
+        pq = f::CP_HQD_PQ_CONTROL::MTYPE.set(pq, 3);
+        mqd[idx(g::CP_HQD_PQ_CONTROL)] = pq;
+        mqd[idx(g::CP_HQD_PQ_RPTR_REPORT_ADDR)] = VA_WB as u32 & !3;
+        mqd[idx(g::CP_HQD_PQ_RPTR_REPORT_ADDR_HI)] = (VA_WB >> 32) as u32 & 0xffff;
+        mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR)] = (VA_WB + 4) as u32 & !3;
+        mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR_HI)] = ((VA_WB + 4) >> 32) as u32 & 0xffff;
+        mqd[idx(g::CP_HQD_PQ_DOORBELL_CONTROL)] =
+            f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET.set(
+                f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.set(0, 0),
+                doorbell[q],
+            );
+        let eop = VA_EOP >> 8;
+        mqd[idx(g::CP_HQD_EOP_BASE_ADDR)] = eop as u32;
+        mqd[idx(g::CP_HQD_EOP_BASE_ADDR_HI)] = (eop >> 32) as u32;
+        mqd[idx(g::CP_HQD_EOP_CONTROL)] = f::CP_HQD_EOP_CONTROL::EOP_SIZE.set(0, 9)
+            | f::CP_HQD_EOP_CONTROL::MTYPE.set(0, 3);
+        mqd[idx(g::CP_HQD_IB_CONTROL)] = f::CP_HQD_IB_CONTROL::MIN_IB_AVAIL_SIZE.set(0, 3)
+            | f::CP_HQD_IB_CONTROL::MTYPE.set(0, 3);
+        mqd[idx(g::CP_HQD_IQ_TIMER)] = f::CP_HQD_IQ_TIMER::MTYPE.set(0, 3);
+        mqd[idx(g::CP_HQD_CTX_SAVE_CONTROL)] = f::CP_HQD_CTX_SAVE_CONTROL::MTYPE.set(0, 3);
+        mqd[idx(g::CP_HQD_EOP_RPTR)] = f::CP_HQD_EOP_RPTR::INIT_FETCHER.set(0, 1);
+        let quantum = f::CP_HQD_QUANTUM::QUANTUM_EN.set(0, 1);
+        let quantum = f::CP_HQD_QUANTUM::QUANTUM_SCALE.set(quantum, 1);
+        mqd[idx(g::CP_HQD_QUANTUM)] = f::CP_HQD_QUANTUM::QUANTUM_DURATION.set(quantum, 1);
+        mqd[idx(g::CP_HQD_VMID)] = vmid[q];
+        // HWS: el usuario publica el WPTR después de aceptar la runlist.
+        mqd[idx(g::CP_HQD_PQ_WPTR)] = 0;
+        mqd[idx(g::CP_HQD_ACTIVE)] = 0;
+        for (d, &word) in mqd.iter().enumerate() {
+            vram.write32(c, tables[q] + MQD_OFF + d as u64 * 4, word);
+            host.write32(mqd_off[q] + d * 4, word);
+        }
+        for i in 0..1024u64 {
+            vram.write32(c, tables[q] + RING_OFF + i * 4, gfx::RING_NOP);
+            vram.write32(c, tables[q] + EOP_OFF + i * 4, 0);
+        }
+        for i in 0..4u64 {
+            vram.write32(c, tables[q] + WB_OFF + i * 4, 0);
+        }
+        host.write32(out_off[q], 0);
+        host.write32(out_off[q] + 4, GUARD);
+        host.write32(out_off[q] + 8, 0);
+        host.write32(out_off[q] + 12, GUARD);
+        let mut packet = [gfx::RING_NOP; WPTR as usize];
+        let mut stream = Stream::new(&mut packet);
+        gfx::write_data_mem(&mut stream, VA_OUT, proof[q]).expect("caben");
+        gfx::fence_compute(
+            &mut stream,
+            VA_OUT + 8,
+            u64::from(release[q]),
+            gfx::FenceFlags::default(),
+        )
+        .expect("caben");
+        for (i, &word) in packet.iter().enumerate() {
+            vram.write32(c, tables[q] + RING_OFF + i as u64 * 4, word);
+        }
+        flush_hdp(c);
+        vm_context::enable(c, &vm, fb + tables[q] + DUMMY_OFF)
+            .map_err(|e| Error::Layout(e.into()))?;
+    }
+    select_user(c);
+    // Rango de doorbell que cubre los dos doorbells (4 y 5).
+    c.reg_write(g::CP_MEC_DOORBELL_RANGE_LOWER, 0);
+    c.reg_write(g::CP_MEC_DOORBELL_RANGE_UPPER, 0x17 << 2);
+    c.reg_write(
+        g::CP_PQ_STATUS,
+        f::CP_PQ_STATUS::DOORBELL_ENABLE.set(state.pq_status, 1),
+    );
+    c.reg_write(
+        g::CP_PQ_WPTR_POLL_CNTL,
+        f::CP_PQ_WPTR_POLL_CNTL::EN.set(state.wptr_poll, 0),
+    );
+    let result = (|| -> Result<KcqPairReport, Error> {
+        if let Some(map_queue) = map_queue {
+            step("W: recursos listos; MAP_PROCESS/MAP_QUEUES de las 2 colas vía KIQ");
+            for q in 0..2 {
+                map_queue(c, bar, q, sh_mem)
+                    .map_err(|e| Error::Check(format!("HWS cola {q}: {e}")))?;
+            }
+            step("W: runlists de VMID8 y VMID9 confirmadas");
+        }
+        c.reg_write(o::SRBM_GFX_CNTL, srbm);
+        c.reg_write(
+            g::CP_MEC_CNTL,
+            f::CP_MEC_CNTL::MEC_ME1_HALT.set(state.mec, 0),
+        );
+        c.delay_us(50);
+        // Publicar los dos WPTR y sonar los dos doorbells: ambas colas activas.
+        for q in 0..2 {
+            vram.write32(c, tables[q] + WB_OFF + 4, WPTR);
+        }
+        flush_hdp(c);
+        for q in 0..2 {
+            bar.write32(doorbell[q] as usize * 4, WPTR)
+                .map_err(Error::Doorbell)?;
+        }
+        // El camino de fallo no consulta registros: espera solo memoria host.
+        let elapsed = wait_for(c, TIMEOUT_US, |_c| {
+            host.read32(OUT8_HOST_OFF) == PROOF
+                && host.read32(OUT8_HOST_OFF + 8) == RELEASE
+                && host.read32(OUT9_HOST_OFF) == PROOF9
+                && host.read32(OUT9_HOST_OFF + 8) == RELEASE9
+        });
+        let proof0 = host.read32(OUT8_HOST_OFF);
+        let release0 = host.read32(OUT8_HOST_OFF + 8);
+        let proof1 = host.read32(OUT9_HOST_OFF);
+        let release1 = host.read32(OUT9_HOST_OFF + 8);
+        step(&format!(
+            "W: proof8 {proof0:#x}/rel8 {release0:#x}, proof9 {proof1:#x}/rel9 {release1:#x}, espera {elapsed:?}"
+        ));
+        if elapsed.is_none() {
+            return Err(Error::Timeout {
+                proof: proof0 | (proof1 << 16),
+                release: release0 | (release1 << 16),
+                diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, true)),
+                pre_fault: None,
+            });
+        }
+        if host.read32(OUT8_HOST_OFF + 4) != GUARD
+            || host.read32(OUT8_HOST_OFF + 12) != GUARD
+            || host.read32(OUT9_HOST_OFF + 4) != GUARD
+            || host.read32(OUT9_HOST_OFF + 12) != GUARD
+        {
+            return Err(Error::Check("guarda host modificada".into()));
+        }
+        invalidate_hdp(c);
+        select_user(c);
+        let active = c.reg_read(g::CP_HQD_ACTIVE);
+        let fault = c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS);
+        c.reg_write(o::SRBM_GFX_CNTL, srbm);
+        step(&format!("W: ACTIVE {active:#x}, fault {fault:#x}"));
+        if fault != 0 {
+            return Err(Error::Check(format!("fault {fault:#x}")));
+        }
+        if let Some(unmap_queue) = unmap_queue {
+            // UNMAP_QUEUES con queue_sel=unmap_all: desaloja las dos colas a la vez.
+            step("W: ejecución verificada; UNMAP_QUEUES (todas) vía KIQ");
+            unmap_queue(c, bar)
+                .map_err(|e| Error::Check(format!("HWS desalojo: {e}")))?;
+        }
+        Ok(KcqPairReport {
+            ok: active != 0,
+            active,
+            proof: [proof0, proof1],
+            release: [release0, release1],
+            fault,
+        })
+    })();
+    let drained = teardown(c, &state, result.is_ok(), false, step);
+    // El teardown restaura VMID8; limpiar también el contexto de VMID9.
+    c.reg_write(o::SRBM_GFX_CNTL, of::SRBM_GFX_CNTL::VMID.set(0, HWS_VMID9));
+    c.reg_write(m::VM_CONTEXT1_CNTL, 0);
+    c.reg_write(m::VM_INVALIDATE_REQUEST, 1 << HWS_VMID9);
+    c.reg_write(o::SRBM_GFX_CNTL, srbm);
+    if result.is_ok() && !drained {
+        return Err(Error::DequeueTimeout);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W: el layout de dos colas concurrentes es autoconsistente — 6 páginas
+    /// host sin solapamiento (out/IB/MQD por cola en páginas consecutivas), 4
+    /// PTE GART distintos, y VMIDs/doorbells/proof/release distintos por cola.
+    /// Un solapamiento aquí haría que una cola pisara la salida u otro MQD de la
+    /// otra; un doorbell/VMID compartido rompería el aislamiento de la fase 5.
+    #[test]
+    fn kcq_pair_layout_is_disjoint_and_complete() {
+        assert_eq!(HOST2_BYTES, 6 * PAGE as usize);
+        let offs = [
+            OUT8_HOST_OFF,
+            IB8_HOST_OFF,
+            MQD8_HOST_OFF,
+            OUT9_HOST_OFF,
+            IB9_HOST_OFF,
+            MQD9_HOST_OFF,
+        ];
+        let unique = offs.iter().cloned().collect::<std::collections::HashSet<_>>();
+        assert_eq!(offs.len(), unique.len(), "páginas host solapadas");
+        // Cada cola tiene su triple (out, IB, MQD) en páginas consecutivas.
+        assert_eq!(
+            [OUT8_HOST_OFF, IB8_HOST_OFF, MQD8_HOST_OFF],
+            [0usize, PAGE as usize, 2 * PAGE as usize]
+        );
+        assert_eq!(
+            [OUT9_HOST_OFF, IB9_HOST_OFF, MQD9_HOST_OFF],
+            [3 * PAGE as usize, 4 * PAGE as usize, 5 * PAGE as usize]
+        );
+        // GTT: los 4 PTE (IB/MQD x2) son distintos y dentro del GART.
+        let gtts = [IB8_GTT, MQD8_GTT, IB9_GTT, MQD9_GTT];
+        let unique_g = gtts.iter().cloned().collect::<std::collections::HashSet<_>>();
+        assert_eq!(gtts.len(), unique_g.len(), "PTE GART solapados");
+        assert_eq!(IB8_GTT, crate::gart::GART_START + PAGE);
+        assert_eq!(MQD9_GTT, crate::gart::GART_START + 4 * PAGE);
+        // Dos colas = dos VMIDs y dos doorbells distintos, y fence distinto.
+        assert_eq!(HWS_VMID9, 9);
+        assert_eq!(DOORBELL9_INDEX, 5);
+        assert_ne!(HWS_VMID, HWS_VMID9);
+        assert_ne!(DOORBELL_INDEX, DOORBELL9_INDEX);
+        assert_ne!(PROOF, PROOF9);
+        assert_ne!(RELEASE, RELEASE9);
+    }
     use polaris_pro_core::vm::translate;
     use polaris_regs::bif_5_0::mm as b;
     use std::cell::RefCell;

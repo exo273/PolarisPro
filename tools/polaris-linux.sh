@@ -18,8 +18,9 @@
 #     sudo bash polaris-linux.sh --aislamiento    # P/Q/R + S: aislar VMID1/VMID2 y remap selectivo
 #     sudo bash polaris-linux.sh --vmid-sweep    # T: los quince VMID 1-15 con páginas host separadas
 #     sudo bash polaris-linux.sh --kcq           # U: KCQ HWS VMID8, registrada por la KIQ de J
+#     sudo bash polaris-linux.sh --kcq2          # W: dos colas KCQ concurrentes (VMID8 + VMID9), cada una fencea
 #     sudo bash polaris-linux.sh --tlb            # V: preservación de la TLB de VMID2 (stale / invalidación por VMID)
-#     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S/V + T + U en una sola corrida VFIO
+#     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S/V + T + U + W en una sola corrida VFIO
 #     sudo bash polaris-linux.sh --kcq --diag-post-reset # al timeout captura el fault GMC pre-reset
 #                                                        # y luego un estado post-reset (no el original)
 #
@@ -43,7 +44,7 @@
 # | 6    | polaris-post: ASIC_Init en ensayo (no escribe)       | 3.4  |
 # | 7    | polaris-post --real: POST, firmware del MC, comprobar | 3.4, 3.5 |
 # | 7b   | (mismo proceso) microcódigos por el SMU, anillos SDMA0/GFX/SDMA1, fences, IH, MSI; extras: doorbells, clear state, KIQ, GART | 3.6+ |
-# | 7c   | (mismo proceso) L: DPM; M (--carga); N (--shader-probe); O (--carga-gfx); P (--vmid1); Q/R (--fase5); S (--aislamiento); V (--tlb): TLB VMID2; T (--vmid-sweep): VMID 1-15; U (--kcq): cola de usuario | 4, 5 |
+# | 7c   | (mismo proceso) L: DPM; M (--carga); N (--shader-probe); O (--carga-gfx); P (--vmid1); Q/R (--fase5); S (--aislamiento); V (--tlb): TLB VMID2; T (--vmid-sweep): VMID 1-15; U (--kcq): cola de usuario; W (--kcq2): 2 colas concurrentes | 4, 5 |
 # | 8    | guarda el resumen y reinicia                         |      |
 #
 # El paso 7 escribe en la GPU. Solo corre si la tarjeta quedó sin POST (vfio-pci la
@@ -79,6 +80,7 @@ fase5=0
 aislamiento=0
 sweep=0
 kcq=0
+kcq2=0
 tlb=0
 diag_post_reset=0
 completa=0
@@ -97,9 +99,10 @@ for a in "$@"; do
   --aislamiento) aislamiento=1; fase5=1 ;;
   --vmid-sweep) sweep=1 ;;
   --kcq) kcq=1 ;;
+  --kcq2) kcq2=1 ;;
   --tlb) tlb=1 ;;
   --diag-post-reset) diag_post_reset=1 ;;
-  --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; tlb=1 ;;
+  --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
   esac
@@ -117,12 +120,12 @@ if [ "$shader_probe" = 1 ] && [ "$carga_s" -gt 0 ]; then
   echo "--shader-probe/--carga-gfx y --carga van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$tlb" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
-  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--tlb y las cargas/shaders van en corridas separadas" >&2
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
+  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--kcq2/--tlb y las cargas/shaders van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$tlb" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
-  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--tlb requiere POST real y VFIO" >&2
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
+  echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--kcq2/--tlb requiere POST real y VFIO" >&2
   exit 2
 fi
 if [ "$diag_post_reset" = 1 ] && [ "$kcq" != 1 ]; then
@@ -139,6 +142,7 @@ export POLARIS_FASE5="$fase5"
 export POLARIS_AISLAMIENTO="$aislamiento"
 export POLARIS_VMID_SWEEP="$sweep"
 export POLARIS_KCQ="$kcq"
+export POLARIS_KCQ2="$kcq2"
 export POLARIS_TLB="$tlb"
 # --diag-post-reset habilita también la captura pre-reset del fault GMC al timeout.
 export POLARIS_PRE_FAULT="$diag_post_reset"
@@ -190,6 +194,8 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_AISLAMIENTO="$aislamiento" \
     --setenv=POLARIS_VMID_SWEEP="$sweep" \
     --setenv=POLARIS_KCQ="$kcq" \
+    --setenv=POLARIS_KCQ2="$kcq2" \
+    --setenv=POLARIS_TLB="$tlb" \
     --setenv=POLARIS_PRE_FAULT="$diag_post_reset" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
