@@ -2,6 +2,10 @@
 
 [English](#english) · [Español](#español)
 
+![Measured PyTorch MPS speedup for two synthetic MLP training workloads and a synthetic Transformer on one RX 580; 3.1x and 11.2x for the MLP cases, no CNN improvement](assets/benchmark-mlp.svg)
+
+*Opt-in MPS plugin on the existing macOS driver, not a replacement-driver result. Synthetic model wall-time medians on one RX 580; [timings, methodology and limitations](docs/en/pytorch.md). / Plugin MPS opcional sobre el driver actual, no sobre un driver de reemplazo. [Mediciones y límites](docs/es/pytorch.md).*
+
 ## English
 
 PolarisPro is a GPLv3 project building an open AMD Polaris (`gfx803`) driver stack for macOS. The target is usable Metal 3 first, then Metal 4, on machines whose GPUs remain capable but whose graphics support has aged out of current software. It combines a Rust low-level driver, shader/compiler work and GPU compute tools. **It is not a working replacement macOS GPU driver yet.**
@@ -10,11 +14,11 @@ PolarisPro is a GPLv3 project building an open AMD Polaris (`gfx803`) driver sta
 
 | Component | Evidence | Status |
 |---|---|---|
-| Rust kernel foundation | A laboratory kext ran a Rust ABI/self-test and unloaded without claiming the display GPU ([phase 0](docs/es/fase-0.md)). | Demonstrated in macOS; not the new driver |
-| Hardware initialization | The RX 580 POSTed under Linux VFIO; Rust loaded MC/GFX/SDMA firmware and ran GFX, SDMA0/1 and KIQ commands with fences, MSI interrupts, doorbells, clear state and VMID0 GART ([phase 3](docs/es/fase-3.md)). | Demonstrated on one RX 580 |
-| Power and compute | DPM switched sclk/mclk levels during a 600-second gfx803 shader workload on all 36 CUs: 29,183 batches, 87,549 host-checked results with none wrong, maximum 59 °C. Separately, a one-hour SDMA workload passed ([phase 4](docs/es/fase-4.md)). | Demonstrated on one RX 580, in Linux VFIO |
-| Per-process GPU memory | On one RX 580, an SDMA indirect buffer under VMID1 wrote `0xDEADBEEF` through its own page tables to pinned host memory; both control fences arrived and no VM fault was recorded ([phase 5](docs/es/fase-5.md)). A `no_std` VRAM buffer allocator passes CPU tests only. | **VMID1 one-page probe verified on hardware; full phase 5 remains open** |
-| Compute on the existing macOS driver | The opt-in [polaris-mps](docs/es/polaris-mps.md) GEMM work and an experimental 3×3 Winograd path run on the existing driver. A synthetic x86_64 PyTorch MPS MLP showed 3.1–11.2× speedups in the documented setup; CNN did not improve ([measurements](docs/es/pytorch.md)). | Experimental, not a replacement driver |
+| Rust kernel foundation | A laboratory kext ran a Rust ABI/self-test and unloaded without claiming the display GPU ([phase 0](docs/en/phase-0.md)). | Demonstrated in macOS; not the new driver |
+| Hardware initialization | The RX 580 POSTed under Linux VFIO; Rust loaded MC/GFX/SDMA firmware and ran GFX, SDMA0/1 and KIQ commands with fences, MSI interrupts, doorbells, clear state and VMID0 GART ([phase 3](docs/en/phase-3.md)). | Demonstrated on one RX 580 |
+| Power and compute | DPM switched sclk/mclk levels during a 600-second gfx803 shader workload on all 36 CUs: 29,183 batches, 87,549 host-checked results with none wrong, maximum 59 °C. Separately, a one-hour SDMA workload passed ([phase 4](docs/en/phase-4.md)). | Demonstrated on one RX 580, in Linux VFIO |
+| Per-process GPU memory | On one RX 580, an SDMA indirect buffer under VMID1 wrote `0xDEADBEEF` through its own page tables to pinned host memory; both control fences arrived and no VM fault was recorded ([phase 5](docs/en/phase-5.md)). A `no_std` VRAM buffer allocator passes CPU tests only. | **VMID1 one-page probe verified on hardware; full phase 5 remains open** |
+| Compute on the existing macOS driver | The opt-in [polaris-mps](docs/en/polaris-mps.md) GEMM work and an experimental 3×3 Winograd path run on the existing driver. A synthetic x86_64 PyTorch MPS MLP showed 3.1–11.2× speedups in the documented setup; CNN did not improve ([measurements](docs/en/pytorch.md)). | Experimental, not a replacement driver |
 
 Test machine: Sapphire Nitro+ RX 580 8 GB (`1002:67df`, revision `e7`), Xeon E5-2650 v2/X79, macOS Tahoe 26.7.3 via OpenCore using legacy Polaris drivers. Hardware tests temporarily assign the only GPU to VFIO in a CachyOS live environment. This evidence is **one machine**, not a compatibility claim for every Mac or GPU.
 
@@ -22,16 +26,16 @@ Test machine: Sapphire Nitro+ RX 580 8 GB (`1002:67df`, revision `e7`), Xeon E5-
 
 - Complete per-process memory, buffer management, 64 KiB sparse mappings and a user-client API; validate on the RX 580 before claiming the display GPU in macOS.
 - Build the macOS kernel, display and Metal paths. The Metal 4 API probes in this repository use a **fake CPU-backed backend**; they do not mean Metal 4 runs on Polaris today.
-- Add native PCIe Resizable BAR (ReBAR) handling instead of depending on macOS to resize the aperture. This particular RX 580 reports BAR0 at 256 MB and advertises 256 MB through 8 GB in the [Linux PCI capability dump](docs/es/hoja-de-ruta.md). The firmware/host bridge, address space and driver must all allow a safe resize; it has **not** been implemented or validated in PolarisPro. There is no demonstrated speedup.
+- Add native PCIe Resizable BAR (ReBAR) handling instead of depending on macOS to resize the aperture. This particular RX 580 reports BAR0 at 256 MB and advertises 256 MB through 8 GB in the [Linux PCI capability dump](docs/en/roadmap.md). The firmware/host bridge, address space and driver must all allow a safe resize; it has **not** been implemented or validated in PolarisPro. There is no demonstrated speedup.
 - Build a SwiftUI desktop companion for setup, diagnostics and safe driver recovery. Explore local GPU-assisted video tools: basic noise reduction, adaptive noise reduction for studio workflows, eye-contact correction and related effects. These are **plans**, not shipped features or measured quality claims.
 
-The broader goal is to make modern GPU-dependent creative and developer workflows feasible on more older Macs, potentially including workflows with Claude, by removing graphics and compute barriers. **PolarisPro has not enabled Claude or Metal 4 on other machines, and has no verified user count or download claim.** Compatibility with Claude apps depends on their own OS, CPU and service requirements as well as this driver.
+The broader goal is to remove graphics and compute barriers on older Macs so more of them can run current creative tools, AI development tools and coding agents. **This is a goal, not demonstrated compatibility across machines:** PolarisPro has no verified user or download count, and each application still has its own OS, CPU and service requirements.
 
-Technical details: [architecture and milestones](docs/es/plan.md), [execution roadmap](docs/es/hoja-de-ruta.md), [GPU probes](research/probes/). For the experimental code, see [`crates/`](crates/), [`kext/`](kext/), [`plugin/`](plugin/) and [`tools/polaris-linux.sh`](tools/polaris-linux.sh). Please keep the macOS GPU owner untouched until the corresponding Linux VFIO tests and recovery procedure pass.
+Technical details: [English documentation](docs/en/README.md), [architecture and milestones](docs/en/plan.md), [execution roadmap](docs/en/roadmap.md), [GPU probes](research/probes/). For the experimental code, see [`crates/`](crates/), [`kext/`](kext/), [`plugin/`](plugin/) and [`tools/polaris-linux.sh`](tools/polaris-linux.sh). Please keep the macOS GPU owner untouched until the corresponding Linux VFIO tests and recovery procedure pass.
 
 ### License and credits
 
-Original PolarisPro code is **[GNU GPL version 3 only](LICENSE.md)** (`GPL-3.0-only`): use, study, modification and redistribution are allowed under its terms. Third-party AMD material retains its MIT/X11 notices; Apple SDKs, firmware and external dependencies retain their own terms. See [NOTICE.md](NOTICE.md). This is independent community work, not affiliated with AMD, Apple or Anthropic.
+Original PolarisPro code is **[GNU GPL version 3 only](LICENSE.md)** (`GPL-3.0-only`): use, study, modification and redistribution are allowed under its terms. Third-party AMD material retains its MIT/X11 notices; Apple SDKs, firmware and external dependencies retain their own terms. See [NOTICE.md](NOTICE.md). This is independent community work, not affiliated with AMD or Apple.
 
 ## Español
 
@@ -56,10 +60,10 @@ Equipo de pruebas: Sapphire Nitro+ RX 580 8 GB (`1002:67df`, rev `e7`), Xeon E5-
 - Agregar manejo nativo de PCIe Resizable BAR (ReBAR) sin depender de que macOS redimensione la apertura. Esta RX 580 muestra BAR0 de 256 MB y anuncia tamaños entre 256 MB y 8 GB en el [volcado PCI de Linux](docs/es/hoja-de-ruta.md). También deben permitirlo el firmware, el puente PCIe, el espacio de direcciones y el driver. PolarisPro **aún no lo implementa ni valida**; no hay mejoras de rendimiento medidas.
 - Crear una aplicación complementaria SwiftUI para instalación, diagnóstico y recuperación segura del driver. Explorar herramientas locales de vídeo asistidas por GPU: supresión de ruido básica, reducción adaptativa para estudio, corrección de contacto visual y otros efectos. Son **planes**, no funciones publicadas ni resultados de calidad medidos.
 
-El objetivo de largo plazo es quitar barreras gráficas y de cómputo para que más Mac antiguos puedan usar flujos creativos y de desarrollo modernos, potencialmente también con Claude. **PolarisPro no ha habilitado Claude ni Metal 4 en otros equipos y no tiene una cifra verificada de usuarios o descargas.** El acceso a aplicaciones de Claude depende además de sus requisitos de sistema operativo, CPU y servicio.
+El objetivo es quitar barreras gráficas y de cómputo en Mac antiguos para que más equipos puedan usar herramientas creativas, de desarrollo con IA y agentes de programación actuales. **Es una meta, no compatibilidad demostrada en otros equipos:** PolarisPro no tiene cifras verificadas de usuarios o descargas; cada aplicación conserva además sus propios requisitos de sistema operativo, CPU y servicios.
 
 Detalles: [arquitectura y fases](docs/es/plan.md), [hoja de ruta](docs/es/hoja-de-ruta.md), [sondas GPU](research/probes/). Código experimental en [`crates/`](crates/), [`kext/`](kext/), [`plugin/`](plugin/) y el [script de Linux](tools/polaris-linux.sh). No reclamar la GPU de pantalla en macOS antes de validar la etapa correspondiente por VFIO y el procedimiento de recuperación.
 
 ### Licencia y créditos
 
-El código original de PolarisPro se publica bajo **[GNU GPL versión 3 únicamente](LICENSE.md)** (`GPL-3.0-only`): se permite usar, estudiar, modificar y redistribuir con sus condiciones. El material de AMD conserva sus avisos MIT/X11; SDK de Apple, firmware y dependencias externas mantienen sus propios términos. Ver [NOTICE.md](NOTICE.md). Es un proyecto comunitario independiente, no afiliado a AMD, Apple ni Anthropic.
+El código original de PolarisPro se publica bajo **[GNU GPL versión 3 únicamente](LICENSE.md)** (`GPL-3.0-only`): se permite usar, estudiar, modificar y redistribuir con sus condiciones. El material de AMD conserva sus avisos MIT/X11; SDK de Apple, firmware y dependencias externas mantienen sus propios términos. Ver [NOTICE.md](NOTICE.md). Es un proyecto comunitario independiente, no afiliado a AMD ni Apple.

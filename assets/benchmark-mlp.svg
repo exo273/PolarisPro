@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 390" role="img" aria-labelledby="title desc">
+  <title id="title">Synthetic PyTorch MPS model speedup on one RX 580</title>
+  <desc id="desc">Against the Apple MPS path on the same RX 580: MLP 1024-4096-4096-1024 training 3.1 times, MLP 2048-8192-8192-2048 training 11.2 times, synthetic Transformer inference 3.7 times, synthetic Transformer training 2.4 times. CNN showed no improvement. Median of three alternating runs; not a replacement-driver benchmark.</desc>
+  <rect width="900" height="390" fill="#fff"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" fill="#192536">
+    <text x="32" y="37" font-size="24" font-weight="700">PyTorch MPS, one RX 580</text>
+    <text x="32" y="60" font-size="14" fill="#3d4b5d">Speedup over Apple's MPS path · lower wall time is better · median of 3 alternating runs</text>
+    <g font-size="13" fill="#536174">
+      <text x="336" y="96">0×</text><text x="456" y="96">3×</text><text x="576" y="96">6×</text><text x="696" y="96">9×</text><text x="811" y="96">12×</text>
+    </g>
+    <g stroke="#d5dce4" stroke-width="1">
+      <path d="M340 105V292 M460 105V292 M580 105V292 M700 105V292 M820 105V292"/>
+    </g>
+    <g font-size="15">
+      <text x="32" y="136">MLP 1024…4096, training</text>
+      <text x="32" y="183">MLP 2048…8192, training</text>
+      <text x="32" y="230">Transformer, inference</text>
+      <text x="32" y="277">Transformer, training</text>
+    </g>
+    <g fill="#176d8c">
+      <rect x="340" y="115" width="124" height="27" rx="3"/>
+      <rect x="340" y="162" width="448" height="27" rx="3"/>
+      <rect x="340" y="209" width="148" height="27" rx="3"/>
+      <rect x="340" y="256" width="96" height="27" rx="3"/>
+    </g>
+    <g font-size="16" font-weight="700" fill="#163b52">
+      <text x="473" y="135">3.1×</text><text x="796" y="182">11.2×</text>
+      <text x="497" y="229">3.7×</text><text x="445" y="276">2.4×</text>
+    </g>
+    <path d="M32 311H868" stroke="#d5dce4"/>
+    <g font-size="13" fill="#465367">
+      <text x="32" y="334">Existing macOS driver + opt-in PolarisPro MPS plugin, not the replacement driver.</text>
+      <text x="32" y="354">CNN: no improvement. Synthetic workloads; PyTorch 2.2.2 x86_64, macOS Tahoe 26.7.3.</text>
+      <text x="32" y="374">Times and methodology: docs/en/pytorch.md · MLP: 394.6→126.4 ms and 2823.8→252.1 ms.</text>
+    </g>
+  </g>
+</svg>

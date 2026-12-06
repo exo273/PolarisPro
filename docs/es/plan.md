@@ -211,46 +211,45 @@ Recomendación técnica provisional: comparar A, B y C por compatibilidad y cost
 
 Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo con las fases 2-6 (kernel), y las dos mitades se juntan en la fase 7.
 
-### Fase 0 — Herramientas (en curso)
-- **Hecho:** `crates/polaris-pro-core` (`no_std`, sin `alloc`): contratos para MMIO, DMA, reloj, interrupciones y logs; ventana de registros alineada y acotada, probada con adaptador en memoria. El workspace conserva `polaris-mps` como crate separado. `cargo test -p polaris-pro-core` pasa en el host; esto **no** prueba un kext ni acceso a la GPU.
+### Fase 0 — Herramientas (criterio de carga cumplido)
+- **Hecho:** `crates/polaris-pro-core` (`no_std`, sin `alloc`): contratos para MMIO, DMA, reloj, interrupciones y logs; ventana de registros alineada y acotada, probada con adaptador en memoria. El workspace conserva `polaris-mps` como crate separado. Las pruebas del crate pasan en el host; esto por sí solo no prueba acceso a la GPU.
 - **Hecho:** Rust nightly con `rust-src` instalado para ensayar `-Z build-std=core` cuando exista un target de kernel comprobado. El compilador x86_64 de Apple advierte que desactivar SSE2 con `-C target-feature=-sse2` rompe el ABI: no tratar ese flag como solución ni enlazar código de kernel hasta resolverlo con un target/ABI validado y desensamblado.
-- **Hecho, enlace preliminar:** `kext/lab-probe/build.sh` enlaza un símbolo Rust con una clase `IOService` sin personalidad IOKit y genera un `KEXTBUNDLE x86_64` con `_kmod_info`. `kmutil libraries` localiza iokit/libkern en el BootKC de Tahoe. No está firmado ni cargado; `start` no se ejecuta sin proveedor.
-- **Siguiente:** verificar la ruta ABI y las instrucciones en código Rust no trivial y darle a la sonda una vía segura para ejecutar `start` en kernel sin reclamar la GPU. Preparar firma y recuperación antes de probar carga.
-- Más adelante: `polaris-vfio`, `polaris-kext`, `polaris-mtl`, `regs-gen`; no crear crates vacíos para dar una falsa impresión de avance.
-- **Criterio pendiente:** el kext carga y descarga en Tahoe sin panic, con pruebas y logs reales. La fase 0 no está completa.
+- **Hecho, enlace preliminar:** `kext/lab-probe/build.sh` enlaza un símbolo Rust con una clase `IOService` sin personalidad IOKit y genera un `KEXTBUNDLE x86_64` con `_kmod_info`. `kmutil libraries` localiza iokit/libkern en el BootKC de Tahoe. Esta sonda de enlace no reclama ni prueba la GPU.
+- **Hecho, kext de laboratorio:** `PolarisProLabLoad` ejecutó la autoprueba ABI/Rust en el kernel y se descargó sin reclamar la GPU de pantalla ([fase 0](fase-0.md)). La revisión ABI para los caminos futuros y el procedimiento de recuperación siguen abiertos.
+- **Siguiente:** verificar la ruta ABI y las instrucciones en código Rust no trivial, además de cerrar la recuperación antes de reclamar la GPU.
+- Crates existentes: `polaris-vfio` se desarrolla dentro de `polaris-linux`; `regs-gen` genera módulos de registros. `polaris-kext` y `polaris-mtl` son objetivos futuros, no dar una falsa impresión de avance con crates vacíos.
+- **Criterio de carga cumplido:** el kext de laboratorio ejecutó Rust y se descargó sin panic en Tahoe. Esto no valida un driver de GPU ni cierra la revisión de ABI y rollback.
 
-### Fase 1 — Plugin Metal 3/4 con backend falso (2-4 semanas)
-- Plugin esqueleto en `/Library/GPUBundles` con `featureProfile` `0x2712` y el hook que añade 5002.
-- Objetos MTL4 sobre memoria de CPU, para ver qué acepta Metal.framework y qué llamadas hace.
-- Volcar con lldb cómo `MPSCore` descubre el plugin MPS de un driver (`GFX10_MPSPlugin` en Navi), para registrar uno propio (ver §2b).
-- **Criterio:** una app de prueba ve `supportsFamily(.metal3)` y `(.metal4)` en true y crea con nuestras clases la cola, el allocator, el command buffer, la argument table y el compiler de MTL4.
+### Fase 1 — Plugin Metal 3/4 con backend falso
+- Implementar y probar en macOS el plugin de Metal 3/4 más allá de los experimentos en proceso; los objetos MTL4 con backend falso pasaron las pruebas de [fase 1](fase-1.md), no hay implementación Metal 4 sobre la GPU.
+- **Hecho:** pruebas de objetos MTL4 sobre memoria de CPU y descubrimiento de plugin MPS ([fase 1](fase-1.md)); no prueban ejecución de Metal 4 en la RX 580.
+- **Criterio de laboratorio cumplido:** la app de prueba ve `supportsFamily(.metal3)` y `(.metal4)` y crea con clases falsas la cola, el allocator, el command buffer, la argument table y el compiler. Queda pendiente sustituir el backend falso por uno real.
 
-### Fase 2 — Registros y VBIOS (1-2 semanas)
-- Generar módulos Rust desde `asic_reg/{gca/gfx_8_0,gmc/gmc_8_1,smu/smu_7_1_3,dce/dce_11_2,oss/oss_3_0}`. Parser de AtomBIOS en Rust.
-- **Criterio:** se leen de la ROM real las mismas tablas PowerPlay, VRAM y conectores que muestra Linux.
+### Fase 2 — Registros y VBIOS
+- **Hecho:** módulos Rust de registros generados desde `asic_reg/{gca/gfx_8_0,gmc/gmc_8_1,smu/smu_7_1_3,dce/dce_11_2,oss/oss_3_0}` y parser AtomBIOS contrastado con la ROM real ([fase 2](fase-2.md)).
+- **Criterio cumplido:** el parser lee las mismas tablas PowerPlay, VRAM y conectores que Linux.
 
-### Fase 3 — Encendido de la GPU (4-8 semanas; primero en VFIO)
-- Reset → AtomBIOS → GMC 8.1 → IH → SMU (`polaris10_k_smc.bin`) → CP GFX8 → SDMA3.
-- **Criterio:** `WRITE_DATA` + fence por GFX y por SDMA, con interrupción. Primero en VFIO, luego en el kext.
+### Fase 3 — Encendido de la GPU (primero en VFIO)
+- **Hecho en Linux VFIO:** Reset → AtomBIOS → GMC 8.1 → IH → SMU (`polaris10_k_smc.bin`) → CP GFX8 → SDMA3 ([fase 3](fase-3.md)).
+- **Criterio de hardware cumplido:** `WRITE_DATA` + fence por GFX y por SDMA, con interrupción. Falta portar el camino al kext de macOS; el cierre de fase corresponde a la prueba VFIO, no a un driver macOS funcional.
 
-### Fase 4 — PowerPlay (3-6 semanas)
-- DPM de sclk/mclk desde la tabla del VBIOS, ventilador y temperatura.
-- **Criterio:** cambiar de estado a voluntad, sin cuelgues tras una carga sostenida de
-  shaders GFX (10 min con todos los niveles de DPM; antes, 1 h).
-- **Cerrada** en `20261205-001519` (ver [fase 4](fase-4.md)).
+### Fase 4 — PowerPlay
+- **Alcance:** DPM de sclk/mclk desde la tabla del VBIOS, ventilador y temperatura.
+- **Criterio cumplido en VFIO:** cambiar de estado a voluntad, sin cuelgues tras una carga sostenida de shaders GFX de 10 min con todos los niveles de DPM.
+- **Cerrada** en `20261205-001519` (ver [fase 4](fase-4.md)); todavía no se ejecuta este control desde un kext macOS.
 
-### Fase 5 — Memoria, VM por proceso y sparse (4-8 semanas)
-- Gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
-- **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA → una página host pasaron en la RX 580 (`20261206-011555`); gestor `no_std` de buffers VRAM probado en CPU. Faltan buffers reales, remapeo sparse y el resto del criterio.
+### Fase 5 — Memoria, VM por proceso y sparse
+- **Alcance:** gestor de buffers, VM por proceso y mapeo sparse de 64 KiB. `IOUserClient` con ABI tipo amdgpu.
+- **En curso:** [fase 5](fase-5.md): VMID1 e IB SDMA escribieron una página host en la RX 580 (`20261206-011555`); gestor `no_std` de buffers VRAM probado en CPU. Faltan buffers reales, remapeo sparse y el resto del criterio.
 - **Criterio:** un buffer se rellena por SDMA y se lee desde espacio de usuario; se mapean y desmapean páginas sparse en caliente.
 - **Previsto para el driver macOS:** soporte nativo de PCIe Resizable BAR. La RX 580 de pruebas anuncia 256 MB a 8 GB para BAR0 (capacidad PCIe 0x200 en el volcado de Linux), pero se mantiene en 256 MB. Todavía no hay código de redimensionamiento ni prueba del puente PCIe de esta máquina; debe haber fallback a la apertura original y recuperación segura.
 - **Herramientas previstas:** aplicación SwiftUI de instalación, diagnóstico y recuperación; supresión de ruido básica, reducción adaptativa de ruido para estudio y corrección de contacto visual con GPU local. Son propuestas, no funciones implementadas ni medidas.
 
-### Fase 6 — RADV en macOS (8-16 semanas)
-- RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos.
+### Fase 6 — RADV en macOS
+- **Alcance:** RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos. No iniciado.
 - **Criterio:** `vulkaninfo` muestra la RX 580 con `VK_KHR_ray_query`, `descriptorBuffer` y `sparseBinding`, y pasan los dEQP-VK de compute, copias, descriptor buffer y ray query.
 
-### Fase 7 — Plugin real hasta Metal 3 (meses)
+### Fase 7 — Plugin real hasta Metal 3
 1. Render, compute, blit, IOSurface y traductor.
 2. Argument buffers tier 2, residency sets, heaps, IO command queue.
 3. Ray tracing sobre ray query emulado.
@@ -259,13 +258,13 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 6. Atomics float por CAS.
 - **Criterio Metal 3:** las sondas de mesh, RT, function pointers, argument buffers, MetalFX e IO queue pasan **con resultados correctos** (no solo con la etiqueta) y `MTLCompilerService` no se cae.
 
-### Fase 8 — Metal 4 (meses)
-- Cola, allocator y command buffer MTL4 sobre command pools y semáforos timeline; barriers explícitos; argument tables sobre descriptor buffers; `MTL4Compiler` asíncrono con pipeline datasets; counter heaps; placement sparse; `MTLTensor` y eventos para el encoder de ML (que corre sobre MPSGraph); TensorOps y MSL 4 en el traductor.
+### Fase 8 — Metal 4
+- **Alcance:** cola, allocator y command buffer MTL4 sobre command pools y semáforos timeline; barriers explícitos; argument tables sobre descriptor buffers; `MTL4Compiler` asíncrono con pipeline datasets; counter heaps; placement sparse; `MTLTensor` y eventos para el encoder de ML (que corre sobre MPSGraph); TensorOps y MSL 4 en el traductor.
 - Plugin MPS para Polaris con GEMM de Tensile gfx803 y convoluciones de MIOpen como código objeto gfx803 (§2b).
 - **Criterio Metal 4:** los samples de Metal 4 de Apple (WWDC25 "Discover Metal 4") corren con salida correcta.
 
 ### Fase 9 — Pantalla y escritorio
-- `PolarisFB` (DCE 11.2) + `PolarisAccel`; excluir `IONDRVSupport` como hace NullMoth.
+- **Alcance:** `PolarisFB` (DCE 11.2) + `PolarisAccel`; excluir `IONDRVSupport` como hace NullMoth.
 - **Criterio:** WindowServer compone por GPU a 1920×1080 a 60 Hz en la LE22H160.
 
 ### Fase 10 — Sleep/wake, UVD/VCE → VideoToolbox, multi-monitor.
