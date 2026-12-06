@@ -21,6 +21,7 @@
 //! microcódigos, y sin DPM la tarjeta queda en el nivel de arranque.
 
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use polaris_atombios::atom::Card;
 use polaris_regs::smu_7_1_3::{fields as f, ix, mm as smu_mm};
@@ -209,23 +210,26 @@ fn smc_field_write(c: &mut dyn Card, addr: u32, field: polaris_regs::Field, v: u
     smc_write(c, addr, field.set(old, v));
 }
 
-/// Espera hasta `timeout_us` a que `cond` se cumpla. Devuelve los µs esperados.
+/// Espera hasta `timeout_us` de reloj a que `cond` se cumpla. Devuelve los µs
+/// esperados. El plazo no depende del coste de `cond`: una lectura MMIO lenta no
+/// puede estirar el límite como cuando se contaban iteraciones.
 pub fn wait_for(
     c: &mut dyn Card,
     timeout_us: u32,
     mut cond: impl FnMut(&mut dyn Card) -> bool,
 ) -> Option<u32> {
     const STEP: u32 = 10;
-    let mut waited = 0;
+    let start = Instant::now();
+    let limit = Duration::from_micros(u64::from(timeout_us));
+    let elapsed_us = || u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
     loop {
         if cond(c) {
-            return Some(waited);
+            return Some(elapsed_us());
         }
-        if waited >= timeout_us {
+        if start.elapsed() >= limit {
             return None;
         }
         c.delay_us(STEP);
-        waited += STEP;
     }
 }
 

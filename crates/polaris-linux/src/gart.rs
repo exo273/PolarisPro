@@ -141,10 +141,8 @@ pub fn enable(c: &mut dyn Card, g: &GartLayout) -> Result<(), GartError> {
 /// Apaga VM_CONTEXT0 e invalida la TLB: hay que llamarlo antes de desmapear de la
 /// IOMMU la página a la que apunta la PTE.
 pub fn disable(c: &mut dyn Card) {
-    let ctrl = c.reg_read(m::VM_CONTEXT0_CNTL);
-    c.reg_write(
-        m::VM_CONTEXT0_CNTL,
-        f::VM_CONTEXT0_CNTL::ENABLE_CONTEXT.set(ctrl, 0),
-    );
+    // Sólo escrituras: si un motor dejó la GPU en mal estado, una lectura MMIO
+    // de read-modify-write podría no completarse y bloquear la corrida.
+    c.reg_write(m::VM_CONTEXT0_CNTL, 0);
     c.reg_write(m::VM_INVALIDATE_REQUEST, 1);
 }

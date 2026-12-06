@@ -681,7 +681,22 @@ fn gfx_stages<M: Mmio>(
         loop_diag_stage(vfio, &mut card, text, &mut summary, &save);
     }
     if std::env::var("POLARIS_VMID1").ok().as_deref() == Some("1") {
-        vmid1_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+        // F/G restaura PCI COMMAND antes de L. P usa GART y una página VFIO:
+        // sin Bus Master el SDMA consume el anillo pero no escribe en host.
+        paso("P: habilitar bus master para VMID1 y fence por GART");
+        match vfio.set_bus_master(true) {
+            Ok(old) => {
+                vmid1_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                if old & 4 == 0 {
+                    let _ = vfio.set_bus_master(false);
+                }
+                paso("P: restaurar bus master");
+            }
+            Err(e) => {
+                summary.push(format!("gfx-P: FALLA (habilitar bus master: {e})"));
+                save(text, &summary);
+            }
+        }
     }
     paso("GFX: fin");
     summary
@@ -728,6 +743,13 @@ fn vmid1_stage(
         let vm = Vm::with_tables(1, fb + VM_TABLE_VRAM, fb + VM_TABLE_VRAM + PD_BYTES, VA, 1)
             .map_err(|e| format!("layout: {e:?}"))?;
         let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        // El fence del anillo (VMID0) va a una palabra distinta de la misma
+        // página host por GART. K ya validó ese camino; P lo usa sólo para no
+        // depender de leer VRAM tras un posible fallo de VMID1.
+        let gart = polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, iova)
+            .map_err(|e| format!("layout GART del fence: {e:?}"))?;
+        paso("P: GART VMID0 para fence visible en host");
+        polaris_linux::gart::enable(card, &gart).map_err(|e| format!("GART para fence: {e:?}"))?;
         paso("P: publicar SDMA con VMID1 y esperar fence + escritura");
         let result = vm_context::probe_sdma(
             card,
@@ -735,15 +757,28 @@ fn vmid1_stage(
             &vm,
             fb + VM_SCRATCH_VRAM,
             &host,
+            gart.gpu_page + 8,
             text,
             &mut |s| paso(s),
         );
+        paso("P: probe_sdma retornó");
         // `probe_sdma` deshabilita SDMA y VMID1 antes de que `host` se desmapee.
-        result?;
-        Ok(format!(
-            "VMID1 IB SDMA: VA {VA:#x} -> IOVA {iova:#x}, host {:#x}",
-            host.read32(0)
-        ))
+        // GART VMID0 sigue activa hasta que el fence ya no pueda escribir.
+        polaris_linux::gart::disable(card);
+        paso("P: GART VMID0 deshabilitado");
+        match result {
+            Ok(()) => Ok(format!(
+                "VMID1 IB SDMA: VA {VA:#x} -> IOVA {iova:#x}, host {:#x}",
+                host.read32(0)
+            )),
+            Err(e) => {
+                // No desmapear tras un fallo de VM: VFIO_IOMMU_UNMAP_DMA puede
+                // quedar esperando una invalidación DMAR y dejar la corrida sin
+                // resumen. El kernel limpia la asignación al cerrar VFIO.
+                std::mem::forget(host);
+                Err(e)
+            }
+        }
     })();
     summary.pop();
     summary.push(match result {
