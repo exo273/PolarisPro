@@ -692,6 +692,7 @@ fn gfx_stages<M: Mmio>(
         || std::env::var("POLARIS_KCQ").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_TLB").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_FALLOS").ok().as_deref() == Some("1")
     {
         // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
@@ -733,6 +734,11 @@ fn gfx_stages<M: Mmio>(
                         &save,
                     );
                 }
+                // X va al final: provoca fallos de VM a propósito y no debe
+                // contaminar etapas ya demostradas.
+                if std::env::var("POLARIS_FALLOS").ok().as_deref() == Some("1") {
+                    fault_stage(vfio, &mut card, memsize, text, &mut summary, &save);
+                }
                 if old & 4 == 0 {
                     let _ = vfio.set_bus_master(false);
                 }
@@ -758,6 +764,9 @@ fn gfx_stages<M: Mmio>(
                 }
                 if std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1") {
                     summary.push("gfx-W: SALTADO (sin bus master)".into());
+                }
+                if std::env::var("POLARIS_FALLOS").ok().as_deref() == Some("1") {
+                    summary.push("gfx-X: SALTADO (sin bus master)".into());
                 }
                 save(text, &summary);
             }
@@ -1226,6 +1235,125 @@ fn tlb_stage(
         Err(error) => {
             let _ = writeln!(text, "V: {error}");
             summary.push(format!("gfx-V: FALLA ({error})"));
+        }
+    }
+    save(text, summary);
+}
+
+/// Etapa X: fallo de página no residente y de protección bajo VMID3, con IV en
+/// el IH, limpieza del registro, residencia + invalidación y reenvío.
+fn fault_stage(
+    vfio: &VfioDevice,
+    card: &mut dyn Card,
+    memsize: u64,
+    text: &mut String,
+    summary: &mut Vec<String>,
+    save: &dyn Fn(&str, &[String]),
+) {
+    use polaris_pro_core::vm::{Vm, PD_BYTES};
+    // IOVAs propios: W usa 0x4100_0000..+6 páginas.
+    const HOST: u64 = 0x4120_0000;
+    const FENCE: u64 = 0x4121_0000;
+    const IH: u64 = 0x4130_0000;
+    const VM_TABLE_VRAM: u64 = 0x1100_0000;
+    const VM_SCRATCH_VRAM: u64 = 0x1105_0000;
+    const VA: u64 = 0x1_0000_0000;
+    if !summary.iter().any(|l| l.starts_with("gfx-P: OK")) {
+        summary.push("gfx-X: SALTADO (P no pasó)".into());
+        save(text, summary);
+        return;
+    }
+    if memsize < VM_SCRATCH_VRAM + 2 * 4096 {
+        summary.push("gfx-X: FALLA (VRAM insuficiente)".into());
+        save(text, summary);
+        return;
+    }
+    paso("X: fallos de VM y recuperación (EMPEZADA)");
+    summary.push(
+        "gfx-X: EMPEZADA (no residente -> dummy + IV, recuperar; escritura a RO)".into(),
+    );
+    save(text, summary);
+    let _ = writeln!(
+        text,
+        "\n== X: fallos de VM (página no residente y protección) y recuperación"
+    );
+    let result = (|| -> Result<polaris_linux::faults::FaultReport, String> {
+        let fb = smu_load::vram_mc_base(card);
+        let vm = Vm::with_tables(3, fb + VM_TABLE_VRAM, fb + VM_TABLE_VRAM + PD_BYTES, VA, 1)
+            .map_err(|e| format!("layout: {e:?}"))?;
+        let host = vfio
+            .map_dma(HOST, 2 * 4096)
+            .map_err(|e| format!("MAP_DMA {HOST:#x}: {e}"))?;
+        let fence = match vfio.map_dma(FENCE, 4096) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(host);
+                return Err(format!("MAP_DMA fence {FENCE:#x}: {e}"));
+            }
+        };
+        let ih = match vfio.map_dma(IH, rings::IH_HOST_BYTES as usize) {
+            Ok(i) => i,
+            Err(e) => {
+                drop(host);
+                drop(fence);
+                return Err(format!("MAP_DMA IH {IH:#x}: {e}"));
+            }
+        };
+        let gart = polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, fb, FENCE)
+            .map_err(|e| format!("GART: {e:?}"))?;
+        paso("X: habilitar GART para los fences");
+        polaris_linux::gart::enable(card, &gart).map_err(|e| format!("GART: {e:?}"))?;
+        let layout = RingLayout::new(GFX_RINGS_VRAM, fb);
+        let result = polaris_linux::faults::probe_fault_recovery(
+            card,
+            &layout,
+            &vm,
+            fb + VM_SCRATCH_VRAM,
+            &host,
+            &ih,
+            gart.gpu_page,
+            &fence,
+            &mut |s| paso(s),
+        );
+        paso("X: probe_fault_recovery retornó; apagar GART");
+        polaris_linux::gart::disable(card);
+        match result {
+            Ok(report) => {
+                drop(host);
+                drop(fence);
+                drop(ih);
+                Ok(report)
+            }
+            Err(error) => {
+                // Tras un fallo de VM/fence VFIO libera las páginas al cerrar.
+                std::mem::forget(host);
+                std::mem::forget(fence);
+                std::mem::forget(ih);
+                Err(error)
+            }
+        }
+    })();
+    summary.pop();
+    match result {
+        Ok(r) => {
+            let _ = writeln!(text, "X: {r:x?}");
+            summary.push(format!(
+                "gfx-X: OK (no residente VMID{} página {:#x} PROT {:#x} IV {:#x} -> recuperada {:#x}; RO página {:#x} PROT {:#x} IV {:#x}; cliente {}; STATUS final {:#x})",
+                r.not_present.vmid,
+                r.not_present.page,
+                r.not_present.protections,
+                r.not_present_iv.unwrap_or(0),
+                r.recovered,
+                r.protection.page,
+                r.protection.protections,
+                r.protection_iv.unwrap_or(0),
+                r.not_present.block(),
+                r.final_status
+            ));
+        }
+        Err(error) => {
+            let _ = writeln!(text, "X: {error}");
+            summary.push(format!("gfx-X: FALLA ({error})"));
         }
     }
     save(text, summary);
@@ -2651,6 +2779,9 @@ fn run(
         "POLARIS_AISLAMIENTO",
         "POLARIS_VMID_SWEEP",
         "POLARIS_KCQ",
+        "POLARIS_KCQ2",
+        "POLARIS_TLB",
+        "POLARIS_FALLOS",
     ]
     .iter()
     .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
@@ -2811,6 +2942,11 @@ fn run(
             }
             if std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1")
                 && !lines.iter().any(|line| line.starts_with("gfx-W: OK"))
+            {
+                ok = false;
+            }
+            if std::env::var("POLARIS_FALLOS").ok().as_deref() == Some("1")
+                && !lines.iter().any(|line| line.starts_with("gfx-X: OK"))
             {
                 ok = false;
             }

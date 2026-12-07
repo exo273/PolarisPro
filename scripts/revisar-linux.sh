@@ -154,6 +154,15 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
       grep -q '^gfx-P: OK' "$r" || { echo '!! se pidió --kcq y el control P (VMID1) no pasó'; fallas=$((fallas + 1)); }
       grep -q '^gfx-U: OK (KCQ VMID8 vía runlist MEC:' "$r" || { echo '!! se pidió --kcq y U no pasó'; fallas=$((fallas + 1)); }
     fi
+    if grep -q '^kcq2: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-W: OK' "$r" || { echo '!! se pidió --kcq2 y W no pasó'; fallas=$((fallas + 1)); }
+    fi
+    if grep -q '^tlb: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-V: OK' "$r" || { echo '!! se pidió --tlb y V no pasó'; fallas=$((fallas + 1)); }
+    fi
+    if grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-X: OK' "$r" || { echo '!! se pidió --fallos y X no pasó'; fallas=$((fallas + 1)); }
+    fi
   fi
   echo
 done
@@ -164,7 +173,10 @@ if { grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^fase5: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^aislamiento: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^sweep: 1$' "$dir/sistema.txt" 2>/dev/null ||
-  grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
+  grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^kcq2: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^tlb: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
   [ "$resumenes_gfx" -eq 0 ]; then
   echo '!! se pidió VMID1/fase 5/aislamiento/sweep/KCQ pero post-real quedó sin gfx-resumen.txt'
   fallas=$((fallas + 1))
