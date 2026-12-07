@@ -695,6 +695,7 @@ fn gfx_stages<M: Mmio>(
         || std::env::var("POLARIS_KCQ2").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_TLB").ok().as_deref() == Some("1")
         || std::env::var("POLARIS_FALLOS").ok().as_deref() == Some("1")
+        || std::env::var("POLARIS_RECUPERAR_KCQ").ok().as_deref() == Some("1")
     {
         // F/G restaura PCI COMMAND antes de L. P/Q/R/S usan GART y páginas VFIO:
         // sin Bus Master el SDMA consume el anillo pero no escribe en host.
@@ -720,6 +721,7 @@ fn gfx_stages<M: Mmio>(
                         &mut card,
                         memsize,
                         ucode_status,
+                        false,
                         text,
                         &mut summary,
                         &save,
@@ -731,6 +733,18 @@ fn gfx_stages<M: Mmio>(
                         &mut card,
                         memsize,
                         ucode_status,
+                        text,
+                        &mut summary,
+                        &save,
+                    );
+                }
+                if std::env::var("POLARIS_RECUPERAR_KCQ").ok().as_deref() == Some("1") {
+                    kcq_stage(
+                        vfio,
+                        &mut card,
+                        memsize,
+                        ucode_status,
+                        true,
                         text,
                         &mut summary,
                         &save,
@@ -1475,6 +1489,8 @@ fn sweep_stage(
 }
 
 const KCQ_OK_PREFIX: &str = "gfx-U: OK (KCQ VMID8 vía runlist MEC:";
+/// ZK descartó la cola; pasa solo si después el reset del bus y el arranque salen bien.
+const KCQ_PENDING: &str = "gfx-ZK: PENDIENTE (falta el reset del bus;";
 
 fn kcq_succeeded(lines: &[String]) -> bool {
     lines.iter().any(|line| line.starts_with(KCQ_OK_PREFIX))
@@ -1496,15 +1512,21 @@ fn missing_kcq_control(
 /// Etapa U: cola de cómputo de usuario registrada en HWS por la KIQ de J.
 /// GFX8 asigna VMID8 a KFD; ring/EOP/WB salen por VA del proceso. El IB MES y
 /// el MQD usan direcciones GART/VMID0 como en KFD, con respaldo en páginas host.
+#[allow(clippy::too_many_arguments)]
 fn kcq_stage(
     vfio: &VfioDevice,
     card: &mut dyn Card,
     memsize: u64,
     ucode_status: u32,
+    recover: bool,
     text: &mut String,
     summary: &mut Vec<String>,
     save: &dyn Fn(&str, &[String]),
 ) {
+    // ZK (recover): la misma cola, colgada en una puerta y descartada con
+    // reset_queues. Las páginas host quedan mapeadas: el resultado espera al
+    // reset del bus (KCQ_PENDING), que demuestra que la GPU ya no puede hacer DMA.
+    let tag = if recover { "gfx-ZK" } else { "gfx-U" };
     const TABLES: u64 = 0x1240_0000;
     const IOVA: u64 = 0x4081_0000;
     let phase5 = std::env::var("POLARIS_FASE5").ok().as_deref() == Some("1");
@@ -1514,17 +1536,22 @@ fn kcq_stage(
     // el único registro que sobrevive a la decisión fault vs estancamiento EOP_FLUSH.
     let pre_fault = std::env::var("POLARIS_PRE_FAULT").ok().as_deref() == Some("1");
     if let Some(control) = missing_kcq_control(summary, phase5, isolation, sweep) {
-        summary.push(format!("gfx-U: SALTADO (control {control} no pasó)"));
+        summary.push(format!("{tag}: SALTADO (control {control} no pasó)"));
         save(text, summary);
         return;
     }
     if memsize < TABLES + kcq::REGION_BYTES {
-        summary.push("gfx-U: FALLA (VRAM insuficiente para la KCQ)".into());
+        summary.push(format!("{tag}: FALLA (VRAM insuficiente para la KCQ)"));
         save(text, summary);
         return;
     }
-    paso("U: cola KCQ de usuario con VMID8 y runlist MEC (EMPEZADA)");
-    summary.push("gfx-U: EMPEZADA (KCQ HWS con VMID8, fence en host)".into());
+    if recover {
+        paso("ZK: KCQ colgada y reset_queues (EMPEZADA)");
+        summary.push("gfx-ZK: EMPEZADA (KCQ en WAIT_REG_MEM, reset_queues por la KIQ)".into());
+    } else {
+        paso("U: cola KCQ de usuario con VMID8 y runlist MEC (EMPEZADA)");
+        summary.push("gfx-U: EMPEZADA (KCQ HWS con VMID8, fence en host)".into());
+    }
     save(text, summary);
     let _ = writeln!(
         text,
@@ -1634,6 +1661,20 @@ fn kcq_stage(
                     let _ = writeln!(runlist_log.borrow_mut(), "U runlist unmap: {unmap:?}");
                     Ok(())
                 };
+            let mut reset_queue =
+                |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, _sh: [u32; 4]| {
+                    let reset = compute::kiq_reset_queues(
+                        card,
+                        Some(bell),
+                        &compute_layout,
+                        ucode_status,
+                        request.process.pasid,
+                        &mut |s| paso(s),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    let _ = writeln!(runlist_log.borrow_mut(), "ZK reset_queues: {reset:?}");
+                    Ok(())
+                };
             let report = kcq::probe_kcq(
                 card,
                 Some(&mut bell),
@@ -1643,7 +1684,11 @@ fn kcq_stage(
                 ucode_status,
                 Some(&mut map_queue),
                 Some(&mut unmap_queue),
-                None,
+                if recover {
+                    Some(&mut reset_queue)
+                } else {
+                    None
+                },
                 pre_fault,
                 &mut |s| paso(s),
             );
@@ -1712,17 +1757,39 @@ fn kcq_stage(
         paso("U: apagar GART antes de liberar las páginas del runlist");
         polaris_linux::gart::disable(card);
         match operation {
-            Ok(report) => {
+            Ok(report) if !recover => {
                 drop(host);
                 Ok(report)
             }
-            Err(e) => {
+            other => {
+                // Sin desmapear: tras un timeout o un descarte, solo el reset
+                // del bus demuestra que la GPU ya no escribe en estas páginas.
                 std::mem::forget(host);
-                Err(e)
+                other
             }
         }
     })();
     summary.pop();
+    if recover {
+        match result {
+            Ok(report) => {
+                let _ = writeln!(text, "ZK: {report:?}");
+                let h = report.hang.expect("ZK siempre informa el cuelgue");
+                summary.push(format!(
+                    "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; reset_queues {} us; puerta abierta {} ms sin avance)",
+                    report.proof,
+                    h.reset_us,
+                    kcq::OPEN_GATE_US / 1000
+                ));
+            }
+            Err(e) => {
+                let _ = writeln!(text, "ZK: {e}");
+                summary.push(format!("gfx-ZK: FALLA ({e})"));
+            }
+        }
+        save(text, summary);
+        return;
+    }
     match result {
         Ok(report) => {
             let _ = writeln!(text, "U: {report:?}");
@@ -2787,6 +2854,7 @@ fn run(
         "POLARIS_FALLOS",
         "POLARIS_RECUPERAR",
         "POLARIS_RECUPERAR_CP",
+        "POLARIS_RECUPERAR_KCQ",
     ]
     .iter()
     .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
@@ -2998,7 +3066,7 @@ fn run(
                 }
             }
             if std::env::var("POLARIS_RECUPERAR_CP").ok().as_deref() == Some("1") {
-                let mut lines = lines;
+                let mut lines = lines.clone();
                 let mut text = String::new();
                 cp_recovery_stage(
                     &RecoveryCtx {
@@ -3019,6 +3087,31 @@ fn run(
                 write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
                 write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
                 if !lines.iter().any(|l| l.starts_with("gfx-Z: OK")) {
+                    ok = false;
+                }
+            }
+            if std::env::var("POLARIS_RECUPERAR_KCQ").ok().as_deref() == Some("1") {
+                let mut lines = lines;
+                let mut text = String::new();
+                kcq_bus_stage(
+                    &RecoveryCtx {
+                        vfio: &vfio,
+                        dev,
+                        image: &image,
+                        expected,
+                        mc_dir,
+                        fw_dir: dir,
+                        out,
+                    },
+                    &mut text,
+                    &mut lines,
+                );
+                let resumen = lines.join("\n") + "\n";
+                print!("{text}");
+                let _ = writeln!(gfx_text, "{text}");
+                write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
+                write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+                if !lines.iter().any(|l| l.starts_with("gfx-ZK: OK")) {
                     ok = false;
                 }
             }
@@ -3293,6 +3386,52 @@ fn cp_recovery_stage(ctx: &RecoveryCtx<'_>, text: &mut String, summary: &mut Vec
     save(text, summary);
 }
 
+/// ZK, segunda mitad: el reset del bus con las páginas host de la KCQ aún
+/// mapeadas y el arranque completo. Corre siempre que ZK empezó (si el descarte
+/// falló es el escalón siguiente, como `kfd_hws_hang`).
+fn kcq_bus_stage(ctx: &RecoveryCtx<'_>, text: &mut String, summary: &mut Vec<String>) {
+    let Some(at) = summary.iter().position(|l| l.starts_with("gfx-ZK:")) else {
+        summary.push("gfx-ZK: FALLA (la etapa no corrió: ¿bus master o J?)".into());
+        return;
+    };
+    let stage = summary.remove(at);
+    if stage.starts_with("gfx-ZK: SALTADO") {
+        summary.push(stage);
+        return;
+    }
+    let bar5 = match ctx.vfio.map_bar5() {
+        Ok(b) => b,
+        Err(e) => {
+            summary.push(format!("gfx-ZK: FALLA (BAR5: {e}; {stage})"));
+            return;
+        }
+    };
+    let window = RegisterWindow::new(&bar5, bar5.len() as u32);
+    paso("ZK: reset del bus con las páginas host aún mapeadas");
+    let _ = writeln!(text, "\n== ZK: reset del bus tras la KCQ ({stage})");
+    let t = std::time::Instant::now();
+    let bus = full_reset_and_bring_up(ctx, &window, bar5.len() as u32, text);
+    let ms = t.elapsed().as_millis();
+    summary.push(kcq_recovery_line(&stage, bus, ms));
+}
+
+/// ZK pasa solo con el descarte verificado Y el reset del bus con arranque.
+fn kcq_recovery_line(stage: &str, bus: Result<String, String>, ms: u128) -> String {
+    let detail = stage
+        .strip_prefix(KCQ_PENDING)
+        .map(|rest| rest.trim_end_matches(')').trim());
+    match (detail, bus) {
+        (Some(detail), Ok(steps)) => {
+            format!("gfx-ZK: OK (KCQ descartada:{detail}; bus: {steps}, {ms} ms)")
+        }
+        (_, bus) => format!(
+            "gfx-ZK: FALLA ({stage}; bus: {})",
+            bus.map(|s| format!("OK, {s}"))
+                .unwrap_or_else(|e| format!("FALLA: {e}"))
+        ),
+    }
+}
+
 /// Y pasa solo con las dos recuperaciones y un cuelgue real antes del reset del
 /// bus: un Y2 sin cuelgue prueba el arranque, no la recuperación.
 fn recovery_passed(y1_ok: bool, y2_hung: bool, y2_ok: bool) -> bool {
@@ -3519,6 +3658,21 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn kcq_recovery_needs_the_discard_and_the_bus_reset() {
+        let pending = format!("{KCQ_PENDING} marca 0x4b435101; reset_queues 80 us)");
+        let ok = kcq_recovery_line(&pending, Ok("reset 138 ms".into()), 300);
+        assert!(ok.starts_with("gfx-ZK: OK"), "{ok}");
+        assert!(ok.contains("marca 0x4b435101"), "{ok}");
+        // Descarte bien, pero la tarjeta no volvió: FALLA.
+        let no_bus = kcq_recovery_line(&pending, Err("sin POST".into()), 300);
+        assert!(no_bus.starts_with("gfx-ZK: FALLA"), "{no_bus}");
+        // El bus salvó la tarjeta, pero el descarte falló: sigue siendo FALLA.
+        let failed = kcq_recovery_line("gfx-ZK: FALLA (no hubo cuelgue)", Ok("reset".into()), 300);
+        assert!(failed.starts_with("gfx-ZK: FALLA"), "{failed}");
+        assert!(failed.contains("bus: OK"), "{failed}");
+    }
 
     /// BAR con MM_INDEX/MM_INDEX_HI/MM_DATA sobre una VRAM simulada.
     #[derive(Default)]
