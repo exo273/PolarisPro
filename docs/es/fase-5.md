@@ -141,7 +141,13 @@ Un registro que devuelve `0xffffffff` se informa como tarjeta caída. Si Y1 fall
 
 El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. El soft reset descarta el trabajo colgado sin tocar el resto de la GPU, y el reset del bus devuelve la tarjeta entera a un estado utilizable en menos de 0,3 s sin reiniciar la máquina, en Linux con IOMMU. Queda pendiente: soft reset de GFX/CP, colas KCQ colgadas y BACO.
 
-**Para macOS** (sin cambios por ahora): `ioreg` muestra `AppleVTD = 0` (sin IOMMU) y la RX 580 es la única GPU, manejada por `AMDRadeonX4000`. Aunque Y pase, el backend GPU del `IOUserClient` necesita además una segunda GPU para la pantalla o trabajar sin pantalla por SSH.
+**Para macOS:** `ioreg` muestra `AppleVTD = 0` (sin IOMMU) y la RX 580 es la única GPU, manejada por `AMDRadeonX4000`. El plan de diagnóstico es [SSH desde el teléfono](recuperacion-macos.md), sin segunda GPU. SSH no sustituye el aislamiento DMA ni permite reclamar la RX 580.
+
+## Etapa Z — recuperación del CP GFX0 (pendiente de hardware)
+
+`sudo bash polaris-linux.sh --recuperar-cp` prueba por separado un cuelgue del anillo gráfico: `WRITE_DATA` deja una marca, `WAIT_REG_MEM` espera una puerta de VRAM que no cambia y la marca posterior y la fence deben permanecer en cero. El CP debe quedar con RPTR distinto de WPTR. El reset sigue los pulsos de `gfx_v8_0_soft_reset`: `GMCON_DEBUG` (stall/clear), `GRBM_SOFT_RESET` (RLC/GFX/CP/CPF/CPC/CPG) y `SRBM_SOFT_RESET` (GRBM/SEM), con pausas de 100 µs. Tras reprogramar el anillo, exige una fence nueva y que la marca posterior siga en cero. Si falla el soft reset, escala al reset del bus y repite POST, MC, SMU y una fence; el resumen sigue diciendo `gfx-Z: FALLA` porque el reset de motor no quedó demostrado.
+
+Pasa con la GPU falsa (incluye controles negativos de reset ignorado y sondeo que no espera), **no se ha ejecutado en la RX 580**. Corre solo, sin `--fase5-completa`, Y ni KCQ. El desalojo y recuperación de una **KCQ colgada** todavía no están implementados: no se debe probar con la ruta U actual porque desmonta las páginas DMA al salir de un timeout, antes de asegurar que la cola dejó de usarlas. Para esa prueba, conservar los mapeos host hasta que un reset del bus confirme que el dispositivo ya no hace DMA; nunca adivinar un HQD asignado por HWS.
 
 ## Cierre
 
