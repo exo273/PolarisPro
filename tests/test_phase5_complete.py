@@ -14,18 +14,19 @@ class Phase5Complete(unittest.TestCase):
     def test_complete_option_enables_every_stage_and_exports_to_service(self):
         source = LAUNCHER.read_text()
         self.assertIn(
-            "--fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1 ;;",
+            "--fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1; fallos=1 ;;",
             source,
         )
-        for variable in ("POLARIS_VMID_SWEEP", "POLARIS_KCQ"):
+        for variable in ("POLARIS_VMID_SWEEP", "POLARIS_KCQ", "POLARIS_FALLOS"):
             self.assertIn(f'export {variable}=', source)
             self.assertIn(f'--setenv={variable}=', source)
         self.assertIn('echo "sweep: $sweep"', source)
         self.assertIn('echo "kcq: $kcq"', source)
+        self.assertIn('echo "fallos: $fallos"', source)
         self.assertIn('echo "completa: $completa"', source)
 
     def test_new_stages_require_real_vfio_post(self):
-        for option in ("--fase5-completa", "--vmid-sweep", "--kcq"):
+        for option in ("--fase5-completa", "--vmid-sweep", "--kcq", "--fallos"):
             for skip in ("--sin-post", "--sin-vfio"):
                 with self.subTest(option=option, skip=skip):
                     completed = subprocess.run(
@@ -178,6 +179,9 @@ class Phase5Complete(unittest.TestCase):
         for system, required, message in (
             ("sweep: 1\n", "gfx-T: OK\n", "se pidió --vmid-sweep y T no pasó"),
             ("kcq: 1\n", "gfx-U: OK (KCQ VMID8 vía runlist MEC: prueba)\n", "se pidió --kcq y U no pasó"),
+            ("kcq2: 1\n", "gfx-W: OK\n", "se pidió --kcq2 y W no pasó"),
+            ("tlb: 1\n", "gfx-V: OK\n", "se pidió --tlb y V no pasó"),
+            ("fallos: 1\n", "gfx-X: OK\n", "se pidió --fallos y X no pasó"),
         ):
             with self.subTest(system=system), tempfile.TemporaryDirectory() as temporary:
                 result = pathlib.Path(temporary)

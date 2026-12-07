@@ -23,6 +23,7 @@ pub mod compute;
 pub mod dma_layout;
 pub mod doorbell;
 pub mod dpm;
+pub mod faults;
 #[cfg(test)]
 mod fake_gpu;
 pub mod gart;
