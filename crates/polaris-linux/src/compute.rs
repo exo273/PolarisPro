@@ -15,6 +15,9 @@ use polaris_regs::{
 const PAGE: u64 = 4096;
 const RING_DW: usize = 1024;
 const MQD_DW: usize = 0x810 / 4;
+/// `offsetof(struct vi_mqd, queue_doorbell_id0)` (vi_structs.h, dword 240).
+/// Ahí el MEC anota el doorbell de una cola que no respondió al desalojo.
+pub const MQD_QUEUE_DOORBELL_ID0: u64 = 0x3c0;
 const PROOF: u32 = 0x4b49_5121;
 const WAIT_US: u32 = 10_000;
 
@@ -357,8 +360,8 @@ fn kiq_submit(
     v.write32(c, l.kiq_mqd + 0x808, u32::MAX);
     v.write32(c, l.kiq_mqd + 0x80c, u32::MAX);
     // vi_mqd.queue_doorbell_id0/1: el MEC registra aquí una preemption fallida.
-    v.write32(c, l.kiq_mqd + 0x1b8, 0);
-    v.write32(c, l.kiq_mqd + 0x1bc, 0);
+    v.write32(c, l.kiq_mqd + MQD_QUEUE_DOORBELL_ID0, 0);
+    v.write32(c, l.kiq_mqd + MQD_QUEUE_DOORBELL_ID0 + 4, 0);
     for i in 0..RING_DW {
         v.write32(c, l.kiq_ring + i as u64 * 4, gfx::RING_NOP);
     }
@@ -525,7 +528,7 @@ fn kiq_submit(
             // no basta si HIQ.MQD.queue_doorbell_id0 quedó distinto de cero.
             let preempt_doorbell = if submission.removes_queues() {
                 invalidate_hdp(c);
-                v.read32(c, l.kiq_mqd + 0x1b8)
+                v.read32(c, l.kiq_mqd + MQD_QUEUE_DOORBELL_ID0)
             } else {
                 0
             };
