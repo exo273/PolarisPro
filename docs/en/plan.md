@@ -216,7 +216,7 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 
 ### Phase 5 — Memory, per-process VM and sparse (open)
 - Buffer manager, per-process VM, sparse 64 KiB page mapping, `IOUserClient` with amdgpu-like ABI.
-- **Current hardware slice:** real buffers, sparse remapping and VMID1/VMID2 address/data isolation passed on the RX 580 (`20261206-032538`). S checked 131,072 dwords, four fence pairs, 16 preserved VMID2-buffer PTEs and `fault=0`. **Not closed:** T (VMID 1–15) and U (user KCQ) **passed on hardware** (`20261206-212516`, U with the `RELEASE_MEM`+`EOP_FLUSH` fence); the userspace interface, concurrent queues, TLB preservation and fault recovery remain unproven ([phase 5](phase-5.md)).
+- **Current hardware slice:** real buffers, sparse remapping and VMID1/VMID2 address/data isolation passed on the RX 580 (`20261206-032538`). S checked 131,072 dwords, four fence pairs, 16 preserved VMID2-buffer PTEs and `fault=0`. T (VMID 1–15), U (user KCQ), V (VMID2 TLB) and W (two concurrent KCQs) **passed on hardware**; the full batch was green in `20261207-051234`. **Not closed:** the userspace interface and fault recovery remain unproven ([phase 5](phase-5.md)).
 - **Criterion:** userspace reads a buffer filled by SDMA and sparse pages can be mapped/unmapped live.
 - **Proposed macOS driver work:** native PCIe Resizable BAR. The test RX 580 advertises BAR0 sizes 256 MB–8 GB (Linux capability 0x200) but still uses 256 MB. There is no resizing code or bridge test; keep original aperture fallback and safe recovery.
 - **Proposed tools:** SwiftUI installation/diagnostics/recovery app, basic denoising, adaptive studio denoising and local GPU eye-contact correction. These are neither implemented nor benchmarked.
