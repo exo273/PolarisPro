@@ -22,6 +22,13 @@ class CpRecoveryStage(unittest.TestCase):
                                cwd=ROOT, text=True, capture_output=True)
             self.assertEqual(p.returncode, 2, f'{p.stdout[:300]}\n{p.stderr[:300]}')
 
+    def test_recovery_cannot_mix_with_existing_gpu_stages(self):
+        for other in ('--recuperar', '--kcq', '--kcq2', '--fase5-completa', '--carga-gfx=1'):
+            with self.subTest(other=other):
+                p = subprocess.run(['bash', str(LAUNCH), '--recuperar-cp', other],
+                                   cwd=ROOT, text=True, capture_output=True)
+                self.assertEqual(p.returncode, 2, f'{p.stdout[:300]}\n{p.stderr[:300]}')
+
     def test_post_has_control_and_persists_status_before_risk(self):
         s = POST.read_text()
         self.assertIn('"POLARIS_RECUPERAR_CP"', s)
