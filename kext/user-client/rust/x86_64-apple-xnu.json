@@ -1,0 +1,82 @@
+{
+ "abi-return-struct-as-int": true,
+ "arch": "x86_64",
+ "archive-format": "darwin",
+ "binary-format": "mach-o",
+ "cpu": "ivybridge",
+ "crt-objects-fallback": "false",
+ "data-layout": "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+ "debuginfo-kind": "dwarf-dsym",
+ "dll-suffix": ".dylib",
+ "dynamic-linking": true,
+ "eh-frame-header": false,
+ "emit-debug-gdb-scripts": false,
+ "frame-pointer": "always",
+ "function-sections": false,
+ "has-rpath": true,
+ "has-thread-local": false,
+ "is-like-darwin": true,
+ "link-env": [
+  "ZERO_AR_DATE=1"
+ ],
+ "link-env-remove": [
+  "IPHONEOS_DEPLOYMENT_TARGET",
+  "TVOS_DEPLOYMENT_TARGET",
+  "XROS_DEPLOYMENT_TARGET"
+ ],
+ "linker-flavor": "darwin-cc",
+ "linker-is-gnu": false,
+ "lld-flavor": "darwin",
+ "llvm-target": "x86_64-apple-macosx",
+ "max-atomic-width": 128,
+ "metadata": {
+  "description": "x86_64 Apple macOS (10.12+, Sierra+)",
+  "host_tools": true,
+  "standard_library_support": {
+   "default": [
+    "core",
+    "alloc",
+    "std"
+   ],
+   "supported": [
+    "core",
+    "alloc",
+    "std"
+   ]
+  },
+  "std": true,
+  "tier": 2
+ },
+ "os": "macos",
+ "split-debuginfo": "packed",
+ "stack-probes": {
+  "kind": "inline"
+ },
+ "supported-sanitizers": [
+  "address",
+  "leak",
+  "thread",
+  "cfi",
+  "realtime"
+ ],
+ "supported-split-debuginfo": [
+  "packed",
+  "unpacked",
+  "off"
+ ],
+ "supports-xray": true,
+ "target-family": [
+  "unix"
+ ],
+ "target-mcount": "\u0001mcount",
+ "target-pointer-width": 64,
+ "vendor": "apple",
+ "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
+ "rustc-abi": "softfloat",
+ "code-model": "kernel",
+ "disable-redzone": true,
+ "panic-strategy": "abort",
+ "relocation-model": "static",
+ "executables": false,
+ "crt-static-respected": false
+}

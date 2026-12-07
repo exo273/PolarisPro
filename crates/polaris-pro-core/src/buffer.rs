@@ -121,6 +121,13 @@ impl<const N: usize> BufferPool<N> {
         }
         Ok(slot)
     }
+    /// Generación actual de un slot ocupado (para validar handles del ABI).
+    pub fn generation(&self, slot: usize) -> Option<u64> {
+        self.slots
+            .get(slot)
+            .filter(|s| s.buffer.is_some())
+            .map(|s| s.generation)
+    }
     pub fn get(&self, h: Handle) -> Result<Buffer, Error> {
         self.slot(h)?.buffer.ok_or(Error::StaleHandle)
     }

@@ -3,3 +3,5 @@
 *.o
 /.venv-torch/
 __pycache__/
+/kext/user-client/rust/target/
+/kext/user-client/rust/Cargo.lock
