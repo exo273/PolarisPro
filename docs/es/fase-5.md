@@ -147,7 +147,18 @@ El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. 
 
 `sudo bash polaris-linux.sh --recuperar-cp` prueba por separado un cuelgue del anillo gráfico: `WRITE_DATA` deja una marca, `WAIT_REG_MEM` espera una puerta de VRAM que no cambia y la marca posterior y la fence deben permanecer en cero. RPTR/WPTR se registran como diagnóstico, no como criterio: en la corrida `20261207-204419` ambos llegaron a `0x100` sin que aparecieran la marca posterior ni la fence. El criterio anterior descartó el ensayo antes del soft reset; el reset del bus y el arranque terminaron en 279 ms. En `20261207-220958` el soft reset sí corrió, pero `DOORBELL_HIT` siguió en 1 (`0x80000080`) y la fence nueva publicada por MMIO no llegó (`0xcafedead`); ahora se publica por el doorbell de BAR2. El reset sigue los pulsos de `gfx_v8_0_soft_reset`: `GMCON_DEBUG` (stall/clear), `GRBM_SOFT_RESET` (RLC/GFX/CP/CPF/CPC/CPG) y `SRBM_SOFT_RESET` (GRBM/SEM), con pausas de 100 µs. Tras reprogramar el anillo, exige una fence nueva y que la marca posterior siga en cero. Si falla el soft reset, escala al reset del bus y repite POST, MC, SMU y una fence; el resumen sigue diciendo `gfx-Z: FALLA` porque el reset de motor no quedó demostrado.
 
-**Validada en la RX 580 (`20261207-222055`, `gfx-Z: OK`):** marca previa `0x5a010001`; marca posterior y fence colgada en 0; tras el soft reset, fence nueva `0x5a010004` por el doorbell de BAR2 y el trabajo colgado no continuó. **28,5 ms**, sin reset del bus. Corre solo, sin `--fase5-completa`, Y ni KCQ. El desalojo y recuperación de una **KCQ colgada** todavía no están implementados: no se debe probar con la ruta U actual porque desmonta las páginas DMA al salir de un timeout, antes de asegurar que la cola dejó de usarlas. Para esa prueba, conservar los mapeos host hasta que un reset del bus confirme que el dispositivo ya no hace DMA; nunca adivinar un HQD asignado por HWS.
+**Validada en la RX 580 (`20261207-222055`, `gfx-Z: OK`):** marca previa `0x5a010001`; marca posterior y fence colgada en 0; tras el soft reset, fence nueva `0x5a010004` por el doorbell de BAR2 y el trabajo colgado no continuó. **28,5 ms**, sin reset del bus. Corre solo, sin `--fase5-completa`, Y ni KCQ. La KCQ colgada tiene su propia etapa, ZK.
+
+## Etapa ZK — recuperación de una KCQ colgada (pendiente de hardware)
+
+`sudo bash polaris-linux.sh --recuperar-kcq` usa la KCQ HWS de U (VMID8, PASID 1) con un `WAIT_REG_MEM` sobre una puerta en VRAM que vale 0, como `reset_queues_cpsch` de KFD:
+
+1. **Cuelgue:** llega la marca previa y, en 10 ms, ni la marca posterior ni la fence.
+2. **Descarte:** `UNMAP_QUEUES` con `action=reset_queues` y filtro por PASID por la KIQ, cerrado con `QUERY_STATUS`. Pasa con la fence y `queue_doorbell_id0 = 0` en el MQD de la KIQ (`check_preemption_failed`). Nunca se escribe un HQD elegido por HWS.
+3. **No continúa:** con MEC1 corriendo, se abre la puerta y durante 20 ms no puede aparecer nada. Sin MEC1 corriendo la prueba sería vacía.
+4. **Reset del bus:** las páginas host de la cola **no se desmapean** en ZK. Al final, `VFIO_DEVICE_PCI_HOT_RESET` y el arranque completo, como en Y2; recién ahí la GPU ya no puede hacer DMA.
+
+`gfx-ZK: OK` exige el descarte y el reset del bus. Si el descarte falla, igual se escala al bus (como `kfd_hws_hang`), pero queda en FALLA. Corre solo. Simulación: controles para un reset que no descarta, una cola que ignora la puerta y un reset rechazado por el MEC.
 
 ## Cierre
 
