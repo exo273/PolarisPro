@@ -175,7 +175,9 @@ pub fn probe_cp_soft_reset(
     if [r.before, r.rptr, r.wptr].contains(&u32::MAX) {
         return Err("GPU sin respuesta (0xffffffff)".into());
     }
-    if r.before != MARK_BEFORE || r.after != 0 || r.stuck_fence != 0 || r.rptr == r.wptr {
+    // RPTR puede alcanzar WPTR al leer el anillo, antes de que el ME
+    // ejecute todo. Las marcas y la fence separan lectura de ejecución.
+    if r.before != MARK_BEFORE || r.after != 0 || r.stuck_fence != 0 {
         rings::cp_gfx_enable(c, false);
         return Err(format!("CP no quedó colgado: {r:x?}"));
     }
@@ -214,6 +216,19 @@ mod tests {
         assert_eq!(r.recovered_fence, RECOVERED_FENCE);
         assert_eq!(r.after_after_reset, 0);
     }
+    #[test]
+    fn cp_can_wait_after_fetching_all_ring_dwords() {
+        let mut gpu = FakeGpu::new();
+        gpu.gfx_wait_prefetch = true;
+        let db = gpu.doorbells();
+        let l = RingLayout::new(0x800_0000, MC_BASE);
+        let mut log = String::new();
+        let r = probe_cp_soft_reset(&mut gpu, &db, &l, 0x1301_0000, &mut log, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert_eq!((r.rptr, r.wptr), (0x100, 0x100));
+        assert_eq!(r.recovered_fence, RECOVERED_FENCE);
+    }
+
     #[test]
     fn a_reset_that_does_not_release_cp_is_rejected() {
         let mut gpu = FakeGpu::new();
