@@ -112,7 +112,7 @@ The blocker noted in phase 0 ("IOKit classes do not link with `ld -kext`") does 
 
 **Result on macOS 26.7.3 (25G342), 2026-12-07:** the kext started from the auxiliary collection (`PolarisProUC: start, backend software, estado Rust 2704 bytes`), `ioreg` shows it `registered, matched, active` on `IOResources`, and `polaris-uc-test` passed 18 of 18: `INFO` (ABI 1, backend 0), a 192 KiB BO at `0xff00000000`, a 128 KiB `VM_MAP` with 32 PTEs, `VM_QUERY` → `0xff00011234` with flags `0x67` (VALID, SYSTEM, SNOOPED, READ, WRITE), `FILL` + fence 1, a userspace read of 32,768 `0xdeadbeef` dwords with the first 64 KiB untouched, and the expected rejections (`Busy`, `BadArgument`, `NotFound`, `Unsupported`, freed BO not mappable). `kernelmanagerd` logs "invalid codeful kernel extension in the restricted lookup table" because of the ad-hoc signature; it does not prevent loading.
 
-## Stage Y: recovering a hung engine (pending hardware)
+## Stage Y: recovering a hung engine (validated on hardware)
 
 This is what macOS needs before it may use the GPU: proof that a hang can be undone without rebooting the machine. It follows amdgpu's ladder on Polaris (`vi_asic_reset_method`, `sdma_v3_0_soft_reset`) with what this card offers:
 
@@ -131,6 +131,18 @@ This is what macOS needs before it may use the GPU: proof that a hang can be und
 
 A register reading `0xffffffff` is reported as a dead card. If Y1 fails, Y2 still escalates to the bus reset. `gfx-Y: OK` requires Y1, a real hang in Y2 and the full bring-up. Offline: the fake models the `POLL_REGMEM`, that reprogramming the ring is not enough and that only `SRBM_SOFT_RESET` releases it, with negative controls.
 
+**Result on the RX 580 (`20261207-181657`, `gfx-Y: OK`):**
+
+| Part | Measured |
+|---|---|
+| Y1 hang | marker before `0x59010001` after 4 µs; marker after and fence 0; `SRBM_STATUS2 0x20` (`SDMA_BUSY`); RPTR `0x18` / WPTR `0x80` |
+| Y1 soft reset | `SRBM_STATUS2 0x20 → 0x0`; new fence `0x59010004`; marker after still 0; 11 ms in total |
+| Y2 hang | identical (`0x59010001`, 3 µs) |
+| Bus reset | 139 ms; `BIOS_SCRATCH_7 0x0` (un-POSTed) |
+| Full bring-up | ASIC_Init at 243 ms, MC trained (11 checks OK, 37 °C) at 251, SMU `0x5fe` at 270, B + fence `0x1002` at **286 ms** |
+
+An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft reset drops the hung work without touching the rest of the GPU, and the bus reset brings the whole card back to a usable state in under 0.3 s without rebooting the machine, on Linux with an IOMMU. Still open: GFX/CP soft reset, hung KCQ queues and BACO.
+
 **For macOS** (unchanged for now): `ioreg` shows `AppleVTD = 0` (no IOMMU) and the RX 580 is the only GPU, driven by `AMDRadeonX4000`. Even if Y passes, the `IOUserClient` GPU backend also needs a second GPU for the display or a headless SSH workflow.
 
 ## Closure
@@ -139,8 +151,8 @@ The phase criterion ("userspace reads a buffer filled by SDMA and sparse pages c
 
 ### Non-blocking follow-ups
 
-- **U, V and W passed on hardware** (full batch in `20261207-051234`): user KCQ with fence, VMID2 TLB preservation and two concurrent KCQs. **X passed on hardware** (`20261207-160502`): non-resident and protection faults with IV, clearing and recovery.
-- GPU backend for the `IOUserClient`: real SDMA/KCQ behind the same ABI, once macOS can claim the RX 580 with proven recovery (stage [Y](#stage-y-recovering-a-hung-engine-pending-hardware), plus another display path).
+- **U, V and W passed on hardware** (full batch in `20261207-051234`): user KCQ with fence, VMID2 TLB preservation and two concurrent KCQs. **X passed on hardware** (`20261207-160502`): non-resident and protection faults with IV, clearing and recovery. **Y passed on hardware** (`20261207-181657`): hung SDMA soft reset in 11 ms and bus reset with full bring-up in 286 ms.
+- GPU backend for the `IOUserClient`: real SDMA/KCQ behind the same ABI, once macOS can claim the RX 580 with proven recovery (stage [Y](#stage-y-recovering-a-hung-engine-validated-on-hardware), plus another display path).
 - User-queue eviction on a fault (KFD `kfd_evict_process_device`) is not implemented; X demonstrates recovery with SDMA.
 
 From CachyOS live, the full batch is `sudo bash polaris-linux.sh --fase5-completa`: it runs P/Q/R/S as controls, then V, T, U, W and X in the same VFIO session. `--tlb`, `--vmid-sweep`, `--kcq`, `--kcq2` and `--fallos` are also available separately, and `--recuperar` (Y) always runs on its own because it resets the card; `--diag-w` captures the CP and HQD slots if W times out. The reviewer requires `gfx-P/Q/R/S/T/U: OK` for the full batch; a missing summary, `SALTADO` or `EMPEZADA` is a failure. To repeat only the P control, run `sudo bash polaris-linux.sh --vmid1`. On macOS, review any result with `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. These options cannot be combined with stress loads or `--shader-probe`.
