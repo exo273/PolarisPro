@@ -48,7 +48,8 @@ el proceso.
   de 64 KiB, remapeo sparse y aislamiento de direcciones/datos entre VMID1/VMID2
   (`20261206-032538`; [detalle](fase-5.md)). S verificó 131.072 dwords, cuatro pares
   de fences, 16 PTE del buffer VMID2 intactas y `fault=0`. La fase sigue abierta:
-  T (VMID 1-15) y U (KCQ) ya están implementadas y pasan en simulación, pendientes en hardware; `IOUserClient`, preservación de TLB y recuperación siguen abiertos.
+  T (VMID 1-15), U (KCQ), V (TLB de VMID2) y W (dos KCQ concurrentes) pasaron en hardware
+  (tanda completa en `20261207-051234`); `IOUserClient` y la recuperación de fallos siguen abiertos.
 - **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:
