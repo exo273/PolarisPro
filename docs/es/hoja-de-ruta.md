@@ -47,10 +47,10 @@ el proceso.
 - **Fase 5:** en la RX 580 pasaron escrituras VMID1 a host, copias bidireccionales
   de 64 KiB, remapeo sparse y aislamiento de direcciones/datos entre VMID1/VMID2
   (`20261206-032538`; [detalle](fase-5.md)). S verificó 131.072 dwords, cuatro pares
-  de fences, 16 PTE del buffer VMID2 intactas y `fault=0`. La fase sigue abierta:
+  de fences, 16 PTE del buffer VMID2 intactas y `fault=0`. **Cerrada** el 2026-12-07:
   T (VMID 1-15), U (KCQ), V (TLB de VMID2) y W (dos KCQ concurrentes) pasaron en hardware
   (tanda completa en `20261207-051234`), y X (fallos de VM y recuperación) en `20261207-160502`;
-  `IOUserClient` sigue abierto.
+  el `IOUserClient` (backend software) pasó 18/18 en macOS.
 - **Fases 6-10:** no empezadas (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:
