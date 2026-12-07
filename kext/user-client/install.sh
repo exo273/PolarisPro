@@ -61,11 +61,6 @@ install)
   fi
   ;;
 check)
-  boot="$(sysctl -n kern.boottime | sed -n 's/.*sec *= *\([0-9][0-9]*\).*/\1/p')"
-  echo "== log del kernel desde el arranque =="
-  log show --start "$(date -r "$boot" '+%Y-%m-%d %H:%M:%S')" \
-    --predicate 'eventMessage CONTAINS "PolarisProUC" OR eventMessage CONTAINS "IOUC PolarisPro"' 2>/dev/null |
-    grep -E "PolarisProUC|IOUC" || echo "(sin líneas)"
   echo "== cargada =="
   if ! kmutil showloaded 2>/dev/null | grep "$id"; then
     # Como el kext de laboratorio (fase-0.md): si está en la aux pero no arrancó,
@@ -76,9 +71,17 @@ check)
     kmutil showloaded 2>/dev/null | grep "$id" || { echo "(sigue sin cargar)"; exit 1; }
   fi
   echo "== servicio =="
-  ioreg -l -c PolarisProUC | grep -E "PolarisProUC|IOUserClientClass" | head -5
+  ioreg -r -c PolarisProUC -d 1 | head -6
   echo "== prueba del ABI =="
   "$tool"
+  rc=$?
+  # `log show` recorre todo el log del sistema y puede tardar minutos: va al
+  # final y con límite de 30 s (macOS no trae timeout; perl alarm sí).
+  echo "== log del kernel (últimos 15 min, máx. 30 s) =="
+  perl -e 'alarm shift; exec @ARGV' 30 log show --last 15m --style compact \
+    --predicate 'eventMessage CONTAINS "PolarisProUC" OR eventMessage CONTAINS "IOUC PolarisPro"' 2>/dev/null |
+    grep -E "PolarisProUC|IOUC" || echo "(sin líneas o tardó demasiado)"
+  exit "$rc"
   ;;
 uninstall)
   kmutil unload -b "$id" 2>/dev/null || true
