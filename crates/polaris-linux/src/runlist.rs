@@ -61,6 +61,15 @@ pub const KIQ_QUEUE_BIT: u32 = 8;
 /// Slots de HWS para colas de usuario: MEC1/pipe0, colas 0..7. Excluye la KIQ
 /// (bit 8) y deja al MEC elegir entre 8 slots (KFD: `cp_queue_bitmap`).
 pub const HWS_QUEUE_MASK: u64 = 0xff;
+/// `HWS_QUEUE_MASK` sin las ranuras que siguen con CP_HQD_ACTIVE=1 (bit =
+/// cola de MEC1/pipe0). KFD solo ofrece al HWS ranuras libres
+/// (`cp_queue_bitmap`); una ranura con estado de una cola anterior trabó la
+/// siguiente cola en su RELEASE_MEM (run 20261207-044145). `None` si quedan
+/// menos de `needed` ranuras.
+pub fn hws_queue_mask_excluding(busy: u32, needed: u32) -> Option<u64> {
+    let mask = HWS_QUEUE_MASK & !u64::from(busy);
+    (mask.count_ones() >= needed).then_some(mask)
+}
 pub const UNMAP_QUEUES: u8 = 0xa3;
 pub const QUERY_STATUS: u8 = 0xa4;
 
@@ -464,6 +473,21 @@ mod tests {
             1,
             "más de un slot para 2 colas"
         );
+    }
+
+    #[test]
+    fn busy_slots_are_never_offered_to_hws() {
+        assert_eq!(hws_queue_mask_excluding(0, 2), Some(0xff));
+        // Residuo de U en q0: W recibe q1..q7.
+        assert_eq!(hws_queue_mask_excluding(0b1, 2), Some(0xfe));
+        // Bits fuera de pipe0 no agregan ranuras.
+        assert_eq!(hws_queue_mask_excluding(1 << 8, 2), Some(0xff));
+        assert_eq!(
+            hws_queue_mask_excluding(0x7f, 2),
+            None,
+            "una sola ranura libre"
+        );
+        assert_eq!(hws_queue_mask_excluding(0x7f, 1), Some(0x80));
     }
 
     #[test]

@@ -85,6 +85,28 @@ pub struct Probe {
     pub rptr: u32,
     pub fence: u32,
     pub active: u32,
+    /// Solo UNMAP: slots de MEC1/pipe0 (bit = cola) que siguen con
+    /// CP_HQD_ACTIVE=1 tras esperar con el MEC aún corriendo.
+    pub slots_active: u32,
+}
+
+/// CP_HQD_ACTIVE de los slots HWS de usuario (MEC1/pipe0, colas de
+/// `runlist::HWS_QUEUE_MASK`) como máscara de bits. Restaura SRBM.
+pub fn hws_slots_active(c: &mut dyn Card) -> u32 {
+    let saved = c.reg_read(o::SRBM_GFX_CNTL);
+    let mut mask = 0;
+    for queue in 0..8u32 {
+        if runlist::HWS_QUEUE_MASK & (1 << queue) == 0 {
+            continue;
+        }
+        // MEID 1 (MEC1), pipe 0, QUEUEID en bits 8..10.
+        c.reg_write(o::SRBM_GFX_CNTL, (1 << 2) | (queue << 8));
+        if c.reg_read(g::CP_HQD_ACTIVE) & 1 != 0 {
+            mask |= 1 << queue;
+        }
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, saved);
+    mask
 }
 
 /// Lo que dejó la KIQ: WRITE_DATA a VRAM (+8), RELEASE_MEM con vaciado de caché
@@ -479,6 +501,27 @@ fn kiq_submit(
                     "KIQ: UNMAP abandonado por MEC, queue_doorbell_id0={preempt_doorbell:#x}"
                 ));
             }
+            // El teardown de abajo pone MEC1 en HALT. El fence de UNMAP no
+            // garantiza que el MEC ya haya bajado CP_HQD_ACTIVE de la ranura
+            // de usuario; con el MEC detenido nadie lo baja y la siguiente
+            // cola que el HWS ponga ahí se traba (W tras U: 044145 vs 045404).
+            // amdgpu nunca detiene el MEC entre operaciones; aquí se espera,
+            // con el MEC corriendo, a que las ranuras HWS queden inactivas.
+            let slots_active = if matches!(submission, Submission::Unmap) && preempt_doorbell == 0 {
+                let mut waited = 0;
+                let mut mask = hws_slots_active(c);
+                while mask != 0 && waited < WAIT_US {
+                    c.delay_us(10);
+                    waited += 10;
+                    mask = hws_slots_active(c);
+                }
+                step(&format!(
+                    "KIQ: ranuras HWS activas tras UNMAP {mask:#x} ({waited} us, MEC corriendo)"
+                ));
+                mask
+            } else {
+                0
+            };
             teardown(c, saved, step);
             if preempt_doorbell != 0 {
                 return Err(Error::PreemptionFailed(preempt_doorbell));
@@ -487,6 +530,7 @@ fn kiq_submit(
                 rptr,
                 fence: query_status,
                 active,
+                slots_active,
             });
         }
         if elapsed >= WAIT_US {
