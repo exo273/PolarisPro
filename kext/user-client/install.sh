@@ -79,7 +79,7 @@ check)
   # final y con límite de 30 s (macOS no trae timeout; perl alarm sí).
   echo "== log del kernel (últimos 15 min, máx. 30 s) =="
   perl -e 'alarm shift; exec @ARGV' 30 log show --last 15m --style compact \
-    --predicate 'eventMessage CONTAINS "PolarisProUC" OR eventMessage CONTAINS "IOUC PolarisPro"' 2>/dev/null |
+    --predicate 'process == "kernel" AND (eventMessage CONTAINS "PolarisProUC" OR eventMessage CONTAINS "IOUC PolarisPro")' 2>/dev/null |
     grep -E "PolarisProUC|IOUC" || echo "(sin líneas o tardó demasiado)"
   exit "$rc"
   ;;

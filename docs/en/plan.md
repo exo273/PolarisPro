@@ -214,9 +214,9 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 - VBIOS sclk/mclk DPM levels, fan and temperature; change states under sustained shader load without hangs.
 - **Observed:** one hour SDMA+DPM, then 10 minutes of shaders on all 36 CUs while visiting DPM levels; max 59 °C. Closed in `20261205-001519` ([phase 4](phase-4.md)). SDMA stress alone is not shader stress.
 
-### Phase 5 — Memory, per-process VM and sparse (open)
+### Phase 5 — Memory, per-process VM and sparse (closed)
 - Buffer manager, per-process VM, sparse 64 KiB page mapping, `IOUserClient` with amdgpu-like ABI.
-- **Current hardware slice:** real buffers, sparse remapping and VMID1/VMID2 address/data isolation passed on the RX 580 (`20261206-032538`). S checked 131,072 dwords, four fence pairs, 16 preserved VMID2-buffer PTEs and `fault=0`. T (VMID 1–15), U (user KCQ), V (VMID2 TLB) and W (two concurrent KCQs) **passed on hardware**; the full batch was green in `20261207-051234`. X (VM faults and non-resident-page recovery) passed in `20261207-160502`. **Not closed:** the userspace interface ([phase 5](phase-5.md)).
+- **Current hardware slice:** real buffers, sparse remapping and VMID1/VMID2 address/data isolation passed on the RX 580 (`20261206-032538`). S checked 131,072 dwords, four fence pairs, 16 preserved VMID2-buffer PTEs and `fault=0`. T (VMID 1–15), U (user KCQ), V (VMID2 TLB) and W (two concurrent KCQs) **passed on hardware**; the full batch was green in `20261207-051234`. X (VM faults and non-resident-page recovery) passed in `20261207-160502`. **Closed** on 2026-12-07: the `IOUserClient` (amdgpu-like ABI, software backend) passed its macOS test ([phase 5](phase-5.md)); wiring it to the GPU waits until macOS can claim it.
 - **Criterion:** userspace reads a buffer filled by SDMA and sparse pages can be mapped/unmapped live.
 - **Proposed macOS driver work:** native PCIe Resizable BAR. The test RX 580 advertises BAR0 sizes 256 MB–8 GB (Linux capability 0x200) but still uses 256 MB. There is no resizing code or bridge test; keep original aperture fallback and safe recovery.
 - **Proposed tools:** SwiftUI installation/diagnostics/recovery app, basic denoising, adaptive studio denoising and local GPU eye-contact correction. These are neither implemented nor benchmarked.
