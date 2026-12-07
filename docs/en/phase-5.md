@@ -143,7 +143,13 @@ A register reading `0xffffffff` is reported as a dead card. If Y1 fails, Y2 stil
 
 An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft reset drops the hung work without touching the rest of the GPU, and the bus reset brings the whole card back to a usable state in under 0.3 s without rebooting the machine, on Linux with an IOMMU. Still open: GFX/CP soft reset, hung KCQ queues and BACO.
 
-**For macOS** (unchanged for now): `ioreg` shows `AppleVTD = 0` (no IOMMU) and the RX 580 is the only GPU, driven by `AMDRadeonX4000`. Even if Y passes, the `IOUserClient` GPU backend also needs a second GPU for the display or a headless SSH workflow.
+**For macOS:** `ioreg` shows `AppleVTD = 0` (no IOMMU) and the RX 580 is the only GPU, driven by `AMDRadeonX4000`. The diagnostic path is [SSH from a phone](../es/recuperacion-macos.md), not a second GPU. SSH does not replace DMA isolation or make it safe to claim the RX 580.
+
+## Stage Z: GFX0 CP recovery (pending hardware)
+
+`sudo bash polaris-linux.sh --recuperar-cp` separately tests a hung graphics ring: `WRITE_DATA` leaves a marker, `WAIT_REG_MEM` waits on a VRAM gate that never changes, and the following marker and fence must stay zero. CP RPTR must differ from WPTR. The reset follows `gfx_v8_0_soft_reset`: `GMCON_DEBUG` (stall/clear), `GRBM_SOFT_RESET` (RLC/GFX/CP/CPF/CPC/CPG), and `SRBM_SOFT_RESET` (GRBM/SEM), with 100 µs pauses. After rebuilding the ring, it requires a new fence and the following marker still zero. If the soft reset fails, it escalates to a bus reset and repeats POST, MC, SMU, and a fence; the result remains `gfx-Z: FALLA` because engine recovery was not proven.
+
+It passes with the fake GPU (including negative controls for an ignored reset and a poll that does not wait), but **has not run on the RX 580**. Run it alone, without `--fase5-completa`, Y, or KCQ. Eviction and recovery of a **hung KCQ** remain unimplemented: the current U path must not be used for this test because it unmaps host DMA pages after a timeout before proving that the queue stopped using them. For that test, retain host mappings until a bus reset proves the device can no longer DMA; never guess an HWS-assigned HQD.
 
 ## Closure
 

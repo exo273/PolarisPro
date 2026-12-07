@@ -53,6 +53,7 @@ use polaris_firmware::{plan, Firmware, Kind};
 use polaris_linux::atom_card::{needs_post, Access, MmioCard};
 use polaris_linux::compute;
 use polaris_linux::gfx_sdma_firmware;
+use polaris_linux::gfx_recovery;
 use polaris_linux::kcq;
 use polaris_linux::mc_fw;
 use polaris_linux::recovery;
@@ -2784,6 +2785,7 @@ fn run(
         "POLARIS_TLB",
         "POLARIS_FALLOS",
         "POLARIS_RECUPERAR",
+        "POLARIS_RECUPERAR_CP",
     ]
     .iter()
     .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
@@ -2970,7 +2972,7 @@ fn run(
             write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
             // Y va al final de todo: cuelga motores a propósito y resetea la tarjeta.
             if std::env::var("POLARIS_RECUPERAR").ok().as_deref() == Some("1") {
-                let mut lines = lines;
+                let mut lines = lines.clone();
                 let mut text = String::new();
                 recovery_stage(
                     &RecoveryCtx {
@@ -2991,6 +2993,31 @@ fn run(
                 write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
                 write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
                 if !lines.iter().any(|l| l.starts_with("gfx-Y: OK")) {
+                    ok = false;
+                }
+            }
+            if std::env::var("POLARIS_RECUPERAR_CP").ok().as_deref() == Some("1") {
+                let mut lines = lines;
+                let mut text = String::new();
+                cp_recovery_stage(
+                    &RecoveryCtx {
+                        vfio: &vfio,
+                        dev,
+                        image: &image,
+                        expected,
+                        mc_dir,
+                        fw_dir: dir,
+                        out,
+                    },
+                    &mut text,
+                    &mut lines,
+                );
+                let resumen = lines.join("\n") + "\n";
+                print!("{text}");
+                let _ = writeln!(gfx_text, "{text}");
+                write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
+                write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+                if !lines.iter().any(|l| l.starts_with("gfx-Z: OK")) {
                     ok = false;
                 }
             }
@@ -3181,6 +3208,87 @@ fn recovery_stage(ctx: &RecoveryCtx<'_>, text: &mut String, summary: &mut Vec<St
             "FALLA"
         }
     ));
+    save(text, summary);
+}
+
+/// Z: CP GFX0 colgado y soft reset; si la fence nueva no llega, escalar al
+/// reset del bus y repetir POST/MC/SMU/B. No se prueba una KCQ ajena aquí.
+fn cp_recovery_stage(ctx: &RecoveryCtx<'_>, text: &mut String, summary: &mut Vec<String>) {
+    let save = |text: &str, summary: &[String]| {
+        let _ = write_synced(&ctx.out.join("recuperar-cp.txt"), text);
+        let _ = write_synced(&ctx.out.join("gfx-resumen.txt"), summary.join("\n") + "\n");
+    };
+    for (stage, req) in [("C", "gfx-C: OK"), ("H", "gfx-H: OK"), ("J", "gfx-J: OK")] {
+        if !summary.iter().any(|l| l.starts_with(req)) {
+            summary.push(format!("gfx-Z: SALTADO ({stage} no pasó)"));
+            save(text, summary);
+            return;
+        }
+    }
+    const SCRATCH: u64 = 0x1301_0000;
+    let bar5 = match ctx.vfio.map_bar5() {
+        Ok(b) => b,
+        Err(e) => {
+            summary.push(format!("gfx-Z: FALLA (BAR5: {e})"));
+            save(text, summary);
+            return;
+        }
+    };
+    let bar2 = match ctx.vfio.map_bar2() {
+        Ok(b) => b,
+        Err(e) => {
+            summary.push(format!("gfx-Z: FALLA (BAR2: {e})"));
+            save(text, summary);
+            return;
+        }
+    };
+    let window = RegisterWindow::new(&bar5, bar5.len() as u32);
+    let mut card = MmioCard::new(&window, bar5.len() as u32, false);
+    card.log_limit = 0;
+    let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
+    if memsize < SCRATCH + 64 {
+        summary.push("gfx-Z: FALLA (VRAM insuficiente)".into());
+        save(text, summary);
+        return;
+    }
+    let l = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
+    paso("Z: colgar el CP de GFX0 (EMPEZADA)");
+    summary.push("gfx-Z: EMPEZADA (CP WAIT_REG_MEM y soft reset)".into());
+    save(text, summary);
+    let _ = writeln!(text, "\n== Z: cuelgue y reset del CP GFX0");
+    let old_aperture = polaris_linux::doorbell::enable_aperture(&mut card, true);
+    let probe = gfx_recovery::probe_cp_soft_reset(
+        &mut card, &bar2, &l, SCRATCH, text, &mut |s| paso(s),
+    );
+    summary.pop();
+    // Si la recuperación suave falló, NO leer más estado del CP: el motor puede
+    // estar atascado. Y ya demostró que el reset del bus permite arrancar.
+    match probe {
+        Ok(r) => {
+            let _ = writeln!(text, "Z: CP recuperado en {} us", r.recovery_us);
+            summary.push(format!(
+                "gfx-Z: OK (CP WAIT_REG_MEM: marca {:#x}, RPTR {:#x}/WPTR {:#x}; nueva fence {:#x}, trabajo colgado no continuó; {} us)",
+                r.before, r.rptr, r.wptr, r.recovered_fence, r.recovery_us
+            ));
+            // Ya hay fence host-visible; es seguro restaurar el BIF.
+            card.reg_write(bif_5_0::mm::BIF_DOORBELL_APER_EN, old_aperture);
+        }
+        Err(e) => {
+            let _ = writeln!(text, "Z: soft reset sin prueba suficiente: {e}; escalar a bus");
+            summary.push(format!("gfx-Z: EMPEZADA (soft reset falló: {e}; reset del bus)"));
+            save(text, summary);
+            // El ioctl resetea el dispositivo incluso si el CP no responde. El
+            // mapeo BAR5 se reutiliza como en Y2, que pasó en HW.
+            let t = std::time::Instant::now();
+            let fallback = full_reset_and_bring_up(ctx, &window, bar5.len() as u32, text);
+            summary.pop();
+            summary.push(format!(
+                "gfx-Z: FALLA (soft reset: {e}; fallback bus: {} en {} ms)",
+                fallback.map(|s| format!("OK, {s}")).unwrap_or_else(|f| format!("FALLA: {f}")),
+                t.elapsed().as_millis(),
+            ));
+        }
+    }
     save(text, summary);
 }
 
