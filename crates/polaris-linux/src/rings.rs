@@ -1258,6 +1258,32 @@ pub fn gfx_ring_test_doorbell(
     )
 }
 
+/// Fence GFX publicada por BAR2, para cuando `DOORBELL_HIT` quedó pegado.
+pub fn gfx_ring_test_doorbell_fence(
+    c: &mut dyn Card,
+    l: &RingLayout,
+    doorbell: &dyn crate::doorbell::DoorbellBar,
+    seq: u32,
+    log: &mut String,
+    step: &mut dyn FnMut(&str),
+) -> RingResult {
+    if doorbell.len() < (DOORBELL_GFX0 as usize + 1) * 4 {
+        let _ = writeln!(log, "BAR2 demasiado pequeño para GFX0");
+        return RingResult::default();
+    }
+    gfx_ring_test_inner(
+        c,
+        l,
+        GfxRun {
+            doorbell: Some(doorbell),
+            fence: Some((seq, false)),
+            ..GfxRun::new(l)
+        },
+        log,
+        step,
+    )
+}
+
 /// Como [`gfx_ring_test`], pero primero el clear state completo de
 /// `gfx_v8_0_cp_gfx_start` (CSB + SET_BASE), en un anillo de 8 KiB.
 /// `raster` son `PA_SC_RASTER_CONFIG`/`_1` leídos de la tarjeta.

@@ -183,8 +183,8 @@ pub fn probe_cp_soft_reset(
     }
     let start = Instant::now();
     soft_reset_cp(c, step);
-    // Después del reset completo del CP, el doorbell sticky debe haber desaparecido.
-    let test = rings::gfx_ring_test_with(c, l, Some((RECOVERED_FENCE, false)), log, step);
+    // `DOORBELL_HIT` sigue en 1 tras el reset; publicar por BAR2.
+    let test = rings::gfx_ring_test_doorbell_fence(c, l, bell, RECOVERED_FENCE, log, step);
     r.recovery_us = start.elapsed().as_micros() as u64;
     r.recovered_fence = test.seen;
     invalidate_hdp(c);
