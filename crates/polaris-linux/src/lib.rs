@@ -23,9 +23,9 @@ pub mod compute;
 pub mod dma_layout;
 pub mod doorbell;
 pub mod dpm;
-pub mod faults;
 #[cfg(test)]
 mod fake_gpu;
+pub mod faults;
 pub mod gart;
 pub mod gfx_sdma_firmware;
 pub mod isolation;
@@ -33,6 +33,7 @@ pub mod kcq;
 pub mod load;
 pub mod load_gfx;
 pub mod mc_fw;
+pub mod recovery;
 pub mod rings;
 pub mod runlist;
 pub mod smu_load;
