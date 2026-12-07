@@ -54,6 +54,13 @@ pub struct FakeGpu {
     /// El shader de carga corre (fence normal) pero no guarda: un fallo que el host
     /// debe detectar comparando resultados, no solo fences.
     pub shader_skips_store: bool,
+    /// Control negativo: CNTL2.CLEAR_PROTECTION_FAULT_STATUS_ADDR no limpia.
+    pub fault_clear_ignored: bool,
+    /// Control negativo: el SDMA se detiene tras un fallo de VM (sin fence).
+    pub sdma_stops_on_fault: bool,
+    /// La TLB también guarda traducciones inválidas (`L1_TLB_STORE_INVALID_ENTRIES`):
+    /// sin invalidación, una página hecha residente sigue fallando.
+    pub tlb_stores_invalid: bool,
 }
 
 pub const MC_BASE: u64 = 0xF4_0000_0000;
@@ -208,11 +215,38 @@ impl FakeGpu {
         host.insert(wb, new);
     }
 
-    fn vm_access_fault(&mut self, addr: u64) {
+    /// Fallo de VM como GMC8: el primero queda registrado (STATUS con VMID,
+    /// lectura/escritura y PROTECTIONS; ADDR con la página) hasta que se limpia por
+    /// `VM_CONTEXT1_CNTL2`, y con los bits `*_ENABLE_INTERRUPT` deja una IV
+    /// `GFX_PAGE_INV_FAULT` (no residente) o `GFX_MEM_PROT_FAULT` (permiso).
+    fn vm_access_fault(&mut self, vmid: u32, addr: u64, protections: u32, write: bool) {
         use gmc_8_1::mm as m;
-        self.regs.insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 1);
-        self.regs
-            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+        if self.reg(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS) == 0 {
+            let status = (vmid & 0xf) << 25 | u32::from(write) << 24 | protections & 0xff;
+            self.regs
+                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, status);
+            self.regs
+                .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, (addr >> 12) as u32);
+        }
+        if self.reg(m::VM_CONTEXT1_CNTL) & crate::faults::interrupt_bits() != 0 {
+            let src = if protections & 0x7 != 0 {
+                crate::faults::SRCID_GFX_PAGE_INV_FAULT
+            } else {
+                crate::faults::SRCID_GFX_MEM_PROT_FAULT
+            };
+            self.ih_push(src, 0);
+        }
+    }
+
+    /// Página dummy (`VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR`) a la que el GMC
+    /// desvía el acceso cuando el contexto tiene los `*_FAULT_ENABLE_DEFAULT`.
+    fn fault_default(&self, addr: u64) -> Option<u64> {
+        use gmc_8_1::{fields::VM_CONTEXT1_CNTL as f, mm as m};
+        let cntl = self.reg(m::VM_CONTEXT1_CNTL);
+        (f::VALID_PROTECTION_FAULT_ENABLE_DEFAULT.get(cntl) == 1).then(|| {
+            (u64::from(self.reg(m::VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR)) << 12)
+                + (addr & 0xfff)
+        })
     }
 
     /// Traduce una VA del VMID usando el directorio real del fake. Los fallos
@@ -229,6 +263,10 @@ impl FakeGpu {
             vmid
         };
         if let Some((phys, flags)) = self.tlb.get(&(key, page)).copied() {
+            if flags == 0 {
+                self.vm_access_fault(vmid, addr, 0x1, false);
+                return None;
+            }
             return Some((phys + (addr & 0xfff), flags));
         }
         let base = if vmid < 8 {
@@ -251,7 +289,10 @@ impl FakeGpu {
                 Some((phys, flags))
             }
             None => {
-                self.vm_access_fault(addr);
+                if self.tlb_stores_invalid {
+                    self.tlb.insert((key, page), (0, 0));
+                }
+                self.vm_access_fault(vmid, addr, 0x1, false);
                 None
             }
         }
@@ -265,7 +306,7 @@ impl FakeGpu {
         }
         let (phys, flags) = self.vm_translate(vmid, addr)?;
         if flags & (pte::VALID | pte::READABLE) != (pte::VALID | pte::READABLE) {
-            self.vm_access_fault(addr);
+            self.vm_access_fault(vmid, addr, 0x8, false);
             return None;
         }
         if flags & pte::SYSTEM != 0 {
@@ -283,6 +324,14 @@ impl FakeGpu {
             return;
         }
         let Some((phys, flags)) = self.vm_translate(vmid, addr) else {
+            // vm_translate anotó el fallo como lectura: es una escritura.
+            let status = gmc_8_1::mm::VM_CONTEXT1_PROTECTION_FAULT_STATUS;
+            if let Some(v) = self.regs.get_mut(&status) {
+                *v |= 1 << 24;
+            }
+            if let Some(dummy) = self.fault_default(addr) {
+                self.mc_write(dummy, value);
+            }
             return;
         };
         if flags & (pte::VALID | pte::WRITEABLE) == (pte::VALID | pte::WRITEABLE) {
@@ -292,7 +341,10 @@ impl FakeGpu {
                 self.mc_write(phys, value);
             }
         } else {
-            self.vm_access_fault(addr);
+            self.vm_access_fault(vmid, addr, 0x10, true);
+            if let Some(dummy) = self.fault_default(addr) {
+                self.mc_write(dummy, value);
+            }
         }
     }
 
@@ -318,6 +370,11 @@ impl FakeGpu {
                 .unwrap_or(0)
         };
         while rptr % size_dw != wptr % size_dw {
+            if self.sdma_stops_on_fault
+                && self.reg(gmc_8_1::mm::VM_CONTEXT1_PROTECTION_FAULT_STATUS) != 0
+            {
+                break;
+            }
             rptr %= size_dw;
             let h = dw(self, rptr);
             let addr = |g: &Self| u64::from(dw(g, rptr + 1)) | (u64::from(dw(g, rptr + 2)) << 32);
@@ -699,6 +756,12 @@ impl Card for FakeGpu {
             value
         };
         self.regs.insert(reg, value);
+        if reg == gmc_8_1::mm::VM_CONTEXT1_CNTL2 && value & 1 == 1 && !self.fault_clear_ignored {
+            self.regs
+                .insert(gmc_8_1::mm::VM_CONTEXT1_PROTECTION_FAULT_STATUS, 0);
+            self.regs
+                .insert(gmc_8_1::mm::VM_CONTEXT1_PROTECTION_FAULT_ADDR, 0);
+        }
         if reg == gmc_8_1::mm::VM_INVALIDATE_REQUEST && !self.ignore_tlb_invalidate {
             self.tlb
                 .retain(|&(vmid, _), _| vmid == u32::MAX || value & (1 << vmid) == 0);
@@ -784,7 +847,11 @@ mod tests {
         assert_eq!(g.mc_read_vmid(1, IB_VA), Some(0xdead_beef));
         // Si se pasa la dirección MC física como VA, la lectura debe fallar.
         assert_eq!(g.mc_read_vmid(1, IB_MC), None);
-        assert_eq!(g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_STATUS), 1);
+        // VMID1, lectura, página no presente.
+        assert_eq!(
+            g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
+            1 << 25 | 0x1
+        );
         assert_eq!(
             g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_ADDR),
             (IB_MC >> 12) as u32
