@@ -238,17 +238,6 @@ impl FakeGpu {
         }
     }
 
-    /// Página dummy (`VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR`) a la que el GMC
-    /// desvía el acceso cuando el contexto tiene los `*_FAULT_ENABLE_DEFAULT`.
-    fn fault_default(&self, addr: u64) -> Option<u64> {
-        use gmc_8_1::{fields::VM_CONTEXT1_CNTL as f, mm as m};
-        let cntl = self.reg(m::VM_CONTEXT1_CNTL);
-        (f::VALID_PROTECTION_FAULT_ENABLE_DEFAULT.get(cntl) == 1).then(|| {
-            (u64::from(self.reg(m::VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR)) << 12)
-                + (addr & 0xfff)
-        })
-    }
-
     /// Traduce una VA del VMID usando el directorio real del fake. Los fallos
     /// quedan en los registros que ve `polaris-post`, como en hardware.
     fn vm_translate(&mut self, vmid: u32, addr: u64) -> Option<(u64, u64)> {
@@ -264,7 +253,7 @@ impl FakeGpu {
         };
         if let Some((phys, flags)) = self.tlb.get(&(key, page)).copied() {
             if flags == 0 {
-                self.vm_access_fault(vmid, addr, 0x1, false);
+                self.vm_access_fault(vmid, addr, 0x4, false);
                 return None;
             }
             return Some((phys + (addr & 0xfff), flags));
@@ -292,7 +281,7 @@ impl FakeGpu {
                 if self.tlb_stores_invalid {
                     self.tlb.insert((key, page), (0, 0));
                 }
-                self.vm_access_fault(vmid, addr, 0x1, false);
+                self.vm_access_fault(vmid, addr, 0x4, false);
                 None
             }
         }
@@ -324,13 +313,13 @@ impl FakeGpu {
             return;
         }
         let Some((phys, flags)) = self.vm_translate(vmid, addr) else {
-            // vm_translate anotó el fallo como lectura: es una escritura.
+            // vm_translate anotó el fallo como lectura: es una escritura. Como la
+            // RX 580 (20261207-160502): STATUS 0x070b7014, PROTECTIONS 0x14 = no
+            // presente (0x4) + escritura (0x10); la escritura desviada se descarta
+            // (la página dummy siguió en 0).
             let status = gmc_8_1::mm::VM_CONTEXT1_PROTECTION_FAULT_STATUS;
             if let Some(v) = self.regs.get_mut(&status) {
-                *v |= 1 << 24;
-            }
-            if let Some(dummy) = self.fault_default(addr) {
-                self.mc_write(dummy, value);
+                *v |= 1 << 24 | 0x10;
             }
             return;
         };
@@ -342,9 +331,6 @@ impl FakeGpu {
             }
         } else {
             self.vm_access_fault(vmid, addr, 0x10, true);
-            if let Some(dummy) = self.fault_default(addr) {
-                self.mc_write(dummy, value);
-            }
         }
     }
 
@@ -850,7 +836,7 @@ mod tests {
         // VMID1, lectura, página no presente.
         assert_eq!(
             g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
-            1 << 25 | 0x1
+            1 << 25 | 0x4
         );
         assert_eq!(
             g.reg(gmc::VM_CONTEXT1_PROTECTION_FAULT_ADDR),

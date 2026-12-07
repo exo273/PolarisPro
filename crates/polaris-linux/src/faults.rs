@@ -131,7 +131,8 @@ pub struct FaultReport {
     pub not_present: FaultInfo,
     /// IV del IH para el primer fallo.
     pub not_present_iv: Option<u32>,
-    /// Lo que quedó en la página dummy tras el desvío (informativo).
+    /// Lo que quedó en la página dummy tras el desvío (informativo: en la RX 580
+    /// la escritura desviada se descarta y queda 0).
     pub dummy: u32,
     /// Dato que llegó al host tras hacer residente la página y reenviar.
     pub recovered: u32,
@@ -496,7 +497,14 @@ mod tests {
         assert_eq!(u64::from(r.not_present.page), VA_HOLE >> 12);
         assert_eq!(r.not_present.vmid, 3);
         assert_eq!(r.not_present_iv, Some(SRCID_GFX_PAGE_INV_FAULT));
-        assert_eq!(r.dummy, HOLE_VALUE, "el desvío escribe en la página dummy");
+        assert_eq!(
+            r.dummy, 0,
+            "la escritura desviada se descarta, como en la RX 580"
+        );
+        assert_eq!(
+            r.not_present.protections, 0x14,
+            "no presente + escritura (HW)"
+        );
         assert_eq!(r.recovered, HOLE_VALUE);
         assert!(r.protection.write_violation());
         assert_eq!(u64::from(r.protection.page), VA_RO >> 12);
