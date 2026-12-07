@@ -738,6 +738,7 @@ pub fn probe_kcq_pair(
     ucode_status: u32,
     map_queue: Option<&mut MapQueue2Fn<'_>>,
     unmap_queue: Option<&mut UnmapQueue2Fn<'_>>,
+    pre_fault: bool,
     step: &mut dyn FnMut(&str),
 ) -> Result<KcqPairReport, Error> {
     step("W: puerta BAR2/firmware/layout de 2 KCQ");
@@ -1023,11 +1024,26 @@ pub fn probe_kcq_pair(
             "W: proof8 {proof0:#x}/rel8 {release0:#x}, proof9 {proof1:#x}/rel9 {release1:#x}, espera {elapsed:?}"
         ));
         if elapsed.is_none() {
+            // Por defecto no se lee nada (teardown sin lecturas GPU). Con la
+            // captura pedida se leen los 3 registros de fault del GMC (latched,
+            // por SRBM) antes del reset: es el único registro que distingue un
+            // fault de KCQ de una cola que se quedó sin EOP_FLUSH.
+            let pre_fault = if pre_fault {
+                step("W: timeout host; captura pre-reset del fault GMC (opt-in)");
+                Some([
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR),
+                    c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT),
+                ])
+            } else {
+                step("W: timeout host; teardown sin lecturas GPU (plan post-reset opcional)");
+                None
+            };
             return Err(Error::Timeout {
                 proof: proof0 | (proof1 << 16),
                 release: release0 | (release1 << 16),
                 diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, true)),
-                pre_fault: None,
+                pre_fault,
             });
         }
         if host.read32(OUT8_HOST_OFF + 4) != GUARD
@@ -1820,6 +1836,7 @@ mod tests {
     fn run_pair(
         inner: &Rc<RefCell<Inner>>,
         mapped: bool,
+        pre_fault: bool,
     ) -> Result<KcqPairReport, Error> {
         let mut card = FakeCard(inner.clone());
         let mut bar = FakeBar(inner.clone());
@@ -1896,6 +1913,7 @@ mod tests {
             0x5fe,
             Some(&mut map),
             Some(&mut unmap),
+            pre_fault,
             &mut |line| {
                 if line.starts_with("W: timeout host;") {
                     inner.borrow_mut().watch_reads = true;
@@ -1909,7 +1927,7 @@ mod tests {
         let inner = Rc::new(RefCell::new(Inner::new()));
         // Residuo latched de U: CP_HQD_ACTIVE=1 no puede bloquear a W.
         inner.borrow_mut().regs.insert(gmc::CP_HQD_ACTIVE, 1);
-        let report = run_pair(&inner, true).unwrap();
+        let report = run_pair(&inner, true, false).unwrap();
         assert!(report.ok);
         assert_eq!(report.proof, [PROOF, PROOF9]);
         assert_eq!(report.release, [RELEASE, RELEASE9]);
@@ -1930,14 +1948,53 @@ mod tests {
     #[test]
     fn w_without_runlist_maps_never_executes() {
         let inner = Rc::new(RefCell::new(Inner::new()));
-        let error = run_pair(&inner, false).unwrap_err();
-        let Error::Timeout { proof, release, .. } = error else {
+        let error = run_pair(&inner, false, false).unwrap_err();
+        let Error::Timeout { proof, release, pre_fault, .. } = error else {
             panic!("esperaba timeout W");
         };
         assert_eq!(proof, 0, "ni una cola ejecutó sin runlist");
         assert_eq!(release, 0);
+        assert!(pre_fault.is_none());
         // Ningún mapa aceptado: no hay doorbell registrado y no se pidió UNMAP.
         let g = inner.borrow();
         assert!(g.doorbells.is_empty());
+    }
+
+    #[test]
+    fn w_timeout_captures_pre_fault_when_opted_in() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().execute = false;
+        // Fault latente en VMID9 (KCQ) con una VA, para que la captura lo reporte.
+        inner
+            .borrow_mut()
+            .regs
+            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, HWS_VMID9 << 25 | 0x1);
+        inner
+            .borrow_mut()
+            .regs
+            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR, 0x1_005_000);
+        let error = run_pair(&inner, true, true).unwrap_err();
+        let Error::Timeout { pre_fault, .. } = error else {
+            panic!("esperaba Timeout W");
+        };
+        let Some([status, addr, _mcclient]) = pre_fault else {
+            panic!("la captura pre-fault debe estar presente");
+        };
+        assert_eq!(status, HWS_VMID9 << 25 | 0x1);
+        assert_eq!(addr, 0x1_005_000);
+        // Las 3 lecturas del GMC ocurren DESPUÉS del timeout host (opt-in).
+        assert_eq!(inner.borrow().reads_after_host, 3);
+    }
+
+    #[test]
+    fn w_timeout_without_capture_does_not_read_gpu() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().execute = false;
+        let error = run_pair(&inner, true, false).unwrap_err();
+        let Error::Timeout { pre_fault, .. } = error else {
+            panic!("esperaba Timeout W");
+        };
+        assert!(pre_fault.is_none());
+        assert_eq!(inner.borrow().reads_after_host, 0);
     }
 }

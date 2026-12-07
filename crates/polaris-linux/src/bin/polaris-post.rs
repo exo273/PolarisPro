@@ -1619,6 +1619,9 @@ fn kcq2_stage(
 ) {
     const TABLES2: u64 = 0x1300_0000;
     const IOVA2: u64 = 0x4100_0000;
+    // Captura pre-reset de los 3 registros de fault del GMC si W hace timeout
+    // (los latched distinguen un fault de KCQ de una cola sin EOP_FLUSH).
+    let pre_fault = std::env::var("POLARIS_PRE_FAULT").ok().as_deref() == Some("1");
     if memsize < TABLES2 + 2 * kcq::REGION_BYTES {
         summary.push("gfx-W: FALLA (VRAM insuficiente para 2 KCQ)".into());
         save(text, summary);
@@ -1749,19 +1752,29 @@ fn kcq2_stage(
                 ucode_status,
                 Some(&mut map_queue),
                 Some(&mut unmap_queue),
+                pre_fault,
                 &mut |s| paso(s),
             );
             text.push_str(&runlist_log.borrow());
             let report = report.map_err(|e| match e {
-                kcq::Error::Timeout { proof, release, .. } => {
+                kcq::Error::Timeout { proof, release, pre_fault, .. } => {
                     // proof: 16 bits bajos = cola 0 (VMID8), altos = cola 1 (VMID9).
-                    format!(
+                    let mut msg = format!(
                         "Timeout: proof8 {:#x}/proof9 {:#x}, rel8 {:#x}/rel9 {:#x}",
                         proof & 0xffff,
                         proof >> 16,
                         release & 0xffff,
                         release >> 16
-                    )
+                    );
+                    if let Some([status, addr, client]) = pre_fault {
+                        // Fault latched del GMC: distingue un fault de KCQ de una
+                        // cola que no llegó a EOP_FLUSH. vmid = bits 25-29.
+                        let vmid = (status >> 25) & 0x1f;
+                        msg.push_str(&format!(
+                            "; GMC fault status {status:#x} (vmid {vmid}) addr {addr:#x} client {client:#x}"
+                        ));
+                    }
+                    msg
                 }
                 other => format!("{other:?}"),
             })?;
