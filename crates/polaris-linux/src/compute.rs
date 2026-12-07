@@ -168,15 +168,10 @@ pub fn kiq_map_queue(
 ) -> Result<Probe, Error> {
     // Validación completa antes de escribir siquiera el MQD de la KIQ. En
     // particular, KFD usa gpu_addr GART para el IB y gart_mqd_addr para el MQD.
-    let mut check = [0u32; runlist::IB_DWORDS];
-    runlist::build_ib(
-        &mut Stream::new(&mut check),
-        request.queue,
-        request.pd_pfn,
-        request.sh,
-    )
-    .map_err(|_| Error::Layout)?;
-    if !ib.fits(runlist::IB_DWORDS * 4) {
+    let mut check = [0u32; runlist::IB2_DWORDS];
+    runlist::build_request_ib(&mut Stream::new(&mut check), &request)
+        .map_err(|_| Error::Layout)?;
+    if !ib.fits(request.ib_dwords() * 4) {
         return Err(Error::Layout);
     }
     kiq_submit(
@@ -334,15 +329,11 @@ fn kiq_submit(
         }
         Submission::Map { request, ib } => {
             step("KIQ: IB MAP_PROCESS/MAP_QUEUES en GART y RUN_LIST para la KCQ");
-            let mut words = [0u32; runlist::IB_DWORDS];
-            runlist::build_ib(
-                &mut Stream::new(&mut words),
-                request.queue,
-                request.pd_pfn,
-                request.sh,
-            )
-            .expect("IB de runlist prevalidado");
-            for (i, &word) in words.iter().enumerate() {
+            let n = request.ib_dwords();
+            let mut words = [0u32; runlist::IB2_DWORDS];
+            runlist::build_request_ib(&mut Stream::new(&mut words), &request)
+                .expect("IB de runlist prevalidado");
+            for (i, &word) in words[..n].iter().enumerate() {
                 ib.mem.write32(ib.offset + i * 4, word);
             }
             // El MEC fetches el IB mediante GART; que el respaldo host llegue
@@ -356,23 +347,32 @@ fn kiq_submit(
                 ib.gpu_addr,
                 ib.mem,
                 ib.offset,
-                runlist::IB_DWORDS * 4,
+                n * 4,
                 l.end,
                 step,
             )
             .map_err(Error::GartReadback)?;
-            runlist::set_resources(&mut stream, request.vmid_mask).expect("caben");
-            // Sonda de frontera: si el fence final vuelve a faltar, estos dos
-            // valores distinguen SET_RESOURCES del procesamiento de la runlist.
-            runlist::query_status(&mut stream, l.mc(l.kiq_wb + 16), RESOURCES_DONE).expect("caben");
-            gfx::fence_compute(
-                &mut stream,
-                l.mc(l.kiq_wb + 20),
-                u64::from(RESOURCES_RELEASE_SEQ),
-                gfx::FenceFlags::default(),
-            )
-            .expect("caben");
-            runlist::run_list(&mut stream, ib.gpu_addr).expect("IB GART prevalidado");
+            if request.emit_set_resources {
+                // KFD (set_sched_resources): SET_RESOURCES se envía una sola
+                // vez con la máscara completa; el mapa de reconstrucción no
+                // lo reemite.
+                runlist::set_resources(&mut stream, request.vmid_mask, request.queue_mask)
+                    .expect("caben");
+                // Sonda de frontera: si el fence final vuelve a faltar, estos
+                // dos valores distinguen SET_RESOURCES del procesamiento de la
+                // runlist.
+                runlist::query_status(&mut stream, l.mc(l.kiq_wb + 16), RESOURCES_DONE)
+                    .expect("caben");
+                gfx::fence_compute(
+                    &mut stream,
+                    l.mc(l.kiq_wb + 20),
+                    u64::from(RESOURCES_RELEASE_SEQ),
+                    gfx::FenceFlags::default(),
+                )
+                .expect("caben");
+            }
+            runlist::run_list(&mut stream, ib.gpu_addr, n as u32, request.process_cnt())
+                .expect("IB GART prevalidado");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
         Submission::Unmap => {

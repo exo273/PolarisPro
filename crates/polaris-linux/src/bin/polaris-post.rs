@@ -1465,10 +1465,16 @@ fn kcq_stage(
         let operation = (|| -> Result<kcq::KcqReport, String> {
             let runlist_log = std::cell::RefCell::new(String::new());
             let request = polaris_linux::runlist::MapRequest {
-                queue: kcq::queue_map(),
-                pd_pfn: ((fb + TABLES) >> 12) as u32,
+                process: polaris_linux::runlist::ProcessMap {
+                    queue: kcq::queue_map(),
+                    pd_pfn: ((fb + TABLES) >> 12) as u32,
+                    pasid: 1,
+                },
+                preceding: None,
                 sh: [0; 4],
                 vmid_mask: 1 << kcq::HWS_VMID,
+                queue_mask: 1,
+                emit_set_resources: true,
             };
             let mut map_queue =
                 |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, sh: [u32; 4]| {
@@ -1698,16 +1704,28 @@ fn kcq2_stage(
                 wptr_va: kcq::queue_map().wptr_va,
             };
             let request0 = polaris_linux::runlist::MapRequest {
-                queue: kcq::queue_map(),
-                pd_pfn: ((fb + TABLES2) >> 12) as u32,
+                process: polaris_linux::runlist::ProcessMap {
+                    queue: kcq::queue_map(),
+                    pd_pfn: ((fb + TABLES2) >> 12) as u32,
+                    pasid: 1,
+                },
+                preceding: None,
                 sh: [0; 4],
                 vmid_mask: 1 << kcq::HWS_VMID,
+                queue_mask: 1,
+                emit_set_resources: true,
             };
             let request1 = polaris_linux::runlist::MapRequest {
-                queue: queue9,
-                pd_pfn: ((fb + TABLES2 + kcq::REGION_BYTES) >> 12) as u32,
+                process: polaris_linux::runlist::ProcessMap {
+                    queue: queue9,
+                    pd_pfn: ((fb + TABLES2 + kcq::REGION_BYTES) >> 12) as u32,
+                    pasid: 1,
+                },
+                preceding: None,
                 sh: [0; 4],
                 vmid_mask: 1 << kcq::HWS_VMID9,
+                queue_mask: 1,
+                emit_set_resources: true,
             };
             let mut map_queue = |card: &mut dyn Card,
                                  bell: &mut dyn compute::DoorbellBar,

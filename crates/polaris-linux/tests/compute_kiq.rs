@@ -237,7 +237,8 @@ impl Fake {
         })
     }
 
-    /// Lee los 23 dwords del IB por GART, no por un espejo VRAM prellenado.
+    /// Lee el IB por GART (los dwords que RUN_LIST declara), no por un
+    /// espejo VRAM prellenado.
     fn runlist_ib_via_gart(&self) -> Result<Vec<u32>, &'static str> {
         let l = layout();
         let at = self.runlist_position().ok_or("falta RUN_LIST")?;
@@ -252,23 +253,38 @@ impl Fake {
                 .copied()
                 .unwrap_or(0),
         ) << 32;
+        // bitfields4: ib_size (bits 0..19), valid (bit 23), process_cnt (24..27).
+        let flags = self
+            .vram
+            .get(&(l.kiq_ring + (at + 3) * 4))
+            .copied()
+            .unwrap_or(0);
+        let ib_dwords = (flags & 0xfffff) as usize;
+        let process_cnt = (flags >> 24 & 0xf) as usize;
         let offset = self.gart_offset(ib)?;
         let host = self
             .iova_backing
             .as_ref()
             .ok_or("sin backing IOVA para el IB")?;
-        if offset + polaris_linux::runlist::IB_DWORDS * 4 > host.len() {
+        if offset + ib_dwords * 4 > host.len() {
             return Err("el IB queda fuera del backing IOVA");
         }
-        let ib = (0..polaris_linux::runlist::IB_DWORDS)
+        let ib = (0..ib_dwords)
             .map(|i| host.read32(offset + i * 4))
             .collect::<Vec<_>>();
-        if ib[0] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_PROCESS, 14)
-            || ib[16] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_QUEUES, 5)
-            || ib[13] != (1 << 22)
-        // num_queues=1 en bits 22..31 (bitfields10)
-        {
-            return Err("IB GART no contiene MAP_PROCESS + MAP_QUEUES válidos");
+        // KFD: ib_size = process_cnt * (MAP_PROCESS + MAP_QUEUES).
+        if process_cnt == 0 || ib_dwords != process_cnt * polaris_linux::runlist::IB_DWORDS {
+            return Err("RUN_LIST: ib_size y process_cnt no corresponden");
+        }
+        for p in 0..process_cnt {
+            let b = p * polaris_linux::runlist::IB_DWORDS;
+            if ib[b] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_PROCESS, 14)
+                || ib[b + 16] != polaris_pm4::gfx::packet3(polaris_linux::runlist::MAP_QUEUES, 5)
+                || ib[b + 13] != (1 << 22)
+            // num_queues=1 en bits 22..31 (bitfields10)
+            {
+                return Err("IB GART no contiene MAP_PROCESS + MAP_QUEUES válidos");
+            }
         }
         Ok(ib)
     }
@@ -332,10 +348,16 @@ fn missing_ib_gart_pte_prevents_query_and_release() {
         &l,
         0x5fe,
         polaris_linux::runlist::MapRequest {
-            queue,
-            pd_pfn: 1,
+            process: polaris_linux::runlist::ProcessMap {
+                queue,
+                pd_pfn: 1,
+                pasid: 1,
+            },
+            preceding: None,
             sh: [0; 4],
             vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
         },
         gtt_ib(&host),
         &mut |_| {},
@@ -498,10 +520,16 @@ fn runlist_query_without_release_is_not_success() {
         &l,
         0x5fe,
         polaris_linux::runlist::MapRequest {
-            queue,
-            pd_pfn: 1,
+            process: polaris_linux::runlist::ProcessMap {
+                queue,
+                pd_pfn: 1,
+                pasid: 1,
+            },
+            preceding: None,
             sh: [0; 4],
             vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
         },
         gtt_ib(&host),
         &mut |_| {},
@@ -543,10 +571,16 @@ fn mc_runlist_ib_is_rejected_before_any_kiq_write() {
         &l,
         0x5fe,
         polaris_linux::runlist::MapRequest {
-            queue,
-            pd_pfn: 1,
+            process: polaris_linux::runlist::ProcessMap {
+                queue,
+                pd_pfn: 1,
+                pasid: 1,
+            },
+            preceding: None,
             sh: [0; 4],
             vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
         },
         bad_ib,
         &mut |_| {},
@@ -585,10 +619,16 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
         &l,
         0x5fe,
         polaris_linux::runlist::MapRequest {
-            queue,
-            pd_pfn: pd,
+            process: polaris_linux::runlist::ProcessMap {
+                queue,
+                pd_pfn: pd,
+                pasid: 1,
+            },
+            preceding: None,
             sh: [1, 2, 3, 4],
             vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
         },
         gtt_ib(&host),
         &mut |_| {},
@@ -651,6 +691,99 @@ fn mec_runlist_maps_and_unmaps_through_the_existing_kiq() {
     assert_eq!(
         f.vram[&(l.kiq_ring + 6 * 4)],
         polaris_pm4::gfx::packet3(0xa4, 5)
+    );
+}
+
+#[test]
+fn second_map_rebuilds_full_runlist_without_set_resources() {
+    // KFD (map_queues_cpsch + pm_create_runlist_ib): el segundo map envía el
+    // IB completo con TODOS los procesos mapeados (46 dwords) y un solo
+    // RUN_LIST (process_cnt=2); NO reemite SET_RESOURCES y cada proceso se
+    // identifica por su PASID (dos PASID iguales chocan en la runlist).
+    let l = layout();
+    let q0 = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let q1 = polaris_linux::runlist::QueueMap {
+        doorbell_index: 5,
+        mqd_gtt: polaris_linux::gart::GART_START + 6 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let pd = (0xf4_1240_0000_u64 >> 12) as u32;
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    let gart =
+        polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, l.mc_base, host.bus_addr()).unwrap();
+    f.regs.insert(m::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    polaris_linux::gart::enable(&mut f, &gart).unwrap();
+    polaris_linux::gart::map_host_page(&mut f, &gart, 1, host.bus_addr()).unwrap();
+    f.iova_backing = Some(host.clone());
+    let request = polaris_linux::runlist::MapRequest {
+        process: polaris_linux::runlist::ProcessMap {
+            queue: q1,
+            pd_pfn: pd,
+            pasid: 2,
+        },
+        preceding: Some(polaris_linux::runlist::ProcessMap {
+            queue: q0,
+            pd_pfn: pd,
+            pasid: 1,
+        }),
+        sh: [0; 4],
+        vmid_mask: 0,
+        queue_mask: 0,
+        emit_set_resources: false,
+    };
+    let report = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        request,
+        gtt_ib(&host),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.fence, compute::RUNLIST_DONE);
+    // El anillo empieza directo con RUN_LIST: no hay SET_RESOURCES en el
+    // segundo map (KFD solo lo envía en init con la máscara completa).
+    assert_eq!(
+        f.vram[&l.kiq_ring],
+        polaris_pm4::gfx::packet3(0xa5, 2),
+        "el mapa de reconstrucción no reemite SET_RESOURCES"
+    );
+    assert_eq!(f.vram[&(l.kiq_ring + 4 * 4)], polaris_pm4::gfx::packet3(0xa4, 5));
+    // RUN_LIST: ib_size=46, valid=1, process_cnt=2.
+    assert_eq!(f.vram[&(l.kiq_ring + 3 * 4)], 46 | (1 << 23) | (2 << 24));
+    // IB completo por GART: proceso A (pasid 1, cola 4) y luego B
+    // (pasid 2, cola 5).
+    assert_eq!(host.read32(0), polaris_pm4::gfx::packet3(0xa1, 14));
+    assert_eq!(host.read32(4), 0x1400_0001, "proceso A: pasid 1");
+    assert_eq!(host.read32(2 * 4), pd);
+    assert_eq!(host.read32(16 * 4), polaris_pm4::gfx::packet3(0xa2, 5));
+    assert_eq!(host.read32(18 * 4), 16, "doorbell 4 en dwords");
+    assert_eq!(host.read32(19 * 4), q0.mqd_gtt as u32);
+    assert_eq!(host.read32(23 * 4), polaris_pm4::gfx::packet3(0xa1, 14));
+    assert_eq!(host.read32(24 * 4), 0x1400_0002, "proceso B: pasid 2, distinto");
+    assert_eq!(host.read32(39 * 4), polaris_pm4::gfx::packet3(0xa2, 5));
+    assert_eq!(host.read32(41 * 4), 20, "doorbell 5 en dwords");
+    assert_eq!(host.read32(42 * 4), q1.mqd_gtt as u32);
+    assert!(
+        f.runlist_ib_via_gart().is_ok(),
+        "el fake validó el IB completo de 46 dwords por GART"
+    );
+    assert_eq!(
+        *f.bells.lock().unwrap(),
+        vec![(0, 64)],
+        "un solo doorbell por mapa, anillo NOP hasta WPTR=64"
     );
 }
 

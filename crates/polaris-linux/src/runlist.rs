@@ -50,6 +50,9 @@ pub const MAP_QUEUE_DWORDS: usize = 7;
 pub const RUNLIST_DWORDS: usize = 4;
 /// MAP_PROCESS (16) + MAP_QUEUES (7); SET_RESOURCES va aparte en la KIQ.
 pub const IB_DWORDS: usize = 23;
+/// IB de reconstrucción (KFD `pm_create_runlist_ib`): los procesos ya
+/// mapeados más el nuevo.
+pub const IB2_DWORDS: usize = 2 * IB_DWORDS;
 pub const UNMAP_QUEUES: u8 = 0xa3;
 pub const QUERY_STATUS: u8 = 0xa4;
 
@@ -62,23 +65,57 @@ pub struct QueueMap {
     pub wptr_va: u64,
 }
 
+/// Un proceso y su cola en la runlist (`pm4_mes_map_process` +
+/// `pm4_mes_map_queues`). El proceso se identifica por su PASID: dos
+/// procesos con el mismo PASID chocan en la runlist (el segundo
+/// `MAP_PROCESS` sobreescribe el estado del primero).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MapRequest {
+pub struct ProcessMap {
     pub queue: QueueMap,
     pub pd_pfn: u32,
+    pub pasid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapRequest {
+    pub process: ProcessMap,
+    /// Reconstrucción completa de KFD (`pm_create_runlist_ib`): los procesos
+    /// ya mapeados se reemiten antes del nuevo en el mismo IB.
+    pub preceding: Option<ProcessMap>,
     /// SH_MEM_BASES, SH_MEM_CONFIG, SH_MEM_APE1_BASE y SH_MEM_APE1_LIMIT.
     pub sh: [u32; 4],
     /// `res->vmid_mask` de `pm_set_resources_vi`: un bit por VMID KFD (VMID8 =
     /// 1<<8, VMID9 = 1<<9). Sin este campo una segunda cola de usuario no
     /// podría anunciar su VMID al scheduler del MEC.
     pub vmid_mask: u32,
+    /// `res->queue_mask` (32 bits): los slots de CP que el scheduler puede
+    /// usar. KFD pasa el bitmap completo de MEC0 (todos los 32 slots en
+    /// gfx8); con una máscara de un solo slot la segunda cola no tiene slot
+    /// disponible si el primero ya está reservado.
+    pub queue_mask: u64,
+    /// Si este mapa emite `SET_RESOURCES` en la KIQ. KFD solo lo envía en
+    /// init (`set_sched_resources`), nunca en cada `map_queues_cpsch`.
+    pub emit_set_resources: bool,
 }
 
-/// `pm_set_resources_vi` para una cola de usuario. `bitfields2` empaqueta
-/// `vmid_mask:16 | unmap_latency:8 | reserved1:5 | queue_type:3`
-/// (kfd_pm4_headers_vi.h). KFD copia `res->vmid_mask` tal cual
-/// (kfd_packet_manager_vi.c): VMID8 -> 0x2001_0100, VMID9 -> 0x2001_0200.
-pub fn set_resources(s: &mut Stream, vmid_mask: u32) -> Result<(), Full> {
+impl MapRequest {
+    /// Tamaño del IB de este mapa en dwords (un `IB_DWORDS` por proceso).
+    pub fn ib_dwords(&self) -> usize {
+        IB_DWORDS + usize::from(self.preceding.is_some()) * IB_DWORDS
+    }
+    /// `process_cnt` de `pm_runlist_vi`: los procesos TOTALES de la runlist
+    /// tras este mapa (KFD: `process_cnt` en un solo RUN_LIST).
+    pub fn process_cnt(&self) -> u32 {
+        u32::from(self.preceding.is_some()) + 1
+    }
+}
+
+/// `pm_set_resources_vi` para el scheduler de colas de usuario.
+/// `bitfields2` empaqueta `vmid_mask:16 | unmap_latency:8 | reserved1:5 |
+/// queue_type:3` (kfd_pm4_headers_vi.h). KFD copia `res->vmid_mask` y
+/// `res->queue_mask` tal cual (kfd_packet_manager_vi.c): VMID8 ->
+/// 0x2001_0100, VMID9 -> 0x2001_0200.
+pub fn set_resources(s: &mut Stream, vmid_mask: u32, queue_mask: u64) -> Result<(), Full> {
     if vmid_mask >> 16 != 0 {
         return Err(Full);
     }
@@ -88,11 +125,11 @@ pub fn set_resources(s: &mut Stream, vmid_mask: u32) -> Result<(), Full> {
     s.emit(&[
         packet3(SET_RESOURCES, 6),
         bitfields2,
-        // Cola única de esta sonda. El bitmap completo de KFD depende de
-        // cp_queue_bitmap y de la transformación pipe*8+queue del ASIC; no se
-        // sustituye por una máscara inventada. GWS sí es literalmente ~0.
-        1,
-        0,
+        // `res->queue_mask`: los slots de CP (mec*32 + pipe*8 + queue) que el
+        // scheduler puede asignar. KFD: todo el bitmap de MEC0 (32 bits en
+        // gfx8, ver amdgpu_amdkfd.c + set_sched_resources).
+        queue_mask as u32,
+        (queue_mask >> 32) as u32,
         u32::MAX, // gws_mask_lo
         u32::MAX,
         0, // oac_mask
@@ -100,19 +137,25 @@ pub fn set_resources(s: &mut Stream, vmid_mask: u32) -> Result<(), Full> {
     ])
 }
 
-/// `pm_map_process_vi`: un PASID local, un directorio de páginas y una cola.
-/// Los cuatro campos SH_MEM se pasan desde el estado del hardware, no se inventan.
+/// `pm_map_process_vi`: PASID local (bits 0..15), quantum 10 (bits 25..31),
+/// un directorio de páginas y una cola. `pdd->pasid` en KFD es distinto por
+/// proceso; los cuatro campos SH_MEM se pasan desde el estado del hardware,
+/// no se inventan.
 pub fn map_process(
     s: &mut Stream,
+    pasid: u32,
     pd_pfn: u32,
     sh_mem_bases: u32,
     sh_mem_config: u32,
     sh_mem_ape1_base: u32,
     sh_mem_ape1_limit: u32,
 ) -> Result<(), Full> {
+    if pasid >> 16 != 0 {
+        return Err(Full);
+    }
     s.emit(&[
         packet3(MAP_PROCESS, 14),
-        0x1400_0001, // PASID 1 (local de esta sonda), quantum 10 (bits 25..31)
+        pasid | 0x1400_0000, // PASID (bits 0..15), quantum 10 (bits 25..31)
         pd_pfn & 0x0fff_ffff,
         0,
         sh_mem_bases,
@@ -154,30 +197,46 @@ pub fn map_queue(s: &mut Stream, q: QueueMap) -> Result<(), Full> {
     ])
 }
 
-/// `pm_runlist_vi`: RUN_LIST válida para un proceso y un IB de 23 dwords.
-/// KFD pasa `ib_buffer_obj->gpu_addr`, asignado en GART; no una dirección MC.
-pub fn run_list(s: &mut Stream, ib_gtt: u64) -> Result<(), Full> {
-    if !is_gtt(ib_gtt) || ib_gtt & 3 != 0 {
+/// `pm_runlist_vi`: RUN_LIST válida para `process_cnt` procesos y un IB de
+/// `ib_dwords` dwords (reconstrucción completa de la runlist en cada mapa de
+/// KFD). KFD pasa `ib_buffer_obj->gpu_addr`, asignado en GART; no una
+/// dirección MC.
+pub fn run_list(s: &mut Stream, ib_gtt: u64, ib_dwords: u32, process_cnt: u32) -> Result<(), Full> {
+    if !is_gtt(ib_gtt) || ib_gtt & 3 != 0 || process_cnt == 0 || process_cnt >= 16 {
         return Err(Full);
     }
     s.emit(&[
         packet3(RUN_LIST, 2),
         ib_gtt as u32,
         (ib_gtt >> 32) as u32 & 0xffff,
-        IB_DWORDS as u32 | (1 << 23) | (1 << 24), // valid=1, process_cnt=1
+        ib_dwords & 0xfffff | (1 << 23) | (process_cnt << 24), // valid=1
     ])
 }
 
-/// IB completo: MAP_PROCESS + MAP_QUEUES.
-/// El RUN_LIST de la KIQ apunta a estos 23 dwords; SET_RESOURCES es otro
-/// paquete de la KIQ, igual que en `initialize_cpsch` + `pm_send_runlist`.
-pub fn build_ib(s: &mut Stream, q: QueueMap, pd_pfn: u32, sh: [u32; 4]) -> Result<(), Full> {
-    map_process(s, pd_pfn, sh[0], sh[1], sh[2], sh[3])?;
-    map_queue(s, q)
+/// IB completo en el orden de KFD (`pm_create_runlist_ib`): el proceso
+/// precedente (si lo hay) y luego el actual, cada uno con `MAP_PROCESS` +
+/// `MAP_QUEUES`. El RUN_LIST de la KIQ apunta a estos dwords; SET_RESOURCES
+/// es otro paquete de la KIQ, igual que en `initialize_cpsch` +
+/// `pm_send_runlist`.
+pub fn build_request_ib(s: &mut Stream, r: &MapRequest) -> Result<(), Full> {
+    if let Some(p) = r.preceding {
+        map_process(s, p.pasid, p.pd_pfn, r.sh[0], r.sh[1], r.sh[2], r.sh[3])?;
+        map_queue(s, p.queue)?;
+    }
+    map_process(
+        s,
+        r.process.pasid,
+        r.process.pd_pfn,
+        r.sh[0],
+        r.sh[1],
+        r.sh[2],
+        r.sh[3],
+    )?;
+    map_queue(s, r.process.queue)
 }
 
 /// `pm_unmap_queues_vi`: desaloja todas las colas no estáticas. En esta sonda
-/// solo existe la KCQ registrada por `build_ib`, y QUERY_STATUS delimita el fin.
+/// solo existe la KCQ registrada por `build_request_ib`, y QUERY_STATUS delimita el fin.
 pub fn unmap_queues(s: &mut Stream) -> Result<(), Full> {
     s.emit(&[
         packet3(UNMAP_QUEUES, 4),
@@ -216,7 +275,7 @@ mod tests {
         // Valores generados por clang con kfd_pm4_headers_vi.h, no calculados
         // otra vez por la implementación Rust.
         let mut resources = [0u32; 8];
-        set_resources(&mut Stream::new(&mut resources), 1 << 8).unwrap();
+        set_resources(&mut Stream::new(&mut resources), 1 << 8, 1).unwrap();
         assert_eq!(
             resources,
             [
@@ -233,12 +292,24 @@ mod tests {
         );
         // VMID9: solo cambia vmid_mask (bit 9 de bitfields2); el resto es igual.
         let mut resources9 = [0u32; 8];
-        set_resources(&mut Stream::new(&mut resources9), 1 << 9).unwrap();
+        set_resources(&mut Stream::new(&mut resources9), 1 << 9, 1).unwrap();
         assert_eq!(resources9[1], 0x2001_0200, "VMID9 -> vmid_mask bit 9");
         assert_eq!(resources9[0], packet3(SET_RESOURCES, 6));
+        // KFD (amdgpu_amdkfd.c + set_sched_resources): queue_mask completo de
+        // MEC0 (32 slots en gfx8) y la unión de los VMIDs de la sonda.
+        let mut resources2 = [0u32; 8];
+        set_resources(
+            &mut Stream::new(&mut resources2),
+            (1 << 8) | (1 << 9),
+            0xffff,
+        )
+        .unwrap();
+        assert_eq!(resources2[1], 0x2001_0300, "vmid_mask VMID8+VMID9");
+        assert_eq!(resources2[2], 0xffff, "queue_mask_lo = todos los slots de MEC0");
+        assert_eq!(resources2[3], 0, "queue_mask_hi: MEC0 cabe en 32 bits");
         // vmid_mask de 17 bits no cabe en el campo: se rechaza antes de emitir.
         assert_eq!(
-            set_resources(&mut Stream::new(&mut [0u32; 8]), 1 << 16),
+            set_resources(&mut Stream::new(&mut [0u32; 8]), 1 << 16, 0),
             Err(Full)
         );
 
@@ -249,18 +320,24 @@ mod tests {
             wptr_va: 0x1_0000_4004,
         };
         let pd = (0xf4_1240_0000_u64 >> 12) as u32;
-        build_ib(
-            &mut Stream::new(&mut ib),
-            q,
-            pd,
-            [0x1111, 0x2222, 0x3333, 0x4444],
-        )
-        .unwrap();
+        let request = MapRequest {
+            process: ProcessMap {
+                queue: q,
+                pd_pfn: pd,
+                pasid: 1,
+            },
+            preceding: None,
+            sh: [0x1111, 0x2222, 0x3333, 0x4444],
+            vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
+        };
+        build_request_ib(&mut Stream::new(&mut ib), &request).unwrap();
         assert_eq!(
             &ib[..16],
             &[
                 packet3(MAP_PROCESS, 14),
-                0x1400_0001,
+                0x1400_0001, // pasid 1 (bits 0..15), quantum 10 (bits 25..31)
                 pd,
                 0,
                 0x1111,
@@ -294,6 +371,8 @@ mod tests {
         run_list(
             &mut Stream::new(&mut rl),
             crate::gart::GART_START + crate::smu_load::PAGE,
+            23,
+            1,
         )
         .unwrap();
         assert_eq!(
@@ -343,11 +422,113 @@ mod tests {
             Err(Full),
             "KFD pasa q->gart_mqd_addr, no una dirección MC de VRAM"
         );
-        assert_eq!(run_list(&mut Stream::new(&mut [0; 4]), 0x1001), Err(Full));
         assert_eq!(
-            run_list(&mut Stream::new(&mut [0; 4]), 0xf4_1250_0000),
+            run_list(&mut Stream::new(&mut [0; 4]), 0x1001, 23, 1),
+            Err(Full)
+        );
+        assert_eq!(
+            run_list(
+                &mut Stream::new(&mut [0; 4]),
+                0xf4_1250_0000,
+                23,
+                1
+            ),
             Err(Full),
             "RUN_LIST debe apuntar al IB GART, no a MC/VRAM"
         );
+        // process_cnt de 0 o 16 no cabe en el campo de 4 bits de pm_runlist_vi.
+        assert_eq!(
+            run_list(&mut Stream::new(&mut [0; 4]), 0x1000, 23, 0),
+            Err(Full)
+        );
+        assert_eq!(
+            run_list(&mut Stream::new(&mut [0; 4]), 0x1000, 23, 16),
+            Err(Full)
+        );
+    }
+
+    #[test]
+    fn rebuild_runlist_emits_all_processes_with_distinct_pasids() {
+        // KFD (map_queues_cpsch + pm_create_runlist_ib): en cada map se
+        // reconstruye el IB completo con TODOS los procesos mapeados y un solo
+        // RUN_LIST con process_cnt = total. El proceso se identifica por su
+        // PASID: dos procesos con el mismo PASID chocan en la runlist (el
+        // segundo MAP_PROCESS sobreescribe el estado del primero).
+        let q0 = QueueMap {
+            doorbell_index: 4,
+            mqd_gtt: crate::gart::GART_START + 2 * crate::smu_load::PAGE,
+            wptr_va: 0x1_0000_4004,
+        };
+        let q1 = QueueMap {
+            doorbell_index: 5,
+            mqd_gtt: crate::gart::GART_START + 6 * crate::smu_load::PAGE,
+            wptr_va: 0x1_0000_4004,
+        };
+        let pd = (0xf4_1240_0000_u64 >> 12) as u32;
+        let request = MapRequest {
+            process: ProcessMap {
+                queue: q1,
+                pd_pfn: pd,
+                pasid: 2,
+            },
+            preceding: Some(ProcessMap {
+                queue: q0,
+                pd_pfn: pd,
+                pasid: 1,
+            }),
+            sh: [0; 4],
+            vmid_mask: 0,
+            queue_mask: 0,
+            emit_set_resources: false,
+        };
+        assert_eq!(request.ib_dwords(), IB2_DWORDS);
+        assert_eq!(request.process_cnt(), 2);
+        let mut ib = [0u32; IB2_DWORDS];
+        build_request_ib(&mut Stream::new(&mut ib), &request).unwrap();
+        // Proceso 0 (ya en la runlist): pasid 1, luego su cola.
+        assert_eq!(ib[0], packet3(MAP_PROCESS, 14));
+        assert_eq!(ib[1], 0x1400_0001, "pasid 1 en los bits 0..15");
+        assert_eq!(ib[16], packet3(MAP_QUEUES, 5));
+        assert_eq!(ib[18], 4 << 2, "doorbell de la cola 0 en dwords");
+        assert_eq!(ib[19], q0.mqd_gtt as u32);
+        // Proceso 1 (nuevo): PASID distinto (2), luego su cola.
+        assert_eq!(ib[23], packet3(MAP_PROCESS, 14));
+        assert_eq!(ib[24], 0x1400_0002, "pasid 2: proceso distinto");
+        assert_eq!(ib[39], packet3(MAP_QUEUES, 5));
+        assert_eq!(ib[41], 5 << 2, "doorbell de la cola 1 en dwords");
+        assert_eq!(ib[42], q1.mqd_gtt as u32);
+        // RUN_LIST: ib_size=46, valid=1, process_cnt=2.
+        let mut rl = [0u32; 4];
+        run_list(
+            &mut Stream::new(&mut rl),
+            crate::gart::GART_START + crate::smu_load::PAGE,
+            IB2_DWORDS as u32,
+            request.process_cnt(),
+        )
+        .unwrap();
+        assert_eq!(
+            rl,
+            [
+                packet3(RUN_LIST, 2),
+                0x0000_1000,
+                0xff,
+                IB2_DWORDS as u32 | (1 << 23) | (2 << 24)
+            ]
+        );
+        // El mapa inicial (sin precedentes) sigue siendo un solo proceso.
+        let initial = MapRequest {
+            process: ProcessMap {
+                queue: q0,
+                pd_pfn: pd,
+                pasid: 1,
+            },
+            preceding: None,
+            sh: [0; 4],
+            vmid_mask: 1 << 8,
+            queue_mask: 1,
+            emit_set_resources: true,
+        };
+        assert_eq!(initial.ib_dwords(), IB_DWORDS);
+        assert_eq!(initial.process_cnt(), 1);
     }
 }
