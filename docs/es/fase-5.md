@@ -110,6 +110,27 @@ El bloqueo anotado en la fase 0 ("las clases IOKit no ligan con `ld -kext`") no 
 
 **Resultado en macOS 26.7.3 (25G342), 2026-12-07:** el kext arrancó desde la colección auxiliar (`PolarisProUC: start, backend software, estado Rust 2704 bytes`), `ioreg` lo muestra `registered, matched, active` sobre `IOResources`, y `polaris-uc-test` pasó 18 de 18: `INFO` (ABI 1, backend 0), BO de 192 KiB en `0xff00000000`, `VM_MAP` de 128 KiB con 32 PTE, `VM_QUERY` → `0xff00011234` con flags `0x67` (VALID, SYSTEM, SNOOPED, READ, WRITE), `FILL` + fence 1, lectura desde el usuario de 32 768 dwords `0xdeadbeef` con los primeros 64 KiB intactos, y los rechazos esperados (`Busy`, `BadArgument`, `NotFound`, `Unsupported`, BO liberado no mapeable). `kernelmanagerd` registra «invalid codeful kernel extension in the restricted lookup table» por la firma ad-hoc; no impide la carga.
 
+## Etapa Y — recuperar un motor colgado (pendiente de hardware)
+
+Es lo que falta antes de que macOS pueda usar la GPU: probar que un cuelgue se puede deshacer sin reiniciar la máquina. Sigue la escalera de amdgpu en Polaris (`vi_asic_reset_method`, `sdma_v3_0_soft_reset`) con lo que esta tarjeta ofrece:
+
+| Método | Estado |
+|---|---|
+| FLR | no existe (`FLReset-` en `lspci`) |
+| Reset del bus PCIe | vfio-pci ya lo hace al abrir y cerrar (8 veces por corrida, ~140 ms) y deja la tarjeta sin POST; nuestro POST la levantó en todas las corridas |
+| Reset por configuración (amdgpu «legacy», `0x7c`) | descartado: cae en la capacidad PCIe que VFIO virtualiza |
+| BACO | la ROM lo declara (`platform_caps 0x01028000`, bit `0x20000`); no implementado |
+| Soft reset por motor (`SRBM_SOFT_RESET`) | Y1 |
+
+`sudo bash polaris-linux.sh --recuperar` corre al final del mismo proceso VFIO, después de B y E:
+
+- **Y1:** SDMA0 escribe una marca y se queda en un `POLL_REGMEM` (0xfff reintentos, como `pipeline_sync`) sobre una puerta en VRAM que nunca se abre. Desde el host: la marca previa está, la posterior y la fence no, y `SRBM_STATUS2` marca el SDMA ocupado o RPTR quedó antes de WPTR. Después: `sdma_v3_0_enable(false)` + `SRBM_SOFT_RESET` (SDMA|SDMA1, 50 µs), anillo rehecho y una fence nueva. La marca posterior debe seguir en 0: el trabajo colgado se descartó, no terminó.
+- **Y2:** el mismo cuelgue y `VFIO_DEVICE_PCI_HOT_RESET` (reset del bus, con el fd del grupo). Se exige `BIOS_SCRATCH_7` sin POST y se rehace todo: ASIC_Init, firmware del MC con su comprobación, microcódigos por el SMU, B y una fence. La línea `gfx-Y` mide cada tramo.
+
+Un registro que devuelve `0xffffffff` se informa como tarjeta caída. Si Y1 falla, Y2 escala igual al reset del bus. `gfx-Y: OK` exige Y1, un cuelgue real en Y2 y el arranque completo. Offline: el fake modela el `POLL_REGMEM`, que reprogramar el anillo no basta y que solo `SRBM_SOFT_RESET` lo libera, con controles negativos.
+
+**Para macOS** (sin cambios por ahora): `ioreg` muestra `AppleVTD = 0` (sin IOMMU) y la RX 580 es la única GPU, manejada por `AMDRadeonX4000`. Aunque Y pase, el backend GPU del `IOUserClient` necesita además una segunda GPU para la pantalla o trabajar sin pantalla por SSH.
+
 ## Cierre
 
 El criterio de la fase («un buffer se rellena por SDMA y se lee desde espacio de usuario; se mapean y desmapean páginas sparse en caliente») se cumplió en la RX 580 por VFIO (Q/R, y luego S–X), y la interfaz de usuario de macOS existe y funciona: igual que las fases 3 y 4, el cierre corresponde a la prueba VFIO más, aquí, el `IOUserClient` validado en macOS. **Salvedad:** en macOS el backend es software (relleno por CPU); conectarlo a la GPU requiere reclamar la RX 580 desde macOS, que sigue prohibido hasta tener recuperación probada.
@@ -117,7 +138,7 @@ El criterio de la fase («un buffer se rellena por SDMA y se lee desde espacio d
 ### Pendientes que no bloquean
 
 - **U, V y W pasaron en hardware** (tanda completa en `20261207-051234`): KCQ de usuario con fence, preservación de la TLB de VMID2 y dos KCQ concurrentes. **X pasó en hardware** (`20261207-160502`): fallo de página no residente y de protección con IV, limpieza y recuperación.
-- Backend GPU del `IOUserClient`: SDMA/KCQ reales detrás del mismo ABI, cuando macOS pueda reclamar la RX 580 con recuperación probada.
+- Backend GPU del `IOUserClient`: SDMA/KCQ reales detrás del mismo ABI, cuando macOS pueda reclamar la RX 580 con recuperación probada (etapa [Y](#etapa-y--recuperar-un-motor-colgado-pendiente-de-hardware), más una pantalla alternativa).
 - Falta el desalojo de colas de usuario ante un fallo (KFD `kfd_evict_process_device`); X lo demuestra con SDMA.
 
-En el CachyOS live, la tanda completa es `sudo bash polaris-linux.sh --fase5-completa`: activa P/Q/R/S como controles, luego V, T, U, W y X en la misma sesión VFIO. También existen `--tlb`, `--vmid-sweep`, `--kcq`, `--kcq2` y `--fallos` por separado; `--diag-w` captura el CP y las ranuras HQD si W hace timeout. El revisor exige `gfx-P/Q/R/S/T/U: OK` cuando se pidió la tanda; ausencia del resumen, `SALTADO` o `EMPEZADA` son fallo. Para repetir solo el control P: `sudo bash polaris-linux.sh --vmid1`. Para leer cualquier resultado en macOS: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Estas opciones no se mezclan con cargas ni `--shader-probe`.
+En el CachyOS live, la tanda completa es `sudo bash polaris-linux.sh --fase5-completa`: activa P/Q/R/S como controles, luego V, T, U, W y X en la misma sesión VFIO. También existen `--tlb`, `--vmid-sweep`, `--kcq`, `--kcq2` y `--fallos` por separado, y `--recuperar` (Y) va siempre aparte porque resetea la tarjeta; `--diag-w` captura el CP y las ranuras HQD si W hace timeout. El revisor exige `gfx-P/Q/R/S/T/U: OK` cuando se pidió la tanda; ausencia del resumen, `SALTADO` o `EMPEZADA` son fallo. Para repetir solo el control P: `sudo bash polaris-linux.sh --vmid1`. Para leer cualquier resultado en macOS: `cd ~/Proyectos/PolarisPro && bash scripts/revisar-linux.sh`. Estas opciones no se mezclan con cargas ni `--shader-probe`.
