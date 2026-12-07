@@ -76,12 +76,16 @@ pub struct Hang {
 }
 
 impl Hang {
+    /// El motor llegó a la marca previa y se quedó en el sondeo: ni la marca
+    /// posterior ni la fence llegaron, y `SRBM_STATUS2` lo marca ocupado o RPTR
+    /// quedó antes de WPTR (no se sabe si el SDMA en espera cuenta como ocupado).
     pub fn is_hung(&self) -> bool {
         self.before == MARK_BEFORE
             && self.after == 0
             && self.fence == 0
             && self.srbm_status2 != DEAD
-            && self.srbm_status2 & sdma_busy_bits() != 0
+            && self.rptr != DEAD
+            && (self.srbm_status2 & sdma_busy_bits() != 0 || self.rptr != self.wptr)
     }
 }
 
@@ -320,6 +324,28 @@ mod tests {
             trap: false,
         };
         assert!(!rings::sdma_ring_test(&mut g, &l, 0, t, &mut log, &mut |_| {}).passed);
+    }
+
+    #[test]
+    fn a_stalled_ring_counts_even_if_srbm_status2_says_idle() {
+        let h = Hang {
+            before: MARK_BEFORE,
+            rptr: 0x18,
+            wptr: 0x80,
+            ..Hang::default()
+        };
+        assert!(h.is_hung());
+        assert!(!Hang { rptr: 0x80, ..h }.is_hung());
+        assert!(!Hang {
+            after: MARK_AFTER,
+            ..h
+        }
+        .is_hung());
+        assert!(!Hang {
+            srbm_status2: DEAD,
+            ..h
+        }
+        .is_hung());
     }
 
     #[test]
