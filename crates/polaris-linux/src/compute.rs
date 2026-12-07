@@ -169,8 +169,7 @@ pub fn kiq_map_queue(
     // Validación completa antes de escribir siquiera el MQD de la KIQ. En
     // particular, KFD usa gpu_addr GART para el IB y gart_mqd_addr para el MQD.
     let mut check = [0u32; runlist::IB2_DWORDS];
-    runlist::build_request_ib(&mut Stream::new(&mut check), &request)
-        .map_err(|_| Error::Layout)?;
+    runlist::build_request_ib(&mut Stream::new(&mut check), &request).map_err(|_| Error::Layout)?;
     if !ib.fits(request.ib_dwords() * 4) {
         return Err(Error::Layout);
     }

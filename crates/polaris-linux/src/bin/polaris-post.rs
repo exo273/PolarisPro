@@ -1612,12 +1612,11 @@ fn kcq_stage(
 
 /// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9). Cada cola tiene su
 /// propio anillo/EOP/WB/salida (región VRAM `TABLES2`, 2 x REGION_BYTES) y su
-/// IB/MQD por GART (4 PTE). El registro en la runlist del MEC sigue el flujo
-/// de KFD: el primer mapa envía SET_RESOURCES (vmid_mask = unión VMID8|VMID9,
-/// queue_mask = los 32 slots de MEC0) + RUN_LIST (process_cnt=1); el segundo
-/// mapa reconstruye el IB completo con ambos procesos (PASID 1 y 2, 46
-/// dwords) y un RUN_LIST de process_cnt=2, sin reemitir SET_RESOURCES. El
-/// pase exige el fence de ambas.
+/// IB/MQD por GART (4 PTE). El registro en la runlist del MEC sigue
+/// `pm_send_runlist` de KFD: UNA submission KIQ con SET_RESOURCES
+/// (vmid_mask VMID8|VMID9, slots HWS sin la KIQ) y un RUN_LIST con
+/// process_cnt=2 sobre un IB de 46 dwords (PASID 1 y 2). El pase exige el
+/// fence de ambas.
 fn kcq2_stage(
     vfio: &VfioDevice,
     card: &mut dyn Card,
@@ -1685,11 +1684,6 @@ fn kcq2_stage(
             mem: &host,
             offset: kcq::IB8_HOST_OFF,
         };
-        let ib9 = polaris_linux::runlist::GttBuffer {
-            gpu_addr: kcq::IB9_GTT,
-            mem: &host,
-            offset: kcq::IB9_HOST_OFF,
-        };
         let bar = match vfio.map_bar2() {
             Ok(b) => b,
             Err(e) => {
@@ -1707,66 +1701,46 @@ fn kcq2_stage(
                 mqd_gtt: kcq::MQD9_GTT,
                 wptr_va: kcq::queue_map().wptr_va,
             };
-            let request0 = polaris_linux::runlist::MapRequest {
-                process: polaris_linux::runlist::ProcessMap {
-                    queue: kcq::queue_map(),
-                    pd_pfn: ((fb + TABLES2) >> 12) as u32,
-                    pasid: 1,
-                },
-                preceding: None,
-                sh: [0; 4],
-                // KFD (set_sched_resources): la máscara de VMIDs es la unión
-                // de los que se van a mapear, y queue_mask cubre todos los
-                // slots de MEC0 (32 en gfx8, amdgpu_amdkfd.c).
-                vmid_mask: (1 << kcq::HWS_VMID) | (1 << kcq::HWS_VMID9),
-                queue_mask: 0xffff,
-                emit_set_resources: true,
-            };
-            let request1 = polaris_linux::runlist::MapRequest {
+            // Una sola runlist con los dos procesos, como pm_send_runlist de
+            // KFD: SET_RESOURCES (unión de VMIDs, slots HWS sin la KIQ) + IB de
+            // 46 dwords [MAP_PROCESS pasid 1 + MAP_QUEUES cola 8, MAP_PROCESS
+            // pasid 2 + MAP_QUEUES cola 9] + un RUN_LIST con process_cnt=2.
+            // KFD nunca envía un RUN_LIST con una runlist activa; el segundo
+            // RUN_LIST encima colgó la KIQ (run 20261207-032859, RPTR 4).
+            let request = polaris_linux::runlist::MapRequest {
                 process: polaris_linux::runlist::ProcessMap {
                     queue: queue9,
                     pd_pfn: ((fb + TABLES2 + kcq::REGION_BYTES) >> 12) as u32,
-                    // PASID distinto: KFD usa pdd->pasid por proceso; con el
-                    // mismo PASID el segundo MAP_PROCESS sobreescribe el
-                    // estado del primer proceso en la runlist.
                     pasid: 2,
                 },
-                // Reconstrucción completa de KFD (pm_create_runlist_ib): el IB
-                // del segundo mapa lleva el proceso 0 (pasid 1) + el nuevo,
-                // y el RUN_LIST declara process_cnt=2. Sin SET_RESOURCES: KFD
-                // solo lo envía en init (map_queues_cpsch no lo reemite).
                 preceding: Some(polaris_linux::runlist::ProcessMap {
                     queue: kcq::queue_map(),
                     pd_pfn: ((fb + TABLES2) >> 12) as u32,
                     pasid: 1,
                 }),
                 sh: [0; 4],
-                vmid_mask: 0,
-                queue_mask: 0,
-                emit_set_resources: false,
+                vmid_mask: (1 << kcq::HWS_VMID) | (1 << kcq::HWS_VMID9),
+                queue_mask: polaris_linux::runlist::HWS_QUEUE_MASK,
+                emit_set_resources: true,
             };
-            let mut map_queue = |card: &mut dyn Card,
-                                 bell: &mut dyn compute::DoorbellBar,
-                                 idx: usize,
-                                 sh: [u32; 4]| {
-                let (request, ib) = if idx == 0 {
-                    (request0, ib8)
-                } else {
-                    (request1, ib9)
+            let mut map_queue =
+                |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, sh: [u32; 4]| {
+                    let map = compute::kiq_map_queue(
+                        card,
+                        Some(bell),
+                        &compute_layout,
+                        ucode_status,
+                        polaris_linux::runlist::MapRequest { sh, ..request },
+                        ib8,
+                        &mut |s| paso(s),
+                    )
+                    .map_err(|e| format!("runlist/MAP_QUEUES 2 procesos: {e:?}"))?;
+                    let _ = writeln!(
+                        runlist_log.borrow_mut(),
+                        "W runlist map (2 procesos): {map:?}"
+                    );
+                    Ok(())
                 };
-                let map = compute::kiq_map_queue(
-                    card,
-                    Some(bell),
-                    &compute_layout,
-                    ucode_status,
-                    polaris_linux::runlist::MapRequest { sh, ..request },
-                    ib,
-                    &mut |s| paso(s),
-                )
-                .map_err(|e| format!("runlist/MAP_QUEUES cola {idx}: {e:?}"))?;
-                let _ = writeln!(runlist_log.borrow_mut(), "W runlist map cola {idx}: {map:?}");
-                Ok(())
-            };
             let mut unmap_queue = |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar| {
                 let unmap = compute::kiq_unmap_queue(
                     card,

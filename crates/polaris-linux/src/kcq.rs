@@ -120,15 +120,13 @@ pub fn queue_map() -> QueueMap {
 pub type RunlistFn<'a> =
     dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<(), String> + 'a;
 
-/// W: closures de mapa/desalojo de una de las dos colas concurrentes. El `usize`
-/// es el índice de la cola (0 = VMID8, 1 = VMID9); el host construye el
-/// MapRequest/IB de esa cola y lanza una KIQ submission por llamada.
-pub type MapQueue2Fn<'a> = dyn FnMut(
-    &mut dyn Card,
-    &mut dyn DoorbellBar,
-    usize,
-    [u32; 4],
-) -> Result<(), String> + 'a;
+/// W: mapa único de las dos colas concurrentes. Igual que `pm_send_runlist`
+/// de KFD con dos procesos: UNA submission KIQ (SET_RESOURCES + un RUN_LIST
+/// con process_cnt=2). KFD nunca envía RUN_LIST con una runlist activa
+/// (`map_queues_cpsch` sale si `active_runlist`); en el HW un segundo
+/// RUN_LIST encima de la primera dejó la KIQ colgada (run 20261207-032859).
+pub type MapQueue2Fn<'a> =
+    dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<(), String> + 'a;
 pub type UnmapQueue2Fn<'a> =
     dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar) -> Result<(), String> + 'a;
 
@@ -776,7 +774,9 @@ pub fn probe_kcq_pair(
         // Las ranuras las asigna el MEC (no las duplica); si no puede
         // asignar, el fence del mapa de W timeouts limpio. Se registra y se
         // continúa.
-        step(&format!("W: MEC1/pipe0/q0 ACTIVE {active:#x} (residuo latched de U; continúo)"));
+        step(&format!(
+            "W: MEC1/pipe0/q0 ACTIVE {active:#x} (residuo latched de U; continúo)"
+        ));
     }
     let fb = mc_base;
     let idx = |reg: u32| (reg - g::CP_MQD_BASE_ADDR) as usize + 128;
@@ -816,15 +816,12 @@ pub fn probe_kcq_pair(
     c.reg_write(o::SRBM_GFX_CNTL, srbm);
     let mut vram = Vram::new();
     for q in 0..2 {
-        step(&format!("W: cola {q} (VMID{}): PD/PT + ring/EOP/WB/salida", vmid[q]));
-        let vm = Vm::with_tables(
-            vmid[q],
-            fb + tables[q],
-            fb + tables[q] + PD_BYTES,
-            VA,
-            1,
-        )
-        .map_err(|e| Error::Layout(format!("VM: {e:?}")))?;
+        step(&format!(
+            "W: cola {q} (VMID{}): PD/PT + ring/EOP/WB/salida",
+            vmid[q]
+        ));
+        let vm = Vm::with_tables(vmid[q], fb + tables[q], fb + tables[q] + PD_BYTES, VA, 1)
+            .map_err(|e| Error::Layout(format!("VM: {e:?}")))?;
         for off in (0..PD_BYTES).step_by(4) {
             vram.write32(c, tables[q] + off, 0);
         }
@@ -898,9 +895,8 @@ pub fn probe_kcq_pair(
         for i in [23, 24, 26, 27] {
             mqd[i] = u32::MAX;
         }
-        mqd[idx(g::CP_HQD_PERSISTENT_STATE)] =
-            f::CP_HQD_PERSISTENT_STATE::PRELOAD_REQ.set(0, 1)
-                | f::CP_HQD_PERSISTENT_STATE::PRELOAD_SIZE.set(0, 0x53);
+        mqd[idx(g::CP_HQD_PERSISTENT_STATE)] = f::CP_HQD_PERSISTENT_STATE::PRELOAD_REQ.set(0, 1)
+            | f::CP_HQD_PERSISTENT_STATE::PRELOAD_SIZE.set(0, 0x53);
         mqd[idx(g::CP_MQD_BASE_ADDR)] = mqd_gtt[q] as u32 & !3;
         mqd[idx(g::CP_MQD_BASE_ADDR_HI)] = (mqd_gtt[q] >> 32) as u32;
         mqd[idx(g::CP_MQD_CONTROL)] = f::CP_MQD_CONTROL::MTYPE.set(1 << 8, 3);
@@ -916,16 +912,16 @@ pub fn probe_kcq_pair(
         mqd[idx(g::CP_HQD_PQ_RPTR_REPORT_ADDR_HI)] = (VA_WB >> 32) as u32 & 0xffff;
         mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR)] = (VA_WB + 4) as u32 & !3;
         mqd[idx(g::CP_HQD_PQ_WPTR_POLL_ADDR_HI)] = ((VA_WB + 4) >> 32) as u32 & 0xffff;
-        mqd[idx(g::CP_HQD_PQ_DOORBELL_CONTROL)] =
-            f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET.set(
+        mqd[idx(g::CP_HQD_PQ_DOORBELL_CONTROL)] = f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET
+            .set(
                 f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_EN.set(0, 0),
                 doorbell[q],
             );
         let eop = VA_EOP >> 8;
         mqd[idx(g::CP_HQD_EOP_BASE_ADDR)] = eop as u32;
         mqd[idx(g::CP_HQD_EOP_BASE_ADDR_HI)] = (eop >> 32) as u32;
-        mqd[idx(g::CP_HQD_EOP_CONTROL)] = f::CP_HQD_EOP_CONTROL::EOP_SIZE.set(0, 9)
-            | f::CP_HQD_EOP_CONTROL::MTYPE.set(0, 3);
+        mqd[idx(g::CP_HQD_EOP_CONTROL)] =
+            f::CP_HQD_EOP_CONTROL::EOP_SIZE.set(0, 9) | f::CP_HQD_EOP_CONTROL::MTYPE.set(0, 3);
         mqd[idx(g::CP_HQD_IB_CONTROL)] = f::CP_HQD_IB_CONTROL::MIN_IB_AVAIL_SIZE.set(0, 3)
             | f::CP_HQD_IB_CONTROL::MTYPE.set(0, 3);
         mqd[idx(g::CP_HQD_IQ_TIMER)] = f::CP_HQD_IQ_TIMER::MTYPE.set(0, 3);
@@ -990,12 +986,9 @@ pub fn probe_kcq_pair(
     );
     let result = (|| -> Result<KcqPairReport, Error> {
         if let Some(map_queue) = map_queue {
-            step("W: recursos listos; MAP_PROCESS/MAP_QUEUES de las 2 colas vía KIQ");
-            for q in 0..2 {
-                map_queue(c, bar, q, sh_mem)
-                    .map_err(|e| Error::Check(format!("HWS cola {q}: {e}")))?;
-            }
-            step("W: runlists de VMID8 y VMID9 confirmadas");
+            step("W: recursos listos; una runlist con los 2 procesos vía KIQ");
+            map_queue(c, bar, sh_mem).map_err(|e| Error::Check(format!("HWS runlist W: {e}")))?;
+            step("W: runlist con VMID8 y VMID9 confirmada");
         }
         c.reg_write(o::SRBM_GFX_CNTL, srbm);
         c.reg_write(
@@ -1068,8 +1061,7 @@ pub fn probe_kcq_pair(
         if let Some(unmap_queue) = unmap_queue {
             // UNMAP_QUEUES con queue_sel=unmap_all: desaloja las dos colas a la vez.
             step("W: ejecución verificada; UNMAP_QUEUES (todas) vía KIQ");
-            unmap_queue(c, bar)
-                .map_err(|e| Error::Check(format!("HWS desalojo: {e}")))?;
+            unmap_queue(c, bar).map_err(|e| Error::Check(format!("HWS desalojo: {e}")))?;
         }
         Ok(KcqPairReport {
             ok: active != 0,
@@ -1111,7 +1103,10 @@ mod tests {
             IB9_HOST_OFF,
             MQD9_HOST_OFF,
         ];
-        let unique = offs.iter().cloned().collect::<std::collections::HashSet<_>>();
+        let unique = offs
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         assert_eq!(offs.len(), unique.len(), "páginas host solapadas");
         // Cada cola tiene su triple (out, IB, MQD) en páginas consecutivas.
         assert_eq!(
@@ -1124,7 +1119,10 @@ mod tests {
         );
         // GTT: los 4 PTE (IB/MQD x2) son distintos y dentro del GART.
         let gtts = [IB8_GTT, MQD8_GTT, IB9_GTT, MQD9_GTT];
-        let unique_g = gtts.iter().cloned().collect::<std::collections::HashSet<_>>();
+        let unique_g = gtts
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         assert_eq!(gtts.len(), unique_g.len(), "PTE GART solapados");
         assert_eq!(IB8_GTT, crate::gart::GART_START + PAGE);
         assert_eq!(MQD9_GTT, crate::gart::GART_START + 4 * PAGE);
@@ -1195,6 +1193,9 @@ mod tests {
         // doorbell -> (GTT del MQD, VMID de la cola): la JT que el MEC arma al
         // procesar MAP_QUEUES (el callback de mapa lo registra en el fake).
         doorbells: std::collections::HashMap<usize, (u64, u32)>,
+        // W: runlist activa en el MEC y número de RUN_LIST enviados.
+        runlist_active: bool,
+        map_calls: u32,
     }
 
     impl Inner {
@@ -1221,6 +1222,8 @@ mod tests {
                 gart_table_mc: MC + 0x1280_0000,
                 published_wptr: 0,
                 doorbells: std::collections::HashMap::new(),
+                runlist_active: false,
+                map_calls: 0,
             }
         }
 
@@ -1521,7 +1524,8 @@ mod tests {
             assert_eq!(ib_host, IOVA + RUNLIST_IB_HOST_OFFSET as u64);
             assert!(g.translate_va(HWS_VMID, VA_RING).is_some());
             assert_ne!(
-                g.translate_va(HWS_VMID, VA_RING).unwrap().1 & polaris_pro_core::vm::pte::EXECUTABLE,
+                g.translate_va(HWS_VMID, VA_RING).unwrap().1
+                    & polaris_pro_core::vm::pte::EXECUTABLE,
                 0
             );
             assert_ne!(*g.regs.get(&m::VM_CONTEXT1_CNTL).unwrap() & 1, 0);
@@ -1534,7 +1538,8 @@ mod tests {
             g.mapped = runlist_present;
             if runlist_present {
                 // MAP_QUEUES aceptada: el MEC registra doorbell -> (MQD, VMID).
-                g.doorbells.insert(DOORBELL_INDEX as usize, (HWS_MQD_GTT, HWS_VMID));
+                g.doorbells
+                    .insert(DOORBELL_INDEX as usize, (HWS_MQD_GTT, HWS_VMID));
             }
             Ok(())
         };
@@ -1644,9 +1649,7 @@ mod tests {
         // flag CP_HQD_ACTIVE latched en 1 tras el UNMAP es esperado en este
         // HW y no se intenta limpiar (ver corrida 233231).
         assert!(g.writes.iter().all(|&(r, _)| {
-            r != gmc::CP_HQD_DEQUEUE_REQUEST
-                && r != gmc::CP_HQD_PQ_RPTR
-                && r != gmc::CP_HQD_PQ_WPTR
+            r != gmc::CP_HQD_DEQUEUE_REQUEST && r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
         }));
     }
 
@@ -1855,49 +1858,60 @@ mod tests {
             (3, IB9_HOST_OFF),
             (4, MQD9_HOST_OFF),
         ] {
-            crate::gart::map_host_page(&mut card, &gart, pte_index, IOVA2 + offset as u64)
-                .unwrap();
+            crate::gart::map_host_page(&mut card, &gart, pte_index, IOVA2 + offset as u64).unwrap();
         }
         inner.borrow_mut().gart_table_mc = gart.table_mc;
-        let mut map = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, idx: usize, _sh: [u32; 4]| {
+        let mut map = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
             let mut g = inner.borrow_mut();
-            let (mqd_gtt, vmid, doorbell) = if idx == 0 {
-                (MQD8_GTT, HWS_VMID, DOORBELL_INDEX)
-            } else {
-                (MQD9_GTT, HWS_VMID9, DOORBELL9_INDEX)
-            };
-            // El MEC lee el MQD de esta cola por GART/VMID0: los campos clave
-            // deben ser los de ESTA cola.
-            let w = |reg: u32| -> u32 {
-                let host = g
-                    .gart_host_addr(mqd_gtt)
-                    .expect("MAP_QUEUES no puede leer un MQD sin PTE GART");
-                *g.host
-                    .borrow()
-                    .get(&(host + ((reg - g::CP_MQD_BASE_ADDR) as u64 + 128) * 4))
-                    .unwrap_or(&0)
-            };
-            assert_eq!(w(g::CP_HQD_VMID), vmid, "MQD cola {idx}: VMID equivocado");
-            assert_eq!(
-                f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET.get(w(g::CP_HQD_PQ_DOORBELL_CONTROL)),
-                doorbell,
-                "MQD cola {idx}: doorbell equivocado"
+            // Modelo de KFD/MEC: un RUN_LIST encima de una runlist activa
+            // cuelga la KIQ (HW run 20261207-032859).
+            assert!(
+                g.doorbells.is_empty() && !g.runlist_active,
+                "RUN_LIST con una runlist activa: KFD desaloja antes"
             );
-            assert_eq!(
-                w(g::CP_HQD_PQ_WPTR),
-                0,
-                "HWS: WPTR no publicado antes del mapa (cola {idx})"
-            );
-            // Sin área de CWSR ni CTX_SAVE, un tick de quantum expira la cola
-            // al punto de chequeo; con dos colas pendientas el MEC las puede
-            // matar entre sí. amdgpu/KFD solo habilita quantum con área.
-            assert_eq!(
-                f::CP_HQD_QUANTUM::QUANTUM_EN.get(w(g::CP_HQD_QUANTUM)),
-                0,
-                "MQD cola {idx}: quantum debe ir deshabilitado (sin CWSR/CTX_SAVE)"
-            );
-            if mapped {
-                g.doorbells.insert(doorbell as usize, (mqd_gtt, vmid));
+            g.runlist_active = true;
+            g.map_calls += 1;
+            for (idx, (mqd_gtt, vmid, doorbell)) in [
+                (MQD8_GTT, HWS_VMID, DOORBELL_INDEX),
+                (MQD9_GTT, HWS_VMID9, DOORBELL9_INDEX),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // El MEC lee el MQD de esta cola por GART/VMID0: los campos clave
+                // deben ser los de ESTA cola.
+                let w = |reg: u32| -> u32 {
+                    let host = g
+                        .gart_host_addr(mqd_gtt)
+                        .expect("MAP_QUEUES no puede leer un MQD sin PTE GART");
+                    *g.host
+                        .borrow()
+                        .get(&(host + ((reg - g::CP_MQD_BASE_ADDR) as u64 + 128) * 4))
+                        .unwrap_or(&0)
+                };
+                assert_eq!(w(g::CP_HQD_VMID), vmid, "MQD cola {idx}: VMID equivocado");
+                assert_eq!(
+                    f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET
+                        .get(w(g::CP_HQD_PQ_DOORBELL_CONTROL)),
+                    doorbell,
+                    "MQD cola {idx}: doorbell equivocado"
+                );
+                assert_eq!(
+                    w(g::CP_HQD_PQ_WPTR),
+                    0,
+                    "HWS: WPTR no publicado antes del mapa (cola {idx})"
+                );
+                // Sin área de CWSR ni CTX_SAVE, un tick de quantum expira la cola
+                // al punto de chequeo; con dos colas pendientas el MEC las puede
+                // matar entre sí. amdgpu/KFD solo habilita quantum con área.
+                assert_eq!(
+                    f::CP_HQD_QUANTUM::QUANTUM_EN.get(w(g::CP_HQD_QUANTUM)),
+                    0,
+                    "MQD cola {idx}: quantum debe ir deshabilitado (sin CWSR/CTX_SAVE)"
+                );
+                if mapped {
+                    g.doorbells.insert(doorbell as usize, (mqd_gtt, vmid));
+                }
             }
             Ok(())
         };
@@ -1905,6 +1919,7 @@ mod tests {
             let mut g = inner.borrow_mut();
             assert_eq!(g.doorbells.len(), 2, "UNMAP sin los dos mapas previos");
             g.doorbells.clear();
+            g.runlist_active = false;
             Ok(())
         };
         probe_kcq_pair(
@@ -1946,13 +1961,21 @@ mod tests {
         assert_eq!(h.get(&(IOVA2 + OUT9_HOST_OFF as u64 + 8)), Some(&RELEASE9));
         // El UNMAP desalojó las dos colas.
         assert!(g.doorbells.is_empty());
+        // Una sola runlist para las dos colas (KFD pm_send_runlist).
+        assert_eq!(g.map_calls, 1, "W debe enviar un solo RUN_LIST");
     }
 
     #[test]
     fn w_without_runlist_maps_never_executes() {
         let inner = Rc::new(RefCell::new(Inner::new()));
         let error = run_pair(&inner, false, false).unwrap_err();
-        let Error::Timeout { proof, release, pre_fault, .. } = error else {
+        let Error::Timeout {
+            proof,
+            release,
+            pre_fault,
+            ..
+        } = error
+        else {
             panic!("esperaba timeout W");
         };
         assert_eq!(proof, 0, "ni una cola ejecutó sin runlist");
@@ -1968,10 +1991,10 @@ mod tests {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().execute = false;
         // Fault latente en VMID9 (KCQ) con una VA, para que la captura lo reporte.
-        inner
-            .borrow_mut()
-            .regs
-            .insert(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS, HWS_VMID9 << 25 | 0x1);
+        inner.borrow_mut().regs.insert(
+            m::VM_CONTEXT1_PROTECTION_FAULT_STATUS,
+            HWS_VMID9 << 25 | 0x1,
+        );
         inner
             .borrow_mut()
             .regs
