@@ -860,6 +860,14 @@ fn hang_and_reset(
     let t = std::time::Instant::now();
     reset_queue(c, bar, state.sh_mem).map_err(|e| Error::Check(format!("reset_queues: {e}")))?;
     let reset_us = t.elapsed().as_micros() as u64;
+    // kiq_submit deja MEC1 en HALT al salir. Con el MEC detenido nadie sondea
+    // la puerta y "no continuó" sería vacío: se reanuda antes de abrirla.
+    step("KCQ: MEC1 corriendo para que una cola viva pudiera seguir");
+    c.reg_write(
+        g::CP_MEC_CNTL,
+        f::CP_MEC_CNTL::MEC_ME1_HALT.set(state.mec, 0),
+    );
+    c.delay_us(50);
     step("KCQ: abrir la puerta; la cola descartada no puede seguir");
     vram.write32(c, tables_vram + WB_OFF + GATE_OFF, 1);
     flush_hdp(c);
@@ -1616,9 +1624,13 @@ mod tests {
                 b::MM_DATA => {
                     let index = g.index;
                     g.vram.insert(index, v);
-                    // Una cola viva detenida en la puerta la vuelve a sondear.
+                    // Una cola viva detenida en la puerta la vuelve a sondear,
+                    // pero solo si el MEC1 corre (con ME1_HALT nadie sondea).
+                    let mec = g.regs.get(&g::CP_MEC_CNTL).copied().unwrap_or(0);
                     if let Some((vmid, at)) = g.waiting {
-                        g.exec_from(vmid, at);
+                        if f::CP_MEC_CNTL::MEC_ME1_HALT.get(mec) == 0 {
+                            g.exec_from(vmid, at);
+                        }
                     }
                 }
                 gmc::CP_HQD_DEQUEUE_REQUEST if v != 0 && g.dequeue_completes => {
@@ -1791,7 +1803,10 @@ mod tests {
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
-        let mut reset = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
+        let mut reset = |c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
+            // kiq_submit termina con su teardown: MEC1 en HALT.
+            let mec = c.reg_read(g::CP_MEC_CNTL);
+            c.reg_write(g::CP_MEC_CNTL, f::CP_MEC_CNTL::MEC_ME1_HALT.set(mec, 1));
             let mut g = inner.borrow_mut();
             assert!(g.mapped, "reset_queues sin runlist previa");
             g.reset_calls += 1;
