@@ -760,7 +760,10 @@ fn second_map_rebuilds_full_runlist_without_set_resources() {
         polaris_pm4::gfx::packet3(0xa5, 2),
         "el mapa de reconstrucción no reemite SET_RESOURCES"
     );
-    assert_eq!(f.vram[&(l.kiq_ring + 4 * 4)], polaris_pm4::gfx::packet3(0xa4, 5));
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 4 * 4)],
+        polaris_pm4::gfx::packet3(0xa4, 5)
+    );
     // RUN_LIST: ib_size=46, valid=1, process_cnt=2.
     assert_eq!(f.vram[&(l.kiq_ring + 3 * 4)], 46 | (1 << 23) | (2 << 24));
     // IB completo por GART: proceso A (pasid 1, cola 4) y luego B
@@ -772,7 +775,11 @@ fn second_map_rebuilds_full_runlist_without_set_resources() {
     assert_eq!(host.read32(18 * 4), 16, "doorbell 4 en dwords");
     assert_eq!(host.read32(19 * 4), q0.mqd_gtt as u32);
     assert_eq!(host.read32(23 * 4), polaris_pm4::gfx::packet3(0xa1, 14));
-    assert_eq!(host.read32(24 * 4), 0x1400_0002, "proceso B: pasid 2, distinto");
+    assert_eq!(
+        host.read32(24 * 4),
+        0x1400_0002,
+        "proceso B: pasid 2, distinto"
+    );
     assert_eq!(host.read32(39 * 4), polaris_pm4::gfx::packet3(0xa2, 5));
     assert_eq!(host.read32(41 * 4), 20, "doorbell 5 en dwords");
     assert_eq!(host.read32(42 * 4), q1.mqd_gtt as u32);
@@ -785,6 +792,87 @@ fn second_map_rebuilds_full_runlist_without_set_resources() {
         vec![(0, 64)],
         "un solo doorbell por mapa, anillo NOP hasta WPTR=64"
     );
+}
+
+#[test]
+fn w_single_runlist_maps_both_processes_after_set_resources() {
+    // W como pm_send_runlist de KFD: UNA submission con SET_RESOURCES (unión
+    // de VMIDs, slots HWS sin la KIQ) y un RUN_LIST con process_cnt=2 sobre
+    // un IB de 46 dwords. Nunca un segundo RUN_LIST con la runlist activa.
+    let l = layout();
+    let q0 = polaris_linux::runlist::QueueMap {
+        doorbell_index: 4,
+        mqd_gtt: polaris_linux::gart::GART_START + 2 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let q1 = polaris_linux::runlist::QueueMap {
+        doorbell_index: 5,
+        mqd_gtt: polaris_linux::gart::GART_START + 4 * 4096,
+        wptr_va: 0x1_0000_4004,
+    };
+    let pd = (0xf4_1240_0000_u64 >> 12) as u32;
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let host = TestHost::default();
+    let gart =
+        polaris_linux::gart::GartLayout::new(GART_TABLE_VRAM, l.mc_base, host.bus_addr()).unwrap();
+    f.regs.insert(m::MC_VM_FB_LOCATION, 0xf5ff_f400);
+    polaris_linux::gart::enable(&mut f, &gart).unwrap();
+    polaris_linux::gart::map_host_page(&mut f, &gart, 1, host.bus_addr()).unwrap();
+    f.iova_backing = Some(host.clone());
+    let request = polaris_linux::runlist::MapRequest {
+        process: polaris_linux::runlist::ProcessMap {
+            queue: q1,
+            pd_pfn: pd + 0x47,
+            pasid: 2,
+        },
+        preceding: Some(polaris_linux::runlist::ProcessMap {
+            queue: q0,
+            pd_pfn: pd,
+            pasid: 1,
+        }),
+        sh: [0; 4],
+        vmid_mask: (1 << 8) | (1 << 9),
+        queue_mask: polaris_linux::runlist::HWS_QUEUE_MASK,
+        emit_set_resources: true,
+    };
+    let report = compute::kiq_map_queue(
+        &mut f,
+        Some(&mut bell),
+        &l,
+        0x5fe,
+        request,
+        gtt_ib(&host),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.fence, compute::RUNLIST_DONE);
+    let ring = |i: u64| f.vram[&(l.kiq_ring + i * 4)];
+    assert_eq!(ring(0), polaris_pm4::gfx::packet3(0xa0, 6), "SET_RESOURCES");
+    assert_eq!(ring(1), 0x2001_0300, "vmid_mask VMID8|VMID9");
+    assert_eq!(ring(2), 0xff, "queue_mask sin el slot de la KIQ (bit 8)");
+    assert_eq!(ring(22), polaris_pm4::gfx::packet3(0xa5, 2), "un RUN_LIST");
+    assert_eq!(
+        ring(25),
+        46 | (1 << 23) | (2 << 24),
+        "ib_size 46, process_cnt 2"
+    );
+    let runlists = (0..64)
+        .filter(|&i| {
+            f.vram.get(&(l.kiq_ring + i * 4)).copied() == Some(polaris_pm4::gfx::packet3(0xa5, 2))
+        })
+        .count();
+    assert_eq!(runlists, 1, "un solo RUN_LIST para las dos colas");
+    assert_eq!(host.read32(4), 0x1400_0001);
+    assert_eq!(host.read32(24 * 4), 0x1400_0002);
+    assert_eq!(host.read32(25 * 4), pd + 0x47, "PD propio del proceso B");
+    assert!(f.runlist_ib_via_gart().is_ok());
+    assert_eq!(*f.bells.lock().unwrap(), vec![(0, 64)]);
 }
 
 #[test]

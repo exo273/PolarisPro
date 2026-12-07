@@ -53,6 +53,14 @@ pub const IB_DWORDS: usize = 23;
 /// IB de reconstrucción (KFD `pm_create_runlist_ib`): los procesos ya
 /// mapeados más el nuevo.
 pub const IB2_DWORDS: usize = 2 * IB_DWORDS;
+/// Bit de `queue_mask` (mec*32 + pipe*8 + queue, `amdgpu_queue_mask_bit_to_set_resource_bit`)
+/// de nuestra KIQ: MEC1/pipe1/q0. amdgpu la pone en MEC2 (`amdgpu_gfx_kiq_acquire`),
+/// fuera de la máscara de KFD; aquí comparte MEC1, así que el HWS no debe poder
+/// asignar ese slot a una cola de usuario.
+pub const KIQ_QUEUE_BIT: u32 = 8;
+/// Slots de HWS para colas de usuario: MEC1/pipe0, colas 0..7. Excluye la KIQ
+/// (bit 8) y deja al MEC elegir entre 8 slots (KFD: `cp_queue_bitmap`).
+pub const HWS_QUEUE_MASK: u64 = 0xff;
 pub const UNMAP_QUEUES: u8 = 0xa3;
 pub const QUERY_STATUS: u8 = 0xa4;
 
@@ -305,7 +313,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resources2[1], 0x2001_0300, "vmid_mask VMID8+VMID9");
-        assert_eq!(resources2[2], 0xffff, "queue_mask_lo = todos los slots de MEC0");
+        assert_eq!(
+            resources2[2], 0xffff,
+            "queue_mask_lo = todos los slots de MEC0"
+        );
         assert_eq!(resources2[3], 0, "queue_mask_hi: MEC0 cabe en 32 bits");
         // vmid_mask de 17 bits no cabe en el campo: se rechaza antes de emitir.
         assert_eq!(
@@ -427,12 +438,7 @@ mod tests {
             Err(Full)
         );
         assert_eq!(
-            run_list(
-                &mut Stream::new(&mut [0; 4]),
-                0xf4_1250_0000,
-                23,
-                1
-            ),
+            run_list(&mut Stream::new(&mut [0; 4]), 0xf4_1250_0000, 23, 1),
             Err(Full),
             "RUN_LIST debe apuntar al IB GART, no a MC/VRAM"
         );
@@ -444,6 +450,19 @@ mod tests {
         assert_eq!(
             run_list(&mut Stream::new(&mut [0; 4]), 0x1000, 23, 16),
             Err(Full)
+        );
+    }
+
+    #[test]
+    fn hws_queue_mask_never_offers_the_kiq_slot() {
+        // compute::select: SRBM_GFX_CNTL = MEID 1 | pipe 1, queue 0 -> bit 8.
+        // mec 0 (MEC1), pipe 1, queue 0.
+        assert_eq!(KIQ_QUEUE_BIT, 8);
+        assert_eq!(HWS_QUEUE_MASK & (1 << KIQ_QUEUE_BIT), 0);
+        assert_ne!(
+            HWS_QUEUE_MASK.count_ones(),
+            1,
+            "más de un slot para 2 colas"
         );
     }
 
