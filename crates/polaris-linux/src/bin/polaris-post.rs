@@ -55,6 +55,7 @@ use polaris_linux::compute;
 use polaris_linux::gfx_sdma_firmware;
 use polaris_linux::kcq;
 use polaris_linux::mc_fw;
+use polaris_linux::recovery;
 use polaris_linux::rings::{self, HostMem, RingLayout, SdmaTest};
 use polaris_linux::smu_load;
 use polaris_linux::vfio::{choose_window, EventFd, VfioDevice, IRQ_MSI, REGION_ROM};
@@ -2782,6 +2783,7 @@ fn run(
         "POLARIS_KCQ2",
         "POLARIS_TLB",
         "POLARIS_FALLOS",
+        "POLARIS_RECUPERAR",
     ]
     .iter()
     .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
@@ -2966,6 +2968,32 @@ fn run(
             print!("{gfx_text}{resumen}");
             write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
             write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+            // Y va al final de todo: cuelga motores a propósito y resetea la tarjeta.
+            if std::env::var("POLARIS_RECUPERAR").ok().as_deref() == Some("1") {
+                let mut lines = lines;
+                let mut text = String::new();
+                recovery_stage(
+                    &RecoveryCtx {
+                        vfio: &vfio,
+                        dev,
+                        image: &image,
+                        expected,
+                        mc_dir,
+                        fw_dir: dir,
+                        out,
+                    },
+                    &mut text,
+                    &mut lines,
+                );
+                let resumen = lines.join("\n") + "\n";
+                print!("{text}");
+                let _ = writeln!(gfx_text, "{text}");
+                write_synced(&out.join("gfx.txt"), &gfx_text).map_err(|e| e.to_string())?;
+                write_synced(&out.join("gfx-resumen.txt"), &resumen).map_err(|e| e.to_string())?;
+                if !lines.iter().any(|l| l.starts_with("gfx-Y: OK")) {
+                    ok = false;
+                }
+            }
         }
     }
     let mut summary = String::new();
@@ -3021,6 +3049,248 @@ fn run(
     write_synced(&out.join("post-accesos.txt"), &log).map_err(|e| e.to_string())?;
     paso("fin de la tarjeta");
     Ok(ok && card.errors == 0)
+}
+
+/// Lo que la etapa Y necesita para rehacer el arranque completo tras el reset.
+struct RecoveryCtx<'a> {
+    vfio: &'a VfioDevice,
+    dev: &'a PciDevice,
+    image: &'a [u8],
+    expected: &'a [(String, u32)],
+    mc_dir: Option<&'a Path>,
+    fw_dir: &'a Path,
+    out: &'a Path,
+}
+
+/// Página de VRAM para la puerta, las marcas y la fence de Y (fuera de todo lo demás).
+const RECOVERY_SCRATCH_VRAM: u64 = 0x1300_0000;
+
+/// Etapa Y: Y1 cuelga SDMA0 y lo recupera con soft reset; Y2 lo vuelve a colgar
+/// y recupera la tarjeta entera con el reset del bus (VFIO) y el arranque
+/// completo: POST, firmware del MC, microcódigos por el SMU y anillos B/E.
+fn recovery_stage(ctx: &RecoveryCtx<'_>, text: &mut String, summary: &mut Vec<String>) {
+    let save = |text: &str, summary: &[String]| {
+        let _ = write_synced(&ctx.out.join("recuperar.txt"), text);
+        let _ = write_synced(&ctx.out.join("gfx-resumen.txt"), summary.join("\n") + "\n");
+    };
+    for (stage, req) in [("B", "gfx-B: OK"), ("E", "gfx-E: OK")] {
+        if !summary.iter().any(|l| l.starts_with(req)) {
+            summary.push(format!("gfx-Y: SALTADO ({stage} no pasó)"));
+            save(text, summary);
+            return;
+        }
+    }
+    let bar = match ctx.vfio.map_bar5() {
+        Ok(b) => b,
+        Err(e) => {
+            summary.push(format!("gfx-Y: FALLA (BAR5: {e})"));
+            save(text, summary);
+            return;
+        }
+    };
+    let window = RegisterWindow::new(&bar, bar.len() as u32);
+    let mut card = MmioCard::new(&window, bar.len() as u32, false);
+    card.log_limit = 0;
+    let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
+    if memsize < RECOVERY_SCRATCH_VRAM + recovery::SCRATCH_BYTES {
+        summary.push("gfx-Y: FALLA (VRAM insuficiente)".into());
+        save(text, summary);
+        return;
+    }
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
+
+    // Y1: soft reset del SDMA.
+    paso("Y1: colgar SDMA0 y soft reset (EMPEZADA)");
+    summary.push("gfx-Y: EMPEZADA (Y1: SDMA0 colgado en POLL_REGMEM, soft reset)".into());
+    save(text, summary);
+    let _ = writeln!(text, "\n== Y1: SDMA0 colgado y soft reset");
+    let y1 = recovery::probe_sdma_soft_reset(
+        &mut card,
+        &layout,
+        RECOVERY_SCRATCH_VRAM,
+        text,
+        &mut |s| paso(s),
+    );
+    summary.pop();
+    let y1 = match y1 {
+        Ok(r) => {
+            let _ = writeln!(text, "Y1: {r:x?}");
+            Ok(r)
+        }
+        Err(e) => {
+            let _ = writeln!(text, "Y1: {e}");
+            Err(e)
+        }
+    };
+    let y1_text = match &y1 {
+        Ok(r) => format!(
+            "Y1 soft reset: marca {:#x}, SRBM_STATUS2 {:#x} -> {:#x}, fence nueva {:#x} en {} us",
+            r.hang.before,
+            r.hang.srbm_status2,
+            r.status2_after_reset,
+            r.recovered_fence,
+            r.recovery_us,
+        ),
+        Err(e) => format!("Y1 FALLA: {e}"),
+    };
+    summary.push(format!("gfx-Y: EMPEZADA ({y1_text}; Y2 sigue)"));
+    save(text, summary);
+    summary.pop();
+
+    // Y2: colgar otra vez (si Y1 dejó el SDMA usable) y reset de toda la tarjeta.
+    // Si Y1 falló, el motor ya está en mal estado: se escala directo al reset.
+    paso("Y2: colgar SDMA0 y reset del bus (EMPEZADA)");
+    let _ = writeln!(
+        text,
+        "\n== Y2: SDMA0 colgado, reset del bus y arranque completo"
+    );
+    let hung = if y1.is_ok() {
+        let hang =
+            recovery::hang_sdma0(&mut card, &layout, RECOVERY_SCRATCH_VRAM, &mut |s| paso(s));
+        let _ = writeln!(text, "Y2: cuelgue {hang:x?}");
+        matches!(hang, Ok(h) if h.is_hung())
+    } else {
+        let _ = writeln!(text, "Y2: sin cuelgue nuevo (Y1 falló; se escala al reset)");
+        false
+    };
+    summary.push(format!(
+        "gfx-Y: EMPEZADA ({y1_text}; Y2: reset del bus por VFIO y arranque completo)"
+    ));
+    save(text, summary);
+    let started = std::time::Instant::now();
+    let y2 = full_reset_and_bring_up(ctx, &window, bar.len() as u32, text);
+    let total_ms = started.elapsed().as_millis();
+    summary.pop();
+    let y2_text = match &y2 {
+        Ok(steps) => format!(
+            "Y2 reset del bus{}: {steps}, total {total_ms} ms",
+            if hung {
+                " con SDMA0 colgado"
+            } else {
+                " sin cuelgue nuevo"
+            }
+        ),
+        Err(e) => format!("Y2 FALLA: {e} ({total_ms} ms)"),
+    };
+    let _ = writeln!(text, "{y2_text}");
+    summary.push(format!(
+        "gfx-Y: {} ({y1_text}; {y2_text})",
+        if recovery_passed(y1.is_ok(), hung, y2.is_ok()) {
+            "OK"
+        } else {
+            "FALLA"
+        }
+    ));
+    save(text, summary);
+}
+
+/// Y pasa solo con las dos recuperaciones y un cuelgue real antes del reset del
+/// bus: un Y2 sin cuelgue prueba el arranque, no la recuperación.
+fn recovery_passed(y1_ok: bool, y2_hung: bool, y2_ok: bool) -> bool {
+    y1_ok && y2_hung && y2_ok
+}
+
+/// Reset del bus con la tarjeta colgada y el arranque completo de nuevo.
+fn full_reset_and_bring_up<M: Mmio>(
+    ctx: &RecoveryCtx<'_>,
+    window: &RegisterWindow<'_, M>,
+    bar_len: u32,
+    text: &mut String,
+) -> Result<String, String> {
+    let t = std::time::Instant::now();
+    let ms = |t: &std::time::Instant| t.elapsed().as_millis();
+    paso("Y2: VFIO_DEVICE_PCI_HOT_RESET");
+    ctx.vfio
+        .hot_reset()
+        .map_err(|e| format!("hot reset: {e}"))?;
+    let reset_ms = ms(&t);
+    paso("Y2: reset hecho; leer BIOS_SCRATCH_7");
+    let mut card = MmioCard::new(window, bar_len, false);
+    card.log_limit = 0;
+    if !recovery::card_alive(&mut card) {
+        return Err("la tarjeta no responde tras el reset (0xffffffff)".into());
+    }
+    let s7 = card.reg_read(bif_5_0::mm::BIOS_SCRATCH_7);
+    let _ = writeln!(
+        text,
+        "Y2: reset en {reset_ms} ms, BIOS_SCRATCH_7 {s7:#010x}"
+    );
+    if !needs_post(s7) {
+        return Err(format!(
+            "el reset no borró el POST (BIOS_SCRATCH_7 {s7:#010x}): no fue un reset completo"
+        ));
+    }
+    paso("Y2: scratch de la VBIOS como amdgpu");
+    scratch_regs_init(window)?;
+    paso("Y2: ASIC_Init REAL");
+    let mut scratch = vec![0u32; 5 * 1024];
+    let mut it = Interpreter::new(ctx.image, &mut scratch).map_err(|e| format!("ROM: {e:?}"))?;
+    it.max_ops = MAX_OPS;
+    it.asic_init(&mut card)
+        .map_err(|e| format!("ASIC_Init: {e:?}"))?;
+    if card.errors != 0 {
+        return Err(format!("ASIC_Init: {} errores de acceso", card.errors));
+    }
+    let post_ms = ms(&t);
+    let mc_dir = ctx.mc_dir.ok_or("sin --mc-fw")?;
+    let mut mc_text = String::new();
+    let (name, data) = mc_firmware(ctx.dev, mc_dir)?;
+    let mc = load_mc(window, bar_len, &name, &data, &mut mc_text)?;
+    let _ = write!(text, "{mc_text}");
+    if !mc.trained {
+        return Err("firmware del MC sin entrenamiento".into());
+    }
+    paso("Y2: comprobar después del POST");
+    let mut verified = String::new();
+    let failed = verify(window, ctx.expected, true, &mut verified);
+    let _ = write!(text, "{verified}");
+    if failed != 0 {
+        return Err(format!("{failed} comprobación(es) del POST fallaron"));
+    }
+    let mc_ms = ms(&t);
+    paso("Y2: aperturas del MC y microcódigos por el SMU");
+    let mut card = MmioCard::new(window, bar_len, false);
+    card.log_limit = 0;
+    let memsize = u64::from(card.reg_read(bif_5_0::mm::CONFIG_MEMSIZE) & 0xffff) << 20;
+    rings::mc_program(&mut card, memsize, GFX_SCRATCH_VRAM, text);
+    let images = gfx_sdma_firmware::prepare(ctx.dev.device, ctx.dev.revision, ctx.fw_dir)
+        .map_err(|e| format!("imágenes: {e:?}"))?;
+    let (r, _) = smu_load::load_ucodes(
+        &mut card,
+        &images,
+        |hard| smc_firmware(ctx.dev, ctx.fw_dir, hard),
+        GFX_FW_VRAM,
+        text,
+    )?;
+    if !r.loaded {
+        return Err(format!("UcodeLoadStatus {:#x}", r.status));
+    }
+    let smu_ms = ms(&t);
+    paso("Y2: anillo SDMA0 y fence (B/E de nuevo)");
+    let layout = RingLayout::new(GFX_RINGS_VRAM, smu_load::vram_mc_base(&mut card));
+    let b = rings::sdma0_ring_test(&mut card, &layout, text, &mut |s| paso(s));
+    if !b.passed {
+        return Err(format!("B tras el reset: leído {:#x}", b.seen));
+    }
+    let e = rings::sdma_ring_test(
+        &mut card,
+        &layout,
+        0,
+        SdmaTest::Fence {
+            seq: 0x1002,
+            trap: false,
+        },
+        text,
+        &mut |s| paso(s),
+    );
+    if !e.passed {
+        return Err(format!("fence tras el reset: leído {:#x}", e.seen));
+    }
+    Ok(format!(
+        "reset {reset_ms} ms, POST {post_ms} ms, MC {mc_ms} ms, SMU {smu_ms} ms, B+fence {:#x} {} ms",
+        e.seen,
+        ms(&t)
+    ))
 }
 
 fn gfx_failed(
@@ -3262,6 +3532,14 @@ mod tests {
         assert!(validate_gfx_requirement(Mode::Real, true, true).is_ok());
         assert!(validate_gfx_requirement(Mode::Real, false, false).is_ok());
         assert!(validate_gfx_requirement(Mode::DryRun, false, true).is_ok());
+    }
+
+    #[test]
+    fn recovery_needs_both_levels_and_a_real_hang() {
+        assert!(recovery_passed(true, true, true));
+        assert!(!recovery_passed(false, false, true), "Y1 falló");
+        assert!(!recovery_passed(true, false, true), "Y2 sin cuelgue");
+        assert!(!recovery_passed(true, true, false), "Y2 no arrancó");
     }
 
     #[test]
