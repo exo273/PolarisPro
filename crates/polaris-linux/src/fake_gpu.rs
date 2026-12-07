@@ -787,9 +787,9 @@ impl Card for FakeGpu {
         {
             self.gfx_hung = false;
             self.regs.insert(gfx_8_0::mm::CP_RB0_RPTR, 0);
-            self.regs.insert(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL, 0);
+            // `20261207-220958`: tras GRBM_SOFT_RESET del CP, DOORBELL_HIT
+            // siguió en 1 (0x80000080) y el WPTR por MMIO se releyó 0.
         }
-        // DOORBELL_HIT es pegajoso salvo que el CP haya recibido un soft reset.
         let value = if reg == gfx_8_0::mm::CP_RB_DOORBELL_CONTROL {
             (value & !(1 << 31)) | (self.reg(reg) & 1 << 31)
         } else {
