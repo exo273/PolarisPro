@@ -61,6 +61,14 @@ pub struct FakeGpu {
     /// La TLB también guarda traducciones inválidas (`L1_TLB_STORE_INVALID_ENTRIES`):
     /// sin invalidación, una página hecha residente sigue fallando.
     pub tlb_stores_invalid: bool,
+    /// SDMA0/SDMA1 detenidos en un `POLL_REGMEM` que no se cumple. Mientras dure,
+    /// el motor no toma más trabajo aunque se reprograme el anillo: solo
+    /// `SRBM_SOFT_RESET` lo libera (`sdma_v3_0_soft_reset`).
+    pub sdma_hung: [bool; 2],
+    /// Control negativo: `POLL_REGMEM` no espera (como si se agotaran los reintentos).
+    pub sdma_poll_ignored: bool,
+    /// Control negativo: `SRBM_SOFT_RESET` no libera el SDMA.
+    pub soft_reset_ignored: bool,
 }
 
 pub const MC_BASE: u64 = 0xF4_0000_0000;
@@ -340,7 +348,8 @@ impl FakeGpu {
         let r = |x: u32| x + off;
         let halted = self.reg(r(o::SDMA0_F32_CNTL)) & 1 == 1;
         let enabled = self.reg(r(o::SDMA0_GFX_RB_CNTL)) & 1 == 1;
-        if !self.engines_run || halted || !enabled {
+        let inst = (off / 0x200) as usize;
+        if !self.engines_run || halted || !enabled || self.sdma_hung[inst] {
             return;
         }
         let base = (u64::from(self.reg(r(o::SDMA0_GFX_RB_BASE))) << 8)
@@ -466,6 +475,17 @@ impl FakeGpu {
                     let v = dw(self, rptr + 3);
                     self.mc_write(a, v);
                     rptr += 4;
+                }
+                // POLL_REGMEM con MEM_POLL: espera a que (*addr & mask) == valor.
+                8 if h >> 31 == 1 => {
+                    let a = addr(self);
+                    let (value, mask) = (dw(self, rptr + 3), dw(self, rptr + 4));
+                    let now = self.mc_read0(a).unwrap_or(0);
+                    if now & mask != value && !self.sdma_poll_ignored {
+                        self.sdma_hung[inst] = true;
+                        break;
+                    }
+                    rptr += 6;
                 }
                 6 => {
                     if self.reg(r(o::SDMA0_CNTL)) & 1 == 1 {
@@ -703,6 +723,12 @@ impl Card for FakeGpu {
         if reg == bif_5_0::mm::MM_DATA {
             return self.vram.get(&self.vram_pos()).copied().unwrap_or(0);
         }
+        if reg == o::SRBM_STATUS2 {
+            use oss_3_0::fields::SRBM_STATUS2 as s;
+            let mut v = self.reg(reg);
+            v = s::SDMA_BUSY.set(v, u32::from(self.sdma_hung[0]));
+            return s::SDMA1_BUSY.set(v, u32::from(self.sdma_hung[1]));
+        }
         if reg == gfx_8_0::mm::SQ_IND_DATA {
             // Una sola wave, en SE0/CU0/SIMD0/wave0.
             let idx = self.reg(gfx_8_0::mm::SQ_IND_INDEX);
@@ -751,6 +777,19 @@ impl Card for FakeGpu {
         if reg == gmc_8_1::mm::VM_INVALIDATE_REQUEST && !self.ignore_tlb_invalidate {
             self.tlb
                 .retain(|&(vmid, _), _| vmid == u32::MAX || value & (1 << vmid) == 0);
+        }
+        if reg == oss_3_0::mm::SRBM_SOFT_RESET && !self.soft_reset_ignored {
+            use oss_3_0::{fields::SRBM_SOFT_RESET as sr, mm as o};
+            for (inst, bit, off) in [
+                (0, sr::SOFT_RESET_SDMA, 0),
+                (1, sr::SOFT_RESET_SDMA1, 0x200),
+            ] {
+                if bit.get(value) == 1 {
+                    self.sdma_hung[inst] = false;
+                    self.regs.insert(o::SDMA0_GFX_RB_RPTR + off, 0);
+                    self.regs.insert(o::SDMA0_F32_CNTL + off, 1);
+                }
+            }
         }
         match reg {
             r if r == smu_7_1_3::mm::SMC_MESSAGE_0 => self.smc_message(value as u16),

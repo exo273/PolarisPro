@@ -35,6 +35,9 @@ const VFIO_DEVICE_SET_IRQS: u64 = vfio_io(10);
 const VFIO_IOMMU_GET_INFO: u64 = vfio_io(12);
 const VFIO_IOMMU_MAP_DMA: u64 = vfio_io(13);
 const VFIO_IOMMU_UNMAP_DMA: u64 = vfio_io(14);
+/// `VFIO_DEVICE_PCI_HOT_RESET` (VFIO_BASE + 13, sobre el fd del dispositivo; el mismo
+/// número que `VFIO_IOMMU_MAP_DMA`, que va al fd del contenedor).
+const VFIO_DEVICE_PCI_HOT_RESET: u64 = vfio_io(13);
 
 const VFIO_IOMMU_INFO_PGSIZES: u32 = 1;
 const VFIO_IOMMU_INFO_CAPS: u32 = 2;
@@ -303,7 +306,7 @@ pub fn group_path(dev: &PciDevice) -> io::Result<(PathBuf, bool)> {
 /// Un dispositivo abierto por VFIO.
 pub struct VfioDevice {
     _container: File,
-    _group: File,
+    group: File,
     device: File,
     pub noiommu: bool,
 }
@@ -377,7 +380,7 @@ impl VfioDevice {
         let device = unsafe { File::from_raw_fd(fd) };
         Ok(Self {
             _container: container,
-            _group: group,
+            group,
             device,
             noiommu,
         })
@@ -617,6 +620,32 @@ impl VfioDevice {
         .map(|_| ())
     }
 
+    /// Reset del bus (o del slot) de la tarjeta: `VFIO_DEVICE_PCI_HOT_RESET` con el
+    /// fd del grupo como prueba de propiedad. Resetea todas las funciones del bus
+    /// (GPU y audio HDMI, ambas en este grupo) y deja la tarjeta sin POST. vfio-pci
+    /// guarda y restaura la configuración PCI; los mapeos de BAR se vuelven a
+    /// llenar al primer acceso y los de DMA (IOMMU) no cambian.
+    pub fn hot_reset(&self) -> io::Result<()> {
+        let mut r = HotReset {
+            argsz: size_of::<HotReset>() as u32,
+            flags: 0,
+            count: 1,
+            group_fd: self.group.as_raw_fd(),
+        };
+        // SAFETY: estructura `vfio_pci_hot_reset` con un fd de grupo propio.
+        check(
+            unsafe {
+                ioctl(
+                    self.device.as_raw_fd(),
+                    VFIO_DEVICE_PCI_HOT_RESET as _,
+                    &mut r as *mut HotReset,
+                )
+            },
+            "VFIO_DEVICE_PCI_HOT_RESET",
+        )
+        .map(|_| ())
+    }
+
     /// Enciende o apaga el bus master (`pci_set_master`). Devuelve el comando anterior.
     pub fn set_bus_master(&self, on: bool) -> io::Result<u16> {
         let cfg = self.region(REGION_CONFIG)?;
@@ -632,6 +661,15 @@ impl VfioDevice {
             .write_all_at(&new.to_le_bytes(), cfg.offset + 4)?;
         Ok(old)
     }
+}
+
+/// `struct vfio_pci_hot_reset` con un solo fd de grupo.
+#[repr(C)]
+struct HotReset {
+    argsz: u32,
+    flags: u32,
+    count: u32,
+    group_fd: i32,
 }
 
 #[repr(C)]
@@ -783,6 +821,8 @@ mod tests {
         assert_eq!(VFIO_DEVICE_SET_IRQS, 0x3b6e);
         assert_eq!(size_of::<IrqSet>(), 24);
         assert_eq!(size_of::<PollFd>(), 8);
+        assert_eq!(VFIO_DEVICE_PCI_HOT_RESET, 0x3b71);
+        assert_eq!(size_of::<HotReset>(), 16);
         assert_eq!(size_of::<RegionInfo>(), 32);
     }
 }

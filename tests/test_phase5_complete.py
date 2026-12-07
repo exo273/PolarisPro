@@ -26,7 +26,7 @@ class Phase5Complete(unittest.TestCase):
         self.assertIn('echo "completa: $completa"', source)
 
     def test_new_stages_require_real_vfio_post(self):
-        for option in ("--fase5-completa", "--vmid-sweep", "--kcq", "--fallos"):
+        for option in ("--fase5-completa", "--vmid-sweep", "--kcq", "--fallos", "--recuperar"):
             for skip in ("--sin-post", "--sin-vfio"):
                 with self.subTest(option=option, skip=skip):
                     completed = subprocess.run(
@@ -40,6 +40,16 @@ class Phase5Complete(unittest.TestCase):
                         completed.returncode, 2, completed.stdout + completed.stderr
                     )
                     self.assertIn("requiere POST real y VFIO", completed.stderr)
+
+    def test_recovery_option_is_exported_and_kept_out_of_phase5(self):
+        source = LAUNCHER.read_text()
+        self.assertIn("--recuperar) recuperar=1 ;;", source)
+        self.assertIn('export POLARIS_RECUPERAR="$recuperar"', source)
+        self.assertIn('--setenv=POLARIS_RECUPERAR="$recuperar"', source)
+        self.assertIn('echo "recuperar: $recuperar"', source)
+        # Y resetea la tarjeta: no va dentro de --fase5-completa.
+        complete = next(l for l in source.splitlines() if "--fase5-completa)" in l)
+        self.assertNotIn("recuperar", complete)
 
     def test_complete_option_cannot_mix_with_loads(self):
         completed = subprocess.run(
@@ -182,6 +192,7 @@ class Phase5Complete(unittest.TestCase):
             ("kcq2: 1\n", "gfx-W: OK\n", "se pidió --kcq2 y W no pasó"),
             ("tlb: 1\n", "gfx-V: OK\n", "se pidió --tlb y V no pasó"),
             ("fallos: 1\n", "gfx-X: OK\n", "se pidió --fallos y X no pasó"),
+            ("recuperar: 1\n", "gfx-Y: OK\n", "se pidió --recuperar y Y no pasó"),
         ):
             with self.subTest(system=system), tempfile.TemporaryDirectory() as temporary:
                 result = pathlib.Path(temporary)
