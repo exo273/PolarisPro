@@ -27,6 +27,7 @@ pub mod dpm;
 mod fake_gpu;
 pub mod faults;
 pub mod gart;
+pub mod gfx_recovery;
 pub mod gfx_sdma_firmware;
 pub mod isolation;
 pub mod kcq;

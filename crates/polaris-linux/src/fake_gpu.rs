@@ -69,6 +69,10 @@ pub struct FakeGpu {
     pub sdma_poll_ignored: bool,
     /// Control negativo: `SRBM_SOFT_RESET` no libera el SDMA.
     pub soft_reset_ignored: bool,
+    /// CP detenido en WAIT_REG_MEM. Reprogramar el anillo no libera el motor.
+    pub gfx_hung: bool,
+    pub gfx_poll_ignored: bool,
+    pub gfx_soft_reset_ignored: bool,
 }
 
 pub const MC_BASE: u64 = 0xF4_0000_0000;
@@ -507,7 +511,7 @@ impl FakeGpu {
     fn run_cp(&mut self) {
         use gfx_8_0::mm as g;
         let halted = self.reg(g::CP_ME_CNTL) & 0x1500_0000 != 0;
-        if !self.engines_run || halted || self.reg(g::RLC_CNTL) & 1 == 0 {
+        if !self.engines_run || halted || self.gfx_hung || self.reg(g::RLC_CNTL) & 1 == 0 {
             return;
         }
         let base = (u64::from(self.reg(g::CP_RB0_BASE)) << 8)
@@ -579,6 +583,19 @@ impl FakeGpu {
                     if let Some(sig) = signature {
                         self.mc_write(out, sig);
                     }
+                }
+            }
+            if h >> 30 == 3 && op == 0x37 && dw(self, rptr + 1) & 0x300 == 0x100 {
+                let a = u64::from(dw(self, rptr + 2)) | u64::from(dw(self, rptr + 3)) << 32;
+                self.mc_write(a, dw(self, rptr + 4));
+            }
+            if h >> 30 == 3 && op == 0x3c && dw(self, rptr + 1) & 0x13 == 0x13 {
+                let a = u64::from(dw(self, rptr + 2)) | u64::from(dw(self, rptr + 3)) << 32;
+                let reference = dw(self, rptr + 4);
+                let mask = dw(self, rptr + 5);
+                if self.mc_read0(a).unwrap_or(0) & mask != reference && !self.gfx_poll_ignored {
+                    self.gfx_hung = true;
+                    break;
                 }
             }
             // CS_PARTIAL_FLUSH espera a que terminen las waves de cómputo.
@@ -760,8 +777,15 @@ impl Card for FakeGpu {
             self.smc.insert(a, value);
             return;
         }
-        // DOORBELL_HIT es pegajoso: en `20261204-185444` ni escribir 0 (control MMIO)
-        // ni escribir 1 (rmw al detener H) lo limpió.
+        if reg == gfx_8_0::mm::GRBM_SOFT_RESET
+            && value & gfx_8_0::fields::GRBM_SOFT_RESET::SOFT_RESET_CP.mask != 0
+            && !self.gfx_soft_reset_ignored
+        {
+            self.gfx_hung = false;
+            self.regs.insert(gfx_8_0::mm::CP_RB0_RPTR, 0);
+            self.regs.insert(gfx_8_0::mm::CP_RB_DOORBELL_CONTROL, 0);
+        }
+        // DOORBELL_HIT es pegajoso salvo que el CP haya recibido un soft reset.
         let value = if reg == gfx_8_0::mm::CP_RB_DOORBELL_CONTROL {
             (value & !(1 << 31)) | (self.reg(reg) & 1 << 31)
         } else {
