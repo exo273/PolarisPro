@@ -103,9 +103,50 @@ pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
     s.emit(&[header(OP_SRBM_WRITE, 0) | (0xf << 28), reg, value])
 }
 
+/// Reintentos de `POLL_REGMEM` que usa amdgpu en todos los sondeos (12 bits).
+pub const POLL_RETRY_MAX: u32 = 0xfff;
+
+/// Espera a que `(*addr & mask) == value` en memoria, como
+/// `sdma_v3_0_ring_emit_pipeline_sync` (MEM_POLL 1, FUNC 3 = igual, sin HDP flush).
+/// `interval` va en los bits 0-15 del último dword y `retry` en los 16-27.
+pub fn poll_mem_eq(
+    s: &mut Stream,
+    addr: u64,
+    value: u32,
+    mask: u32,
+    retry: u32,
+    interval: u32,
+) -> Result<(), Full> {
+    debug_assert!(addr & 3 == 0);
+    s.emit(&[
+        header(OP_POLL_REGMEM, 0) | (3 << 28) | (1 << 31),
+        lo(addr) & 0xffff_fffc,
+        hi(addr),
+        value,
+        mask,
+        (retry & 0xfff) << 16 | (interval & 0xffff),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_like_sdma_v3_pipeline_sync() {
+        let mut b = [0u32; 6];
+        let mut s = Stream::new(&mut b);
+        poll_mem_eq(&mut s, 0xf4_0000_1040, 7, 0xffff_ffff, POLL_RETRY_MAX, 4).unwrap();
+        // HEADER_OP(8) | FUNC(3) << 28 | MEM_POLL(1) << 31; RETRY_COUNT(0xfff) << 16 | 4.
+        assert_eq!(
+            s.as_slice(),
+            &[0xb000_0008, 0x1040, 0xf4, 7, 0xffff_ffff, 0x0fff_0004]
+        );
+        let mut b = [0u32; 5];
+        let mut s = Stream::new(&mut b);
+        assert_eq!(poll_mem_eq(&mut s, 0, 0, 0, 0, 0), Err(Full));
+        assert_eq!(s.len(), 0);
+    }
 
     #[test]
     fn indirect_vmid1_packet_matches_sdma_v3() {
