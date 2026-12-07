@@ -1670,10 +1670,15 @@ fn kcq_stage(
                         ucode_status,
                         request.process.pasid,
                         &mut |s| paso(s),
-                    )
-                    .map_err(|e| format!("{e:?}"))?;
+                    );
                     let _ = writeln!(runlist_log.borrow_mut(), "ZK reset_queues: {reset:?}");
-                    Ok(())
+                    match reset {
+                        Ok(_) => Ok(kcq::ResetOutcome::Discarded),
+                        Err(compute::Error::PreemptionFailed(doorbell)) => {
+                            Ok(kcq::ResetOutcome::Abandoned(doorbell))
+                        }
+                        Err(e) => Err(format!("{e:?}")),
+                    }
                 };
             let report = kcq::probe_kcq(
                 card,
@@ -1775,6 +1780,14 @@ fn kcq_stage(
             Ok(report) => {
                 let _ = writeln!(text, "ZK: {report:?}");
                 let h = report.hang.expect("ZK siempre informa el cuelgue");
+                if let Some(doorbell) = h.abandoned {
+                    summary.push(format!(
+                        "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; el MEC abandonó reset_queues (queue_doorbell_id0 {doorbell:#x}) en {} us; puerta cerrada)",
+                        report.proof, h.reset_us
+                    ));
+                    save(text, summary);
+                    return;
+                }
                 summary.push(format!(
                     "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; reset_queues {} us; puerta abierta {} ms sin avance)",
                     report.proof,
@@ -3422,7 +3435,7 @@ fn kcq_recovery_line(stage: &str, bus: Result<String, String>, ms: u128) -> Stri
         .map(|rest| rest.trim_end_matches(')').trim());
     match (detail, bus) {
         (Some(detail), Ok(steps)) => {
-            format!("gfx-ZK: OK (KCQ descartada:{detail}; bus: {steps}, {ms} ms)")
+            format!("gfx-ZK: OK (KCQ:{detail}; bus: {steps}, {ms} ms)")
         }
         (_, bus) => format!(
             "gfx-ZK: FALLA ({stage}; bus: {})",
@@ -3668,6 +3681,14 @@ mod tests {
         // Descarte bien, pero la tarjeta no volvió: FALLA.
         let no_bus = kcq_recovery_line(&pending, Err("sin POST".into()), 300);
         assert!(no_bus.starts_with("gfx-ZK: FALLA"), "{no_bus}");
+        // El MEC abandonó el reset y el bus recuperó la tarjeta: es la
+        // escalera de KFD en gfx8 (kfd_hws_hang), y pasa.
+        let abandoned = format!(
+            "{KCQ_PENDING} el MEC abandonó reset_queues (queue_doorbell_id0 0x4); puerta cerrada)"
+        );
+        let escalated = kcq_recovery_line(&abandoned, Ok("reset 135 ms".into()), 300);
+        assert!(escalated.starts_with("gfx-ZK: OK"), "{escalated}");
+        assert!(escalated.contains("abandonó"), "{escalated}");
         // El bus salvó la tarjeta, pero el descarte falló: sigue siendo FALLA.
         let failed = kcq_recovery_line("gfx-ZK: FALLA (no hubo cuelgue)", Ok("reset".into()), 300);
         assert!(failed.starts_with("gfx-ZK: FALLA"), "{failed}");

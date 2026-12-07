@@ -128,6 +128,20 @@ pub fn queue_map() -> QueueMap {
 pub type RunlistFn<'a> =
     dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<(), String> + 'a;
 
+/// Lo que respondió el MEC a `reset_queues` con la fence QUERY_STATUS ya escrita.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// `queue_doorbell_id0 == 0`: el MEC dice que descartó la cola.
+    Discarded,
+    /// `queue_doorbell_id0 != 0`: la cola no respondió y el MEC abandonó la
+    /// orden (`check_preemption_failed`). En gfx8 KFD no tiene reset por cola
+    /// y escala a un reset de la GPU (`kfd_hws_hang`).
+    Abandoned(u32),
+}
+
+pub type ResetQueueFn<'a> =
+    dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<ResetOutcome, String> + 'a;
+
 /// W: mapa único de las dos colas concurrentes. Igual que `pm_send_runlist`
 /// de KFD con dos procesos: UNA submission KIQ (SET_RESOURCES + un RUN_LIST
 /// con process_cnt=2). KFD nunca envía RUN_LIST con una runlist activa
@@ -232,6 +246,9 @@ pub struct KcqHang {
     pub after_open: u32,
     pub release_open: u32,
     pub reset_us: u64,
+    /// Doorbell que el MEC anotó al abandonar el reset. Con `Some`, la puerta
+    /// no se abre y la cola solo se recupera con el reset del bus.
+    pub abandoned: Option<u32>,
 }
 
 /// Informe de la etapa W (dos colas KCQ concurrentes, VMID8 + VMID9).
@@ -420,7 +437,7 @@ pub fn probe_kcq(
     // Some: recuperación. La cola se cuelga en una puerta, se descarta con
     // este callback (UNMAP_QUEUES reset_queues) en vez del UNMAP normal y se
     // comprueba que no continúa al abrir la puerta.
-    reset_queue: Option<&mut RunlistFn<'_>>,
+    reset_queue: Option<&mut ResetQueueFn<'_>>,
     // Si es true, un timeout lee los 3 registros de fault del GMC ANTES del
     // reset (captura original, no post-reset). Camina por el SRBM, no por la
     // vía de memoria, pero en una GPU colgada cualquier lectura tiene riesgo:
@@ -831,7 +848,7 @@ fn hang_and_reset(
     tables_vram: u64,
     out: &dyn HostMem,
     state: &QueueState,
-    reset_queue: &mut RunlistFn<'_>,
+    reset_queue: &mut ResetQueueFn<'_>,
     step: &mut dyn FnMut(&str),
 ) -> Result<KcqReport, Error> {
     let started = wait_for(c, TIMEOUT_US, |_c| out.read32(0) == PROOF);
@@ -858,8 +875,32 @@ fn hang_and_reset(
     }
     step("KCQ: UNMAP_QUEUES reset_queues por la KIQ");
     let t = std::time::Instant::now();
-    reset_queue(c, bar, state.sh_mem).map_err(|e| Error::Check(format!("reset_queues: {e}")))?;
+    let outcome = reset_queue(c, bar, state.sh_mem)
+        .map_err(|e| Error::Check(format!("reset_queues: {e}")))?;
     let reset_us = t.elapsed().as_micros() as u64;
+    if let ResetOutcome::Abandoned(doorbell) = outcome {
+        // La cola sigue viva en su ranura: abrir la puerta o soltar el MEC la
+        // dejaría correr. MEC1 queda en HALT (teardown de la KIQ) y el
+        // llamador escala al reset del bus con las páginas aún mapeadas.
+        step(&format!(
+            "KCQ: el MEC abandonó reset_queues (queue_doorbell_id0 {doorbell:#x}); puerta cerrada, escalar al bus"
+        ));
+        return Ok(KcqReport {
+            proof,
+            release: release_hung,
+            rptr: 0,
+            hqd_error: None,
+            fault: 0,
+            hang: Some(KcqHang {
+                after_hung,
+                release_hung,
+                after_open: after_hung,
+                release_open: release_hung,
+                reset_us,
+                abandoned: Some(doorbell),
+            }),
+        });
+    }
     // kiq_submit deja MEC1 en HALT al salir. Con el MEC detenido nadie sondea
     // la puerta y "no continuó" sería vacío: se reanuda antes de abrirla.
     step("KCQ: MEC1 corriendo para que una cola viva pudiera seguir");
@@ -879,6 +920,7 @@ fn hang_and_reset(
         after_open,
         release_open,
         reset_us,
+        abandoned: None,
     };
     if resumed.is_some() {
         return Err(Error::Check(format!(
@@ -1391,6 +1433,8 @@ mod tests {
         wait_ignored: bool,
         // reset_queues acepta el fence pero no descarta la cola (control).
         reset_ignored: bool,
+        // El MEC abandona el reset: fence escrita y queue_doorbell_id0 = 4.
+        reset_abandoned: bool,
         reset_calls: u32,
     }
 
@@ -1423,6 +1467,7 @@ mod tests {
                 waiting: None,
                 wait_ignored: false,
                 reset_ignored: false,
+                reset_abandoned: false,
                 reset_calls: 0,
             }
         }
@@ -1813,15 +1858,20 @@ mod tests {
             if !g.unmap_completes {
                 return Err("reset_queues simulado incompleto".into());
             }
+            if g.reset_abandoned {
+                // La cola sigue en su ranura; solo el reset del bus la quita.
+                return Ok(ResetOutcome::Abandoned(DOORBELL_INDEX));
+            }
             g.mapped = false;
             if !g.reset_ignored {
                 // El MEC descarta la cola: ya no sondea la puerta ni sigue.
                 g.waiting = None;
                 g.doorbells.clear();
             }
-            Ok(())
+            Ok(ResetOutcome::Discarded)
         };
-        let reset_queue: Option<&mut RunlistFn<'_>> = if recover { Some(&mut reset) } else { None };
+        let reset_queue: Option<&mut ResetQueueFn<'_>> =
+            if recover { Some(&mut reset) } else { None };
         probe_kcq(
             &mut card,
             Some(&mut bar),
@@ -1863,6 +1913,8 @@ mod tests {
         assert_eq!((hang.after_open, hang.release_open), (0, 0));
         let g = inner.borrow();
         assert_eq!(g.reset_calls, 1);
+        // Control de la aserción de la puerta: aquí sí se abrió.
+        assert_eq!(g.vram.get(&(TABLES + WB_OFF + GATE_OFF)), Some(&1));
         assert!(!g.mapped, "el reset desaloja la runlist");
         assert!(
             g.waiting.is_none(),
@@ -1916,6 +1968,33 @@ mod tests {
             inner.borrow().mapped,
             "sin reset aceptado la cola sigue en la runlist"
         );
+    }
+
+    #[test]
+    fn abandoned_reset_keeps_the_gate_closed_and_mec_halted() {
+        // 20261207-232610: reset_queues tardó ~126 ms (unmap_latency 100 ms)
+        // y la cola siguió al abrir la puerta; el MEC había abandonado la orden
+        // y el check leía el offset equivocado del MQD.
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().reset_abandoned = true;
+        let report = run_recover(&inner).unwrap();
+        let hang = report.hang.unwrap();
+        assert_eq!(hang.abandoned, Some(DOORBELL_INDEX));
+        let g = inner.borrow();
+        assert!(
+            g.waiting.is_some(),
+            "la cola sigue viva hasta el reset del bus"
+        );
+        assert!(g.mapped, "la runlist no se da por desalojada");
+        assert_eq!(g.host.borrow().get(&(IOVA + OUT_AFTER as u64)), Some(&0));
+        let mec = *g.regs.get(&g::CP_MEC_CNTL).unwrap();
+        assert_eq!(
+            f::CP_MEC_CNTL::MEC_ME1_HALT.get(mec),
+            1,
+            "MEC1 sigue en HALT"
+        );
+        let gate = TABLES + WB_OFF + GATE_OFF;
+        assert_eq!(g.vram.get(&gate), Some(&0), "la puerta no se abre");
     }
 
     #[test]

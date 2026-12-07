@@ -74,7 +74,7 @@ impl Card for Fake {
                     return compute::RESOURCES_RELEASE_SEQ;
                 }
             }
-            if self.index == 0x8100000 + 4096 + 0x1b8 {
+            if self.index == 0x8100000 + 4096 + compute::MQD_QUEUE_DOORBELL_ID0 {
                 return self.preempt_doorbell;
             }
             return *self.vram.get(&self.index).unwrap_or(&0);
@@ -1009,4 +1009,11 @@ fn reset_queues_rejects_invalid_pasid_before_any_write() {
     }
     assert!(f.writes.is_empty());
     assert!(f.bells.lock().unwrap().is_empty());
+}
+
+#[test]
+fn preemption_check_reads_vi_mqd_queue_doorbell_id0() {
+    // vi_structs.h: queue_doorbell_id0 es el dword 240 de vi_mqd. El valor
+    // previo 0x1b8 era gds_cs_ctxsw_cnt2 y nunca podía ver un desalojo fallido.
+    assert_eq!(compute::MQD_QUEUE_DOORBELL_ID0, 240 * 4);
 }
