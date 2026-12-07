@@ -1612,8 +1612,12 @@ fn kcq_stage(
 
 /// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9). Cada cola tiene su
 /// propio anillo/EOP/WB/salida (región VRAM `TABLES2`, 2 x REGION_BYTES) y su
-/// IB/MQD por GART (4 PTE); ambas se registran en la runlist del MEC (una KIQ
-/// submission por cola, con su `vmid_mask`) y el pase exige el fence de ambas.
+/// IB/MQD por GART (4 PTE). El registro en la runlist del MEC sigue el flujo
+/// de KFD: el primer mapa envía SET_RESOURCES (vmid_mask = unión VMID8|VMID9,
+/// queue_mask = los 32 slots de MEC0) + RUN_LIST (process_cnt=1); el segundo
+/// mapa reconstruye el IB completo con ambos procesos (PASID 1 y 2, 46
+/// dwords) y un RUN_LIST de process_cnt=2, sin reemitir SET_RESOURCES. El
+/// pase exige el fence de ambas.
 fn kcq2_stage(
     vfio: &VfioDevice,
     card: &mut dyn Card,
@@ -1711,21 +1715,35 @@ fn kcq2_stage(
                 },
                 preceding: None,
                 sh: [0; 4],
-                vmid_mask: 1 << kcq::HWS_VMID,
-                queue_mask: 1,
+                // KFD (set_sched_resources): la máscara de VMIDs es la unión
+                // de los que se van a mapear, y queue_mask cubre todos los
+                // slots de MEC0 (32 en gfx8, amdgpu_amdkfd.c).
+                vmid_mask: (1 << kcq::HWS_VMID) | (1 << kcq::HWS_VMID9),
+                queue_mask: 0xffff,
                 emit_set_resources: true,
             };
             let request1 = polaris_linux::runlist::MapRequest {
                 process: polaris_linux::runlist::ProcessMap {
                     queue: queue9,
                     pd_pfn: ((fb + TABLES2 + kcq::REGION_BYTES) >> 12) as u32,
-                    pasid: 1,
+                    // PASID distinto: KFD usa pdd->pasid por proceso; con el
+                    // mismo PASID el segundo MAP_PROCESS sobreescribe el
+                    // estado del primer proceso en la runlist.
+                    pasid: 2,
                 },
-                preceding: None,
+                // Reconstrucción completa de KFD (pm_create_runlist_ib): el IB
+                // del segundo mapa lleva el proceso 0 (pasid 1) + el nuevo,
+                // y el RUN_LIST declara process_cnt=2. Sin SET_RESOURCES: KFD
+                // solo lo envía en init (map_queues_cpsch no lo reemite).
+                preceding: Some(polaris_linux::runlist::ProcessMap {
+                    queue: kcq::queue_map(),
+                    pd_pfn: ((fb + TABLES2) >> 12) as u32,
+                    pasid: 1,
+                }),
                 sh: [0; 4],
-                vmid_mask: 1 << kcq::HWS_VMID9,
-                queue_mask: 1,
-                emit_set_resources: true,
+                vmid_mask: 0,
+                queue_mask: 0,
+                emit_set_resources: false,
             };
             let mut map_queue = |card: &mut dyn Card,
                                  bell: &mut dyn compute::DoorbellBar,

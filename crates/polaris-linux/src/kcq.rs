@@ -719,10 +719,13 @@ pub fn probe_kcq(
 }
 
 /// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9), cada una con su propio
-/// VMID, anillo, EOP, write-back, página de salida y fence. Ambas se registran
-/// en la runlist del MEC (una KIQ submission por cola, con su `vmid_mask`) y
-/// quedan activas a la vez; se publican los dos WPTR y se suenan los dos
-/// doorbells, y el pase exige que llegue el fence de AMBAS.
+/// VMID, anillo, EOP, write-back, página de salida y fence. El registro en la
+/// runlist del MEC sigue el flujo de KFD (una submission por mapa: el primero
+/// con SET_RESOURCES de la máscara completa y el segundo con la
+/// reconstrucción completa del IB, PASID distinto por proceso y sin
+/// reemitir SET_RESOURCES) y quedan activas a la vez; se publican los dos
+/// WPTR y se suenan los dos doorbells, y el pase exige que llegue el fence
+/// de AMBAS.
 ///
 /// A diferencia de U (una cola), esto demuestra ejecución concurrente real de
 /// dos colas de usuario con VMIDs distintos: la prueba de "memoria por proceso"
