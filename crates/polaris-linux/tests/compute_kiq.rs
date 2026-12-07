@@ -23,6 +23,13 @@ struct Fake {
     preempt_doorbell: u32,
     release_result: bool,
     iova_backing: Option<TestHost>,
+    /// Lecturas de CP_HQD_ACTIVE en MEC1/pipe0/q0 que siguen en 1 tras el
+    /// fence de UNMAP (el MEC lo baja después, mientras corre).
+    slot0_active_reads: u32,
+    /// CP_MEC_CNTL tenía MEC_ME1_HALT cuando q0 aún estaba activa.
+    halted_with_slot0_active: bool,
+    /// Modela CP_HQD_ACTIVE por ranura de MEC1/pipe0 (q0 = residuo).
+    models_slots: bool,
 }
 
 impl Card for Fake {
@@ -72,6 +79,17 @@ impl Card for Fake {
             }
             return *self.vram.get(&self.index).unwrap_or(&0);
         }
+        if r == g::CP_HQD_ACTIVE && self.models_slots {
+            let srbm = self.regs.get(&o::SRBM_GFX_CNTL).copied().unwrap_or(0);
+            // Ranuras de usuario MEC1/pipe0: q0 modela el residuo; el resto libre.
+            if srbm & 0xf == 1 << 2 {
+                if srbm == 1 << 2 && self.slot0_active_reads > 0 {
+                    self.slot0_active_reads -= 1;
+                    return 1;
+                }
+                return 0;
+            }
+        }
         if self.execute && r == g::CP_HQD_PQ_RPTR {
             return if let Some(at) = self.runlist_position() {
                 if self.runlist_ib_via_gart().is_err() {
@@ -88,6 +106,9 @@ impl Card for Fake {
         *self.regs.get(&r).unwrap_or(&0)
     }
     fn reg_write(&mut self, r: u32, v: u32) {
+        if r == g::CP_MEC_CNTL && v & (1 << 30) != 0 && self.slot0_active_reads > 0 {
+            self.halted_with_slot0_active = true;
+        }
         self.writes.push((r, v));
         self.regs.insert(r, v);
         if r == b::MM_INDEX {
@@ -873,6 +894,48 @@ fn w_single_runlist_maps_both_processes_after_set_resources() {
     assert_eq!(host.read32(25 * 4), pd + 0x47, "PD propio del proceso B");
     assert!(f.runlist_ib_via_gart().is_ok());
     assert_eq!(*f.bells.lock().unwrap(), vec![(0, 64)]);
+}
+
+#[test]
+fn unmap_waits_for_user_slots_before_halting_the_mec() {
+    // 044145: tras el UNMAP de U el teardown detenía MEC1 con la ranura q0
+    // aún activa y W, puesta ahí, se trababa en RELEASE_MEM. El fence de
+    // UNMAP no basta: hay que esperar ACTIVE=0 con el MEC corriendo.
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        slot0_active_reads: 5,
+        models_slots: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let report = compute::kiq_unmap_queue(&mut f, Some(&mut bell), &l, 0x5fe, &mut |_| {}).unwrap();
+    assert_eq!(report.slots_active, 0, "la ranura bajó antes del HALT");
+    assert!(
+        !f.halted_with_slot0_active,
+        "MEC1 detenido con la ranura de usuario aún activa"
+    );
+}
+
+#[test]
+fn unmap_reports_a_slot_that_never_clears() {
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        slot0_active_reads: u32::MAX,
+        models_slots: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let report = compute::kiq_unmap_queue(&mut f, Some(&mut bell), &l, 0x5fe, &mut |_| {}).unwrap();
+    assert_eq!(
+        report.slots_active, 0b1,
+        "q0 queda marcada para que W la excluya"
+    );
 }
 
 #[test]

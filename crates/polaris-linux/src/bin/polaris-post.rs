@@ -1724,24 +1724,39 @@ fn kcq2_stage(
                 queue_mask: polaris_linux::runlist::HWS_QUEUE_MASK,
                 emit_set_resources: true,
             };
-            let mut map_queue =
-                |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, sh: [u32; 4]| {
-                    let map = compute::kiq_map_queue(
-                        card,
-                        Some(bell),
-                        &compute_layout,
-                        ucode_status,
-                        polaris_linux::runlist::MapRequest { sh, ..request },
-                        ib8,
-                        &mut |s| paso(s),
-                    )
-                    .map_err(|e| format!("runlist/MAP_QUEUES 2 procesos: {e:?}"))?;
-                    let _ = writeln!(
-                        runlist_log.borrow_mut(),
-                        "W runlist map (2 procesos): {map:?}"
-                    );
-                    Ok(())
-                };
+            let mut map_queue = |card: &mut dyn Card,
+                                 bell: &mut dyn compute::DoorbellBar,
+                                 sh: [u32; 4]| {
+                // Ranuras con CP_HQD_ACTIVE=1 de una cola anterior (U): el
+                // HWS no debe recibirlas (044145: W en la ranura de U se
+                // trabó en RELEASE_MEM; 045404, W sola: OK).
+                let busy = compute::hws_slots_active(card);
+                let queue_mask = polaris_linux::runlist::hws_queue_mask_excluding(busy, 2)
+                    .ok_or_else(|| format!("ranuras HWS ocupadas {busy:#x}: faltan 2 libres"))?;
+                let _ = writeln!(
+                    runlist_log.borrow_mut(),
+                    "W ranuras ocupadas {busy:#x}; queue_mask {queue_mask:#x}"
+                );
+                let map = compute::kiq_map_queue(
+                    card,
+                    Some(bell),
+                    &compute_layout,
+                    ucode_status,
+                    polaris_linux::runlist::MapRequest {
+                        sh,
+                        queue_mask,
+                        ..request
+                    },
+                    ib8,
+                    &mut |s| paso(s),
+                )
+                .map_err(|e| format!("runlist/MAP_QUEUES 2 procesos: {e:?}"))?;
+                let _ = writeln!(
+                    runlist_log.borrow_mut(),
+                    "W runlist map (2 procesos): {map:?}"
+                );
+                Ok(())
+            };
             let mut unmap_queue = |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar| {
                 let unmap = compute::kiq_unmap_queue(
                     card,
