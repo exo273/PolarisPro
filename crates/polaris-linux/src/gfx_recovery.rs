@@ -83,11 +83,15 @@ pub fn hang_cp(
     let base = l.mc(l.gfx_ring) >> 8;
     c.reg_write(g::mm::CP_RB0_BASE, base as u32);
     c.reg_write(g::mm::CP_RB0_BASE_HI, (base >> 32) as u32);
-    c.reg_write(g::mm::CP_RB_DOORBELL_RANGE_LOWER, rings::DOORBELL_GFX0);
+    c.reg_write(
+        g::mm::CP_RB_DOORBELL_RANGE_LOWER,
+        g::fields::CP_RB_DOORBELL_RANGE_LOWER::DOORBELL_RANGE_LOWER.set(0, rings::DOORBELL_GFX0),
+    );
     c.reg_write(g::mm::CP_RB_DOORBELL_RANGE_UPPER, 0x7ffffc);
+    use g::fields::CP_RB_DOORBELL_CONTROL as db;
     c.reg_write(
         g::mm::CP_RB_DOORBELL_CONTROL,
-        (1 << 30) | rings::DOORBELL_GFX0,
+        db::DOORBELL_EN.set(db::DOORBELL_OFFSET.set(0, rings::DOORBELL_GFX0), 1),
     );
     c.reg_write(g::mm::CP_MAX_CONTEXT, 7);
     c.reg_write(g::mm::CP_DEVICE_ID, 1);
