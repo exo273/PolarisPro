@@ -72,6 +72,7 @@ pub struct FakeGpu {
     /// CP detenido en WAIT_REG_MEM. Reprogramar el anillo no libera el motor.
     pub gfx_hung: bool,
     pub gfx_poll_ignored: bool,
+    pub gfx_wait_prefetch: bool,
     pub gfx_soft_reset_ignored: bool,
 }
 
@@ -595,6 +596,9 @@ impl FakeGpu {
                 let mask = dw(self, rptr + 5);
                 if self.mc_read0(a).unwrap_or(0) & mask != reference && !self.gfx_poll_ignored {
                     self.gfx_hung = true;
+                    if self.gfx_wait_prefetch {
+                        rptr = wptr;
+                    }
                     break;
                 }
             }
