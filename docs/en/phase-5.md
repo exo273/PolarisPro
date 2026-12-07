@@ -160,7 +160,9 @@ An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft r
 3. **No resume:** with MEC1 running, the gate opens and nothing may appear for 20 ms. With MEC1 halted the check would be vacuous.
 4. **Bus reset:** the queue's host pages are **never unmapped** in ZK. At the end, `VFIO_DEVICE_PCI_HOT_RESET` and the full bring-up, as in Y2; only then can the GPU no longer DMA.
 
-`gfx-ZK: OK` requires both the discard and the bus reset. If the discard fails it still escalates to the bus (like `kfd_hws_hang`) but stays FAILED. It runs alone. Simulation: controls for a reset that does not discard, a queue ignoring the gate, and a reset rejected by the MEC.
+**First run (`20261207-232610`, FAILED):** the queue hung correctly (marker before, nothing after for 10 ms), `reset_queues` returned its fence in ~126 ms, yet after the gate opened the queue **resumed** (marker after `0x4b435103`, fence `0x4b435102`). The bus reset recovered the card in 284 ms. Cause: the eviction check read `0x1b8` of the KIQ MQD (`gds_cs_ctxsw_cnt2`); `queue_doorbell_id0` lives at `0x3c0` (dword 240 of `vi_mqd`), so it could never see the MEC abandon the request. Fixed, and ZK now follows KFD on gfx8: if the MEC abandons `reset_queues`, the gate stays closed, MEC1 stays halted, and recovery is the bus reset (`kfd_hws_hang`).
+
+`gfx-ZK: OK` requires the discard (or the MEC-reported abandonment) and the bus reset. An accepted reset after which the queue resumes is FAILED. If the discard fails it still escalates to the bus (like `kfd_hws_hang`) but stays FAILED. It runs alone. Simulation: controls for a reset that does not discard, a queue ignoring the gate, and a reset rejected by the MEC.
 
 ## Closure
 

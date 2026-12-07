@@ -158,7 +158,9 @@ El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. 
 3. **No continúa:** con MEC1 corriendo, se abre la puerta y durante 20 ms no puede aparecer nada. Sin MEC1 corriendo la prueba sería vacía.
 4. **Reset del bus:** las páginas host de la cola **no se desmapean** en ZK. Al final, `VFIO_DEVICE_PCI_HOT_RESET` y el arranque completo, como en Y2; recién ahí la GPU ya no puede hacer DMA.
 
-`gfx-ZK: OK` exige el descarte y el reset del bus. Si el descarte falla, igual se escala al bus (como `kfd_hws_hang`), pero queda en FALLA. Corre solo. Simulación: controles para un reset que no descarta, una cola que ignora la puerta y un reset rechazado por el MEC.
+**Primera corrida (`20261207-232610`, FALLA):** la cola se colgó bien (marca previa y nada después en 10 ms), `reset_queues` devolvió la fence en ~126 ms, pero al abrir la puerta la cola **siguió** (marca posterior `0x4b435103` y fence `0x4b435102`). El reset del bus recuperó la tarjeta en 284 ms. Causa: el check de desalojo leía `0x1b8` del MQD de la KIQ (`gds_cs_ctxsw_cnt2`); `queue_doorbell_id0` está en `0x3c0` (dword 240 de `vi_mqd`), así que nunca pudo ver que el MEC abandonó la orden. Corregido, y ZK ahora sigue a KFD en gfx8: si el MEC abandona `reset_queues`, la puerta queda cerrada, MEC1 en HALT, y la recuperación es el reset del bus (`kfd_hws_hang`).
+
+`gfx-ZK: OK` exige el descarte (o el abandono informado por el MEC) y el reset del bus. Un reset aceptado tras el cual la cola sigue es FALLA. Si el descarte falla, igual se escala al bus (como `kfd_hws_hang`), pero queda en FALLA. Corre solo. Simulación: controles para un reset que no descarta, una cola que ignora la puerta y un reset rechazado por el MEC.
 
 ## Cierre
 
