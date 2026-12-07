@@ -58,6 +58,14 @@ const MQD_DW: usize = 0x810 / 4;
 const PROOF: u32 = 0x4b43_5101;
 const RELEASE: u32 = 0x4b43_5102;
 const GUARD: u32 = 0xcafe_dead;
+/// Recuperación: marca escrita después de la puerta (no debe llegar nunca).
+const AFTER: u32 = 0x4b43_5103;
+/// Puerta en la página WB (VRAM): vale 0 y la cola espera 1.
+const GATE_OFF: u64 = 8;
+const OUT_AFTER: usize = 16;
+/// Cuánto se observa la cola colgada y, después del reset, la puerta abierta.
+pub const HANG_US: u32 = 10_000;
+pub const OPEN_GATE_US: u32 = 20_000;
 /// W: segunda cola concurrente. VMID9 (KFD/HWS reserva 8..15), doorbell 5.
 pub const HWS_VMID9: u32 = 9;
 pub const DOORBELL9_INDEX: u32 = 5;
@@ -209,6 +217,21 @@ pub struct KcqReport {
     pub rptr: u32,
     pub hqd_error: Option<u32>,
     pub fault: u32,
+    /// Solo en la recuperación: cómo quedó la cola colgada y descartada.
+    pub hang: Option<KcqHang>,
+}
+
+/// Cola colgada en WAIT_REG_MEM, descartada por `reset_queues` y comprobada con
+/// la puerta abierta: ni la marca posterior ni la fence pueden aparecer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KcqHang {
+    /// Lo que había en la salida tras `HANG_US` con la puerta cerrada.
+    pub after_hung: u32,
+    pub release_hung: u32,
+    /// Lo mismo tras abrir la puerta `OPEN_GATE_US` después del reset.
+    pub after_open: u32,
+    pub release_open: u32,
+    pub reset_us: u64,
 }
 
 /// Informe de la etapa W (dos colas KCQ concurrentes, VMID8 + VMID9).
@@ -394,6 +417,10 @@ pub fn probe_kcq(
     // None: activación directa del HQD como control de laboratorio.
     map_queue: Option<&mut RunlistFn<'_>>,
     unmap_queue: Option<&mut RunlistFn<'_>>,
+    // Some: recuperación. La cola se cuelga en una puerta, se descarta con
+    // este callback (UNMAP_QUEUES reset_queues) en vez del UNMAP normal y se
+    // comprueba que no continúa al abrir la puerta.
+    reset_queue: Option<&mut RunlistFn<'_>>,
     // Si es true, un timeout lee los 3 registros de fault del GMC ANTES del
     // reset (captura original, no post-reset). Camina por el SRBM, no por la
     // vía de memoria, pero en una GPU colgada cualquier lectura tiene riesgo:
@@ -408,6 +435,12 @@ pub fn probe_kcq(
         ));
     }
     let hws = map_queue.is_some();
+    if reset_queue.is_some() && !hws {
+        return Err(Error::Check(
+            "la recuperación necesita HWS: reset_queues va por la KIQ".into(),
+        ));
+    }
+    let hang = reset_queue.is_some();
     let bar = bar.ok_or(Error::MissingBar)?;
     // MEC1 + JT1/JT2 (bits 1, 7, 8 de UcodeLoadStatus).
     if ucode_status & 0x182 != 0x182 {
@@ -616,9 +649,15 @@ pub fn probe_kcq(
     out.write32(4, GUARD);
     out.write32(8, 0);
     out.write32(12, GUARD);
+    out.write32(OUT_AFTER, 0);
     let mut packet = [gfx::RING_NOP; WPTR as usize];
     let mut stream = Stream::new(&mut packet);
     gfx::write_data_mem(&mut stream, VA_OUT, PROOF).expect("caben");
+    if hang {
+        // gfx_v8_0_ring_emit_pipeline_sync en cómputo: espera el ME (pfp=false).
+        gfx::wait_mem_eq(&mut stream, false, VA_WB + GATE_OFF, 1).expect("caben");
+        gfx::write_data_mem(&mut stream, VA_OUT + OUT_AFTER as u64, AFTER).expect("caben");
+    }
     gfx::fence_compute(
         &mut stream,
         VA_OUT + 8,
@@ -683,6 +722,18 @@ pub fn probe_kcq(
         vram.write32(c, tables_vram + WB_OFF + 4, WPTR);
         flush_hdp(c);
         bar.write32(DOORBELL_BYTE, WPTR).map_err(Error::Doorbell)?;
+        if let Some(reset_queue) = reset_queue {
+            return hang_and_reset(
+                c,
+                bar,
+                &mut vram,
+                tables_vram,
+                out,
+                &state,
+                reset_queue,
+                step,
+            );
+        }
         // El camino de fallo no consulta registros: espera solo memoria host.
         let elapsed = wait_for(c, TIMEOUT_US, |_c| {
             out.read32(0) == PROOF && out.read32(8) == RELEASE
@@ -758,6 +809,7 @@ pub fn probe_kcq(
             rptr,
             hqd_error,
             fault,
+            hang: None,
         })
     })();
     let drained = teardown(c, &state, result.is_ok(), !hws, step);
@@ -765,6 +817,79 @@ pub fn probe_kcq(
         return Err(Error::DequeueTimeout);
     }
     result
+}
+
+/// Recuperación de una KCQ colgada (`reset_queues_cpsch` de KFD). Exige la
+/// marca previa, nada después de la puerta, el reset aceptado por el MEC y que
+/// la cola no continúe al abrir la puerta. El llamador conserva las páginas
+/// host hasta un reset del bus: esto prueba el descarte, no que el DMA paró.
+#[allow(clippy::too_many_arguments)]
+fn hang_and_reset(
+    c: &mut dyn Card,
+    bar: &mut dyn DoorbellBar,
+    vram: &mut Vram,
+    tables_vram: u64,
+    out: &dyn HostMem,
+    state: &QueueState,
+    reset_queue: &mut RunlistFn<'_>,
+    step: &mut dyn FnMut(&str),
+) -> Result<KcqReport, Error> {
+    let started = wait_for(c, TIMEOUT_US, |_c| out.read32(0) == PROOF);
+    let proof = out.read32(0);
+    if started.is_none() {
+        return Err(Error::Timeout {
+            proof,
+            release: out.read32(8),
+            diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, true)),
+            pre_fault: None,
+            cp: None,
+        });
+    }
+    let moved = |_c: &mut dyn Card| out.read32(OUT_AFTER) != 0 || out.read32(8) != 0;
+    let passed = wait_for(c, HANG_US, moved);
+    let (after_hung, release_hung) = (out.read32(OUT_AFTER), out.read32(8));
+    step(&format!(
+        "KCQ colgada: marca {proof:#x}, después {after_hung:#x}, fence {release_hung:#x}"
+    ));
+    if passed.is_some() {
+        return Err(Error::Check(format!(
+            "la cola pasó la puerta cerrada (después {after_hung:#x}, fence {release_hung:#x}): no hubo cuelgue"
+        )));
+    }
+    step("KCQ: UNMAP_QUEUES reset_queues por la KIQ");
+    let t = std::time::Instant::now();
+    reset_queue(c, bar, state.sh_mem).map_err(|e| Error::Check(format!("reset_queues: {e}")))?;
+    let reset_us = t.elapsed().as_micros() as u64;
+    step("KCQ: abrir la puerta; la cola descartada no puede seguir");
+    vram.write32(c, tables_vram + WB_OFF + GATE_OFF, 1);
+    flush_hdp(c);
+    let resumed = wait_for(c, OPEN_GATE_US, moved);
+    let (after_open, release_open) = (out.read32(OUT_AFTER), out.read32(8));
+    let hang = KcqHang {
+        after_hung,
+        release_hung,
+        after_open,
+        release_open,
+        reset_us,
+    };
+    if resumed.is_some() {
+        return Err(Error::Check(format!(
+            "la cola siguió tras reset_queues: {hang:x?}"
+        )));
+    }
+    if out.read32(4) != GUARD || out.read32(12) != GUARD {
+        return Err(Error::Check("guarda host modificada".into()));
+    }
+    invalidate_hdp(c);
+    let rptr = vram.read32(c, tables_vram + WB_OFF);
+    Ok(KcqReport {
+        proof,
+        release: release_open,
+        rptr,
+        hqd_error: None,
+        fault: c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
+        hang: Some(hang),
+    })
 }
 
 /// Etapa W: dos colas KCQ concurrentes (VMID8 y VMID9), cada una con su propio
@@ -1252,6 +1377,13 @@ mod tests {
         // W: runlist activa en el MEC y número de RUN_LIST enviados.
         runlist_active: bool,
         map_calls: u32,
+        // Recuperación: cola detenida en WAIT_REG_MEM (VMID, siguiente dword).
+        waiting: Option<(u32, u32)>,
+        // El MEC ignora WAIT_REG_MEM (control: no hay cuelgue que recuperar).
+        wait_ignored: bool,
+        // reset_queues acepta el fence pero no descarta la cola (control).
+        reset_ignored: bool,
+        reset_calls: u32,
     }
 
     impl Inner {
@@ -1280,6 +1412,10 @@ mod tests {
                 doorbells: std::collections::HashMap::new(),
                 runlist_active: false,
                 map_calls: 0,
+                waiting: None,
+                wait_ignored: false,
+                reset_ignored: false,
+                reset_calls: 0,
             }
         }
 
@@ -1384,6 +1520,12 @@ mod tests {
                 self.regs.insert(g::CP_HQD_ERROR, 2);
                 return;
             }
+            self.exec_from(vmid, 0);
+        }
+
+        /// Ejecuta el anillo desde `start`. Un WAIT_REG_MEM no satisfecho deja
+        /// la cola en `waiting`; abrir la puerta la reanuda si nadie la descartó.
+        fn exec_from(&mut self, vmid: u32, start: u32) {
             let ring = (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE).unwrap_or(&0)) << 8)
                 | (u64::from(*self.regs.get(&g::CP_HQD_PQ_BASE_HI).unwrap_or(&0)) << 32);
             let wptr = self
@@ -1392,7 +1534,7 @@ mod tests {
                 .copied()
                 .unwrap_or(0)
                 .max(self.published_wptr);
-            let mut i = 0;
+            let mut i = start;
             while i < wptr {
                 let h = self.ring_word(vmid, ring, i);
                 match (h >> 8) & 0xff {
@@ -1416,10 +1558,24 @@ mod tests {
                         self.host.borrow_mut().insert(dest, seq);
                         i += 7;
                     }
+                    0x3c if !self.wait_ignored => {
+                        // WAIT_REG_MEM sobre memoria, función "igual".
+                        let addr = u64::from(self.ring_word(vmid, ring, i + 2))
+                            | u64::from(self.ring_word(vmid, ring, i + 3)) << 32;
+                        let want = self.ring_word(vmid, ring, i + 4);
+                        let at = self.translate_va(vmid, addr).expect("puerta mapeada").0;
+                        if self.read_vram(at) != want {
+                            self.waiting = Some((vmid, i));
+                            self.regs.insert(g::CP_HQD_PQ_RPTR, i);
+                            return;
+                        }
+                        i += 7;
+                    }
                     0x10 => i += 1,
                     _ => i += ((h >> 16) & 0x3fff) + 2,
                 }
             }
+            self.waiting = None;
             self.regs.insert(g::CP_HQD_PQ_RPTR, wptr);
             let wb = u64::from(*self.regs.get(&g::CP_HQD_PQ_RPTR_REPORT_ADDR).unwrap_or(&0))
                 | (u64::from(
@@ -1460,6 +1616,10 @@ mod tests {
                 b::MM_DATA => {
                     let index = g.index;
                     g.vram.insert(index, v);
+                    // Una cola viva detenida en la puerta la vuelve a sondear.
+                    if let Some((vmid, at)) = g.waiting {
+                        g.exec_from(vmid, at);
+                    }
                 }
                 gmc::CP_HQD_DEQUEUE_REQUEST if v != 0 && g.dequeue_completes => {
                     g.regs.insert(gmc::CP_HQD_ACTIVE, 0);
@@ -1536,6 +1696,22 @@ mod tests {
         ucode: u32,
         watch_reads_after_host: bool,
         capture_pre_fault: bool,
+    ) -> Result<KcqReport, Error> {
+        run_full(
+            inner,
+            ucode,
+            watch_reads_after_host,
+            capture_pre_fault,
+            false,
+        )
+    }
+
+    fn run_full(
+        inner: &Rc<RefCell<Inner>>,
+        ucode: u32,
+        watch_reads_after_host: bool,
+        capture_pre_fault: bool,
+        recover: bool,
     ) -> Result<KcqReport, Error> {
         let mut card = FakeCard(inner.clone());
         let mut bar = FakeBar(inner.clone());
@@ -1615,6 +1791,22 @@ mod tests {
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
+        let mut reset = |_c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
+            let mut g = inner.borrow_mut();
+            assert!(g.mapped, "reset_queues sin runlist previa");
+            g.reset_calls += 1;
+            if !g.unmap_completes {
+                return Err("reset_queues simulado incompleto".into());
+            }
+            g.mapped = false;
+            if !g.reset_ignored {
+                // El MEC descarta la cola: ya no sondea la puerta ni sigue.
+                g.waiting = None;
+                g.doorbells.clear();
+            }
+            Ok(())
+        };
+        let reset_queue: Option<&mut RunlistFn<'_>> = if recover { Some(&mut reset) } else { None };
         probe_kcq(
             &mut card,
             Some(&mut bar),
@@ -1624,6 +1816,7 @@ mod tests {
             ucode,
             map_queue,
             unmap_queue,
+            reset_queue,
             capture_pre_fault,
             &mut |line| {
                 if watch_reads_after_host && line.starts_with("U: timeout host;") {
@@ -1637,6 +1830,85 @@ mod tests {
         inner.borrow_mut().hws = true;
         inner.borrow_mut().runlist_present = mapped;
         run(inner, 0x5fe)
+    }
+
+    fn run_recover(inner: &Rc<RefCell<Inner>>) -> Result<KcqReport, Error> {
+        inner.borrow_mut().hws = true;
+        inner.borrow_mut().runlist_present = true;
+        run_full(inner, 0x5fe, false, false, true)
+    }
+
+    #[test]
+    fn hung_kcq_is_discarded_by_reset_queues_and_never_resumes() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        let report = run_recover(&inner).unwrap();
+        let hang = report.hang.expect("informe de cuelgue");
+        assert_eq!(report.proof, PROOF);
+        assert_eq!((hang.after_hung, hang.release_hung), (0, 0));
+        assert_eq!((hang.after_open, hang.release_open), (0, 0));
+        let g = inner.borrow();
+        assert_eq!(g.reset_calls, 1);
+        assert!(!g.mapped, "el reset desaloja la runlist");
+        assert!(
+            g.waiting.is_none(),
+            "la cola descartada no espera la puerta"
+        );
+        assert_eq!(g.host.borrow().get(&(IOVA + OUT_AFTER as u64)), Some(&0));
+        // Igual que U: el camino HWS nunca escribe un HQD que eligió el MEC.
+        assert!(g.writes.iter().all(|&(r, _)| {
+            r != gmc::CP_HQD_DEQUEUE_REQUEST && r != gmc::CP_HQD_PQ_RPTR && r != gmc::CP_HQD_PQ_WPTR
+        }));
+    }
+
+    #[test]
+    fn reset_that_does_not_discard_the_queue_fails_when_the_gate_opens() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().reset_ignored = true;
+        let error = run_recover(&inner).unwrap_err();
+        assert!(
+            matches!(&error, Error::Check(m) if m.contains("siguió tras reset_queues")),
+            "{error:?}"
+        );
+        assert_eq!(
+            inner.borrow().host.borrow().get(&(IOVA + OUT_AFTER as u64)),
+            Some(&AFTER),
+            "la cola viva sí pasó la puerta"
+        );
+    }
+
+    #[test]
+    fn queue_that_ignores_the_gate_is_not_a_hang() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().wait_ignored = true;
+        let error = run_recover(&inner).unwrap_err();
+        assert!(
+            matches!(&error, Error::Check(m) if m.contains("no hubo cuelgue")),
+            "{error:?}"
+        );
+        assert_eq!(inner.borrow().reset_calls, 0, "sin cuelgue no se resetea");
+    }
+
+    #[test]
+    fn reset_rejected_by_mec_is_a_failure_and_keeps_state_for_bus_reset() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().unmap_completes = false;
+        let error = run_recover(&inner).unwrap_err();
+        assert!(
+            matches!(&error, Error::Check(m) if m.contains("reset_queues")),
+            "{error:?}"
+        );
+        assert!(
+            inner.borrow().mapped,
+            "sin reset aceptado la cola sigue en la runlist"
+        );
+    }
+
+    #[test]
+    fn recovery_requires_hws() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        let error = run_full(&inner, 0x5fe, false, false, true).unwrap_err();
+        assert!(matches!(&error, Error::Check(m) if m.contains("necesita HWS")));
+        assert!(inner.borrow().writes.is_empty());
     }
 
     #[test]

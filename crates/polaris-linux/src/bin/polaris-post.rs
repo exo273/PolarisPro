@@ -1643,6 +1643,7 @@ fn kcq_stage(
                 ucode_status,
                 Some(&mut map_queue),
                 Some(&mut unmap_queue),
+                None,
                 pre_fault,
                 &mut |s| paso(s),
             );
