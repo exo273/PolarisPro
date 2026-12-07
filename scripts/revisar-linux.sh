@@ -167,6 +167,9 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
     if grep -q '^recuperar: 1$' "$dir/sistema.txt" 2>/dev/null; then
       grep -q '^gfx-Y: OK' "$r" || { echo '!! se pidió --recuperar y Y no pasó'; fallas=$((fallas + 1)); }
     fi
+    if grep -q '^recuperar_cp: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-Z: OK' "$r" || { echo '!! se pidió --recuperar-cp y Z no pasó'; fallas=$((fallas + 1)); }
+    fi
   fi
   echo
 done
@@ -181,7 +184,8 @@ if { grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^kcq2: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^tlb: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null ||
-  grep -q '^recuperar: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
+  grep -q '^recuperar: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^recuperar_cp: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
   [ "$resumenes_gfx" -eq 0 ]; then
   echo '!! se pidió VMID1/fase 5/aislamiento/sweep/KCQ pero post-real quedó sin gfx-resumen.txt'
   fallas=$((fallas + 1))
