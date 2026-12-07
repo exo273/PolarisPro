@@ -149,7 +149,18 @@ An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft r
 
 `sudo bash polaris-linux.sh --recuperar-cp` separately tests a hung graphics ring: `WRITE_DATA` leaves a marker, `WAIT_REG_MEM` waits on a VRAM gate that never changes, and the following marker and fence must stay zero. RPTR/WPTR are logged for diagnostics, not used as a gate: both reached `0x100` in run `20261207-204419` without the following marker or fence appearing. The old gate rejected the probe before soft reset; the bus reset and bring-up completed in 279 ms. In `20261207-220958` the soft reset did run, but `DOORBELL_HIT` stayed at 1 (`0x80000080`) and the fresh fence published through MMIO never landed (`0xcafedead`); it is now published through the BAR2 doorbell. The reset follows `gfx_v8_0_soft_reset`: `GMCON_DEBUG` (stall/clear), `GRBM_SOFT_RESET` (RLC/GFX/CP/CPF/CPC/CPG), and `SRBM_SOFT_RESET` (GRBM/SEM), with 100 µs pauses. After rebuilding the ring, it requires a new fence and the following marker still zero. If the soft reset fails, it escalates to a bus reset and repeats POST, MC, SMU, and a fence; the result remains `gfx-Z: FALLA` because engine recovery was not proven.
 
-**Validated on the RX 580 (`20261207-222055`, `gfx-Z: OK`):** marker before `0x5a010001`; marker after and hung fence 0; after the soft reset, new fence `0x5a010004` through the BAR2 doorbell and the hung work did not continue. **28.5 ms**, no bus reset. Run it alone, without `--fase5-completa`, Y, or KCQ. Eviction and recovery of a **hung KCQ** remain unimplemented: the current U path must not be used for this test because it unmaps host DMA pages after a timeout before proving that the queue stopped using them. For that test, retain host mappings until a bus reset proves the device can no longer DMA; never guess an HWS-assigned HQD.
+**Validated on the RX 580 (`20261207-222055`, `gfx-Z: OK`):** marker before `0x5a010001`; marker after and hung fence 0; after the soft reset, new fence `0x5a010004` through the BAR2 doorbell and the hung work did not continue. **28.5 ms**, no bus reset. Run it alone, without `--fase5-completa`, Y, or KCQ. A hung KCQ has its own stage, ZK.
+
+## Stage ZK: recovering a hung KCQ (pending hardware)
+
+`sudo bash polaris-linux.sh --recuperar-kcq` uses U's HWS KCQ (VMID8, PASID 1) with a `WAIT_REG_MEM` on a VRAM gate holding 0, following KFD's `reset_queues_cpsch`:
+
+1. **Hang:** the marker before arrives and, for 10 ms, neither the marker after nor the fence does.
+2. **Discard:** `UNMAP_QUEUES` with `action=reset_queues` filtered by PASID through the KIQ, closed with `QUERY_STATUS`. It passes with the fence and `queue_doorbell_id0 = 0` in the KIQ MQD (`check_preemption_failed`). An HWS-chosen HQD is never written.
+3. **No resume:** with MEC1 running, the gate opens and nothing may appear for 20 ms. With MEC1 halted the check would be vacuous.
+4. **Bus reset:** the queue's host pages are **never unmapped** in ZK. At the end, `VFIO_DEVICE_PCI_HOT_RESET` and the full bring-up, as in Y2; only then can the GPU no longer DMA.
+
+`gfx-ZK: OK` requires both the discard and the bus reset. If the discard fails it still escalates to the bus (like `kfd_hws_hang`) but stays FAILED. It runs alone. Simulation: controls for a reset that does not discard, a queue ignoring the gate, and a reset rejected by the MEC.
 
 ## Closure
 

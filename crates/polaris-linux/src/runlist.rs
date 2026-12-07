@@ -265,6 +265,23 @@ pub fn unmap_queues(s: &mut Stream) -> Result<(), Full> {
     ])
 }
 
+/// `pm_unmap_queues_vi(filter = BY_PASID, reset = true)`, como
+/// `reset_queues_cpsch`: el MEC descarta (no guarda) las colas del proceso.
+/// Una cola colgada en un WAIT_REG_MEM no vuelve a ejecutar tras este paquete.
+pub fn reset_queues(s: &mut Stream, pasid: u32) -> Result<(), Full> {
+    if pasid == 0 || pasid > 0xffff {
+        return Err(Full);
+    }
+    s.emit(&[
+        packet3(UNMAP_QUEUES, 4),
+        1 | (1 << 4), // action=reset_queues, queue_sel=perform_request_on_pasid_queues, compute
+        pasid,
+        0,
+        0,
+        0,
+    ])
+}
+
 /// `pm_query_status_vi`: fence MEC después de aceptar los comandos anteriores.
 pub fn query_status(s: &mut Stream, addr: u64, value: u32) -> Result<(), Full> {
     if addr & 3 != 0 {
@@ -408,6 +425,16 @@ mod tests {
         let mut unmap = [0u32; 6];
         unmap_queues(&mut Stream::new(&mut unmap)).unwrap();
         assert_eq!(unmap, [packet3(UNMAP_QUEUES, 4), 3 << 4, 0, 0, 0, 0]);
+        // kfd_pm4_headers_vi.h: action:2 (reset_queues = 1), queue_sel:2 en
+        // los bits 4..5 (pasid = 1), pasid:16 en ordinal3.
+        let mut reset = [0u32; 6];
+        reset_queues(&mut Stream::new(&mut reset), 1).unwrap();
+        assert_eq!(reset, [packet3(UNMAP_QUEUES, 4), 0x11, 1, 0, 0, 0]);
+        assert_eq!(reset_queues(&mut Stream::new(&mut [0u32; 6]), 0), Err(Full));
+        assert_eq!(
+            reset_queues(&mut Stream::new(&mut [0u32; 6]), 1 << 16),
+            Err(Full)
+        );
         let mut query = [0u32; 7];
         query_status(&mut Stream::new(&mut query), 0xf4_1234_5678, 0x1234_5678).unwrap();
         assert_eq!(

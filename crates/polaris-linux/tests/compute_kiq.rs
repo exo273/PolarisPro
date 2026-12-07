@@ -954,3 +954,59 @@ fn unmap_rejects_hiq_mqd_preemption_doorbell_even_with_fences() {
     // La prueba lee el campo real del MQD, no un valor host inventado.
     assert_eq!(f.preempt_doorbell, 4);
 }
+
+#[test]
+fn reset_queues_sends_kfd_reset_by_pasid_and_checks_preemption() {
+    // reset_queues_cpsch: UNMAP_QUEUES action=reset_queues, filtro PASID,
+    // luego QUERY_STATUS. Mismo criterio de éxito que el UNMAP.
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let report =
+        compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, 1, &mut |_| {}).unwrap();
+    assert_eq!(report.fence, compute::RUNLIST_DONE);
+    assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa3, 4));
+    assert_eq!(f.vram[&(l.kiq_ring + 4)], 0x11, "reset_queues + por PASID");
+    assert_eq!(f.vram[&(l.kiq_ring + 8)], 1, "PASID 1");
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 6 * 4)],
+        polaris_pm4::gfx::packet3(0xa4, 5)
+    );
+}
+
+#[test]
+fn reset_queues_abandoned_by_mec_is_an_error() {
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        preempt_doorbell: 4,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let result = compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, 1, &mut |_| {});
+    assert_eq!(result, Err(Error::PreemptionFailed(4)));
+}
+
+#[test]
+fn reset_queues_rejects_invalid_pasid_before_any_write() {
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    for pasid in [0, 1 << 16] {
+        let result =
+            compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, pasid, &mut |_| {});
+        assert_eq!(result, Err(Error::Layout));
+    }
+    assert!(f.writes.is_empty());
+    assert!(f.bells.lock().unwrap().is_empty());
+}

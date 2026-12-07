@@ -24,6 +24,8 @@
 #                                                 # limpieza, residencia + invalidación y reenvío (VMID3)
 #     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S/V + T + U + W + X en una sola corrida VFIO
 #     sudo bash polaris-linux.sh --recuperar-cp   # Z: GFX0 WAIT_REG_MEM, soft reset CP; fallback bus
+#     sudo bash polaris-linux.sh --recuperar-kcq  # ZK: KCQ HWS colgada, reset_queues por la KIQ y
+#                                                 # reset del bus con las páginas host aún mapeadas
 #     sudo bash polaris-linux.sh --recuperar      # Y: SDMA0 colgado a propósito; Y1 soft reset del SDMA,
 #                                                 # Y2 reset del bus por VFIO + POST/MC/SMU otra vez
 #     sudo bash polaris-linux.sh --kcq --diag-post-reset # al timeout captura el fault GMC pre-reset
@@ -92,6 +94,7 @@ tlb=0
 fallos=0
 recuperar=0
 recuperar_cp=0
+recuperar_kcq=0
 diag_post_reset=0
 diag_w=0
 completa=0
@@ -115,6 +118,7 @@ for a in "$@"; do
   --fallos) fallos=1 ;;
   --recuperar) recuperar=1 ;;
   --recuperar-cp) recuperar_cp=1 ;;
+  --recuperar-kcq) recuperar_kcq=1 ;;
   --diag-post-reset) diag_post_reset=1 ;;
   --diag-w) diag_w=1 ;;
   --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1; fallos=1 ;;
@@ -135,16 +139,20 @@ if [ "$shader_probe" = 1 ] && [ "$carga_s" -gt 0 ]; then
   echo "--shader-probe/--carga-gfx y --carga van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ] || [ "$fallos" = 1 ] || [ "$recuperar" = 1 ] || [ "$recuperar_cp" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ] || [ "$fallos" = 1 ] || [ "$recuperar" = 1 ] || [ "$recuperar_cp" = 1 ] || [ "$recuperar_kcq" = 1 ]; } && { [ "$shader_probe" = 1 ] || [ "$carga_s" -gt 0 ]; }; then
   echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--kcq2/--tlb/--fallos/--recuperar y las cargas/shaders van en corridas separadas" >&2
   exit 2
 fi
-if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ] || [ "$fallos" = 1 ] || [ "$recuperar" = 1 ] || [ "$recuperar_cp" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
+if { [ "$vmid1" = 1 ] || [ "$fase5" = 1 ] || [ "$sweep" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$tlb" = 1 ] || [ "$fallos" = 1 ] || [ "$recuperar" = 1 ] || [ "$recuperar_cp" = 1 ] || [ "$recuperar_kcq" = 1 ]; } && { [ "$post_real" = 0 ] || [ "$vfio" = 0 ]; }; then
   echo "--vmid1/--fase5/--aislamiento/--vmid-sweep/--kcq/--kcq2/--tlb/--fallos/--recuperar requiere POST real y VFIO" >&2
   exit 2
 fi
 if [ "$recuperar_cp" = 1 ] && { [ "$recuperar" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$fase5" = 1 ] || [ "$fallos" = 1 ]; }; then
   echo "--recuperar-cp debe correr solo (sin Y ni colas de usuario)" >&2
+  exit 2
+fi
+if [ "$recuperar_kcq" = 1 ] && { [ "$recuperar" = 1 ] || [ "$recuperar_cp" = 1 ] || [ "$kcq" = 1 ] || [ "$kcq2" = 1 ] || [ "$fase5" = 1 ] || [ "$fallos" = 1 ] || [ "$tlb" = 1 ] || [ "$sweep" = 1 ] || [ "$vmid1" = 1 ]; }; then
+  echo "--recuperar-kcq debe correr solo (sin Y, Z ni otras colas de usuario)" >&2
   exit 2
 fi
 if [ "$diag_post_reset" = 1 ] && [ "$kcq" != 1 ]; then
@@ -173,6 +181,7 @@ export POLARIS_TLB="$tlb"
 export POLARIS_FALLOS="$fallos"
 export POLARIS_RECUPERAR="$recuperar"
 export POLARIS_RECUPERAR_CP="$recuperar_cp"
+export POLARIS_RECUPERAR_KCQ="$recuperar_kcq"
 # --diag-post-reset / --diag-w habilitan la captura pre-reset al timeout.
 export POLARIS_PRE_FAULT="$pre_fault"
 
@@ -228,6 +237,7 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_FALLOS="$fallos" \
     --setenv=POLARIS_RECUPERAR="$recuperar" \
     --setenv=POLARIS_RECUPERAR_CP="$recuperar_cp" \
+    --setenv=POLARIS_RECUPERAR_KCQ="$recuperar_kcq" \
     --setenv=POLARIS_PRE_FAULT="$pre_fault" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
@@ -314,6 +324,7 @@ echo "== Polaris: pruebas de Linux -> $out"
   echo "fallos: $fallos"
   echo "recuperar: $recuperar"
   echo "recuperar_cp: $recuperar_cp"
+  echo "recuperar_kcq: $recuperar_kcq"
   echo "diag_post_reset: $diag_post_reset"
   echo "diag_w: $diag_w"
   echo "completa: $completa"
