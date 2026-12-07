@@ -124,6 +124,7 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
   # S (--aislamiento): VMID1/VMID2, mismas VA y remap selectivo con datos distintos.
   # T (--vmid-sweep): los quince VMID 1-15, una página host por contexto y control cruzado.
   # U (--kcq): KCQ HWS con VMID8, runlist por la KIQ de J y fence en host.
+  # Y (--recuperar): SDMA0 colgado; Y1 soft reset, Y2 reset del bus y arranque completo.
   # Cualquier FALLA o EMPEZADA (cuelgue) cuenta.
   g="$t/gfx.txt"
   if [ -s "$g" ]; then
@@ -163,6 +164,9 @@ for t in "$dir"/post/*/ "$dir"/post-real/*/; do
     if grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null; then
       grep -q '^gfx-X: OK' "$r" || { echo '!! se pidió --fallos y X no pasó'; fallas=$((fallas + 1)); }
     fi
+    if grep -q '^recuperar: 1$' "$dir/sistema.txt" 2>/dev/null; then
+      grep -q '^gfx-Y: OK' "$r" || { echo '!! se pidió --recuperar y Y no pasó'; fallas=$((fallas + 1)); }
+    fi
   fi
   echo
 done
@@ -176,7 +180,8 @@ if { grep -q '^vmid1: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^kcq: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^kcq2: 1$' "$dir/sistema.txt" 2>/dev/null ||
   grep -q '^tlb: 1$' "$dir/sistema.txt" 2>/dev/null ||
-  grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
+  grep -q '^fallos: 1$' "$dir/sistema.txt" 2>/dev/null ||
+  grep -q '^recuperar: 1$' "$dir/sistema.txt" 2>/dev/null; } &&
   [ "$resumenes_gfx" -eq 0 ]; then
   echo '!! se pidió VMID1/fase 5/aislamiento/sweep/KCQ pero post-real quedó sin gfx-resumen.txt'
   fallas=$((fallas + 1))
