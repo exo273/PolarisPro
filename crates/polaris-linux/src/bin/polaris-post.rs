@@ -1523,6 +1523,7 @@ fn kcq_stage(
                     release,
                     diagnostic,
                     pre_fault,
+                    ..
                 } => {
                     let pre_fault_line = match pre_fault {
                         Some([status, addr, mcclient]) => {
@@ -1694,7 +1695,7 @@ fn kcq2_stage(
         };
         let old = polaris_linux::doorbell::enable_aperture(card, true);
         let mut bell = KiqBell(&bar);
-        let operation = (|| -> Result<kcq::KcqPairReport, String> {
+        let operation: Result<kcq::KcqPairReport, String> = {
             let runlist_log = std::cell::RefCell::new(String::new());
             let queue9 = polaris_linux::runlist::QueueMap {
                 doorbell_index: kcq::DOORBELL9_INDEX,
@@ -1765,9 +1766,14 @@ fn kcq2_stage(
                 pre_fault,
                 &mut |s| paso(s),
             );
-            text.push_str(&runlist_log.borrow());
             let report = report.map_err(|e| match e {
-                kcq::Error::Timeout { proof, release, pre_fault, .. } => {
+                kcq::Error::Timeout {
+                    proof,
+                    release,
+                    pre_fault,
+                    cp,
+                    ..
+                } => {
                     // proof: 16 bits bajos = cola 0 (VMID8), altos = cola 1 (VMID9).
                     let mut msg = format!(
                         "Timeout: proof8 {:#x}/proof9 {:#x}, rel8 {:#x}/rel9 {:#x}",
@@ -1784,12 +1790,46 @@ fn kcq2_stage(
                             "; GMC fault status {status:#x} (vmid {vmid}) addr {addr:#x} client {client:#x}"
                         ));
                     }
+                    if let Some(cp) = cp {
+                        // Detalle completo en post-real.txt; en el resumen solo
+                        // los slots con algo (ACTIVE o VMID != 0).
+                        let _ = writeln!(
+                            runlist_log.borrow_mut(),
+                            "W CP: CPC_STATUS {:#x} BUSY {:#x} STALLED1 {:#x}",
+                            cp.cpc_status,
+                            cp.cpc_busy,
+                            cp.cpc_stalled
+                        );
+                        let mut used = Vec::new();
+                        for (q, slot) in cp.slots.iter().enumerate() {
+                            let regs = kcq::W_SLOT_REGS
+                                .iter()
+                                .zip(slot)
+                                .map(|((name, _), v)| format!("{name} {v:#x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let _ = writeln!(runlist_log.borrow_mut(), "W CP q{q}: {regs}");
+                            if slot[0] & 1 != 0 || slot[1] != 0 {
+                                used.push(format!(
+                                    "q{q} vmid {} rptr {:#x} wptr {:#x} eop {:#x}/{:#x} err {:#x}",
+                                    slot[1], slot[2], slot[3], slot[5], slot[6], slot[7]
+                                ));
+                            }
+                        }
+                        msg.push_str(&format!(
+                            "; CPC {:#x}/{:#x}; slots [{}]",
+                            cp.cpc_status,
+                            cp.cpc_busy,
+                            used.join(", ")
+                        ));
+                    }
                     msg
                 }
                 other => format!("{other:?}"),
-            })?;
-            Ok(report)
-        })();
+            });
+            text.push_str(&runlist_log.borrow());
+            report
+        };
         polaris_linux::doorbell::enable_aperture(card, old != 0);
         paso("W: apagar GART antes de liberar las páginas del runlist");
         polaris_linux::gart::disable(card);

@@ -14,7 +14,7 @@ class Phase5Complete(unittest.TestCase):
     def test_complete_option_enables_every_stage_and_exports_to_service(self):
         source = LAUNCHER.read_text()
         self.assertIn(
-            "--fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1 ;;",
+            "--fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1 ;;",
             source,
         )
         for variable in ("POLARIS_VMID_SWEEP", "POLARIS_KCQ"):
@@ -79,6 +79,26 @@ class Phase5Complete(unittest.TestCase):
         )
         self.assertEqual(accepted_option.returncode, 2, accepted_option.stdout + accepted_option.stderr)
         self.assertIn("requiere POST real y VFIO", accepted_option.stderr)
+
+    def test_w_capture_is_its_own_flag_and_requires_kcq2(self):
+        source = LAUNCHER.read_text()
+        self.assertIn("--diag-w) diag_w=1 ;;", source)
+        self.assertIn('export POLARIS_PRE_FAULT="$pre_fault"', source)
+        self.assertIn('--setenv=POLARIS_PRE_FAULT="$pre_fault"', source)
+        self.assertIn('echo "diag_w: $diag_w"', source)
+        rejected = subprocess.run(
+            ["bash", str(LAUNCHER), "--diag-w"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        self.assertIn("requiere --kcq2", rejected.stderr)
+        # Con --kcq2 pasa la validación de flags (falla después por --sin-post).
+        accepted = subprocess.run(
+            ["bash", str(LAUNCHER), "--kcq2", "--diag-w", "--sin-post"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(accepted.returncode, 2)
+        self.assertIn("requiere POST real y VFIO", accepted.stderr)
 
     def fixture(self, result, summary):
         card = result / "post-real/0000-02-00.0"

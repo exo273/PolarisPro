@@ -130,6 +130,54 @@ pub type MapQueue2Fn<'a> =
 pub type UnmapQueue2Fn<'a> =
     dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar) -> Result<(), String> + 'a;
 
+/// Registros por slot HQD de MEC1/pipe0 que captura W al timeout (opt-in).
+pub const W_SLOT_REGS: [(&str, u32); 8] = [
+    ("ACTIVE", g::CP_HQD_ACTIVE),
+    ("VMID", g::CP_HQD_VMID),
+    ("RPTR", g::CP_HQD_PQ_RPTR),
+    ("WPTR", g::CP_HQD_PQ_WPTR),
+    ("DOORBELL", g::CP_HQD_PQ_DOORBELL_CONTROL),
+    ("EOP_RPTR", g::CP_HQD_EOP_RPTR),
+    ("EOP_WPTR", g::CP_HQD_EOP_WPTR),
+    ("ERROR", g::CP_HQD_ERROR),
+];
+
+/// Foto del CP al timeout de W, antes del reset: estado global de la CPC y los
+/// 8 slots HQD de MEC1/pipe0 (los que ofrece `HWS_QUEUE_MASK`). Distingue una
+/// cola cargada y detenida (RPTR/EOP) de una que el HWS nunca cargó.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WCapture {
+    pub cpc_status: u32,
+    pub cpc_busy: u32,
+    pub cpc_stalled: u32,
+    pub slots: [[u32; 8]; 8],
+}
+
+/// Lee la foto del CP seleccionando cada slot por SRBM y restaura `srbm`.
+pub fn capture_w(c: &mut dyn Card, srbm: u32) -> WCapture {
+    let cpc_status = c.reg_read(g::CP_CPC_STATUS);
+    let cpc_busy = c.reg_read(g::CP_CPC_BUSY_STAT);
+    let cpc_stalled = c.reg_read(g::CP_CPC_STALLED_STAT1);
+    let mut slots = [[0u32; 8]; 8];
+    for (queue, slot) in slots.iter_mut().enumerate() {
+        // MEC1 (MEID 1), pipe 0, cola `queue`.
+        c.reg_write(
+            o::SRBM_GFX_CNTL,
+            of::SRBM_GFX_CNTL::QUEUEID.set(of::SRBM_GFX_CNTL::MEID.set(0, 1), queue as u32),
+        );
+        for (value, (_, reg)) in slot.iter_mut().zip(W_SLOT_REGS) {
+            *value = c.reg_read(reg);
+        }
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, srbm);
+    WCapture {
+        cpc_status,
+        cpc_busy,
+        cpc_stalled,
+        slots,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     MissingBar,
@@ -147,6 +195,8 @@ pub enum Error {
         // apunta al estancamiento del EOP_FLUSH. La lectura del post-reset se
         // limpia con el reset de VFIO, así que solo esta captura decide.
         pre_fault: Option<[u32; 3]>,
+        /// Solo W con la captura pedida: CPC + slots HQD de MEC1/pipe0.
+        cp: Option<Box<WCapture>>,
     },
     DequeueTimeout,
     Check(String),
@@ -663,6 +713,7 @@ pub fn probe_kcq(
                 release,
                 diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, hws)),
                 pre_fault,
+                cp: None,
             });
         }
         if out.read32(4) != GUARD || out.read32(12) != GUARD {
@@ -1024,22 +1075,27 @@ pub fn probe_kcq_pair(
             // captura pedida se leen los 3 registros de fault del GMC (latched,
             // por SRBM) antes del reset: es el único registro que distingue un
             // fault de KCQ de una cola que se quedó sin EOP_FLUSH.
-            let pre_fault = if pre_fault {
+            let (pre_fault, cp) = if pre_fault {
                 step("W: timeout host; captura pre-reset del fault GMC (opt-in)");
-                Some([
+                let fault = [
                     c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_STATUS),
                     c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_ADDR),
                     c.reg_read(m::VM_CONTEXT1_PROTECTION_FAULT_MCCLIENT),
-                ])
+                ];
+                // CP tras el cuelgue: la KIQ de 032859 ya leyó CPC/HQD tras un
+                // timeout sin colgar la máquina. Se registra antes de leer.
+                step("W: captura CPC y slots HQD MEC1/pipe0 q0..7 (opt-in)");
+                (Some(fault), Some(Box::new(capture_w(c, srbm))))
             } else {
                 step("W: timeout host; teardown sin lecturas GPU (plan post-reset opcional)");
-                None
+                (None, None)
             };
             return Err(Error::Timeout {
                 proof: proof0 | (proof1 << 16),
                 release: release0 | (release1 << 16),
                 diagnostic: Box::new(deferred_timeout_diagnostic(state.srbm, true)),
                 pre_fault,
+                cp,
             });
         }
         if host.read32(OUT8_HOST_OFF + 4) != GUARD
@@ -2008,8 +2064,8 @@ mod tests {
         };
         assert_eq!(status, HWS_VMID9 << 25 | 0x1);
         assert_eq!(addr, 0x1_005_000);
-        // Las 3 lecturas del GMC ocurren DESPUÉS del timeout host (opt-in).
-        assert_eq!(inner.borrow().reads_after_host, 3);
+        // GMC (3) + CPC (3) + 8 slots x 8 registros, todo DESPUÉS del timeout.
+        assert_eq!(inner.borrow().reads_after_host, 3 + 3 + 64);
     }
 
     #[test]
@@ -2017,10 +2073,11 @@ mod tests {
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().execute = false;
         let error = run_pair(&inner, true, false).unwrap_err();
-        let Error::Timeout { pre_fault, .. } = error else {
+        let Error::Timeout { pre_fault, cp, .. } = error else {
             panic!("esperaba Timeout W");
         };
         assert!(pre_fault.is_none());
+        assert!(cp.is_none());
         assert_eq!(inner.borrow().reads_after_host, 0);
     }
 }

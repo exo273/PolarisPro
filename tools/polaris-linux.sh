@@ -23,6 +23,8 @@
 #     sudo bash polaris-linux.sh --fase5-completa # P/Q/R/S/V + T + U + W en una sola corrida VFIO
 #     sudo bash polaris-linux.sh --kcq --diag-post-reset # al timeout captura el fault GMC pre-reset
 #                                                        # y luego un estado post-reset (no el original)
+#     sudo bash polaris-linux.sh --fase5-completa --diag-w # al timeout de W: fault GMC + CPC + slots
+#                                                          # HQD MEC1/pipe0 antes del reset
 #
 # --carga-gfx (etapa O) es la prueba de cierre de la fase 4: shaders en todos los CU
 # con resultados comprobados por el host. Pasó en 20261205-001519. No se combina con
@@ -83,6 +85,7 @@ kcq=0
 kcq2=0
 tlb=0
 diag_post_reset=0
+diag_w=0
 completa=0
 for a in "$@"; do
   case "$a" in
@@ -102,6 +105,7 @@ for a in "$@"; do
   --kcq2) kcq2=1 ;;
   --tlb) tlb=1 ;;
   --diag-post-reset) diag_post_reset=1 ;;
+  --diag-w) diag_w=1 ;;
   --fase5-completa) completa=1; aislamiento=1; fase5=1; sweep=1; kcq=1; kcq2=1; tlb=1 ;;
   -h | --help) sed -n '4,55p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "opción desconocida: $a" >&2; exit 2 ;;
@@ -132,6 +136,13 @@ if [ "$diag_post_reset" = 1 ] && [ "$kcq" != 1 ]; then
   echo "--diag-post-reset requiere --kcq o --fase5-completa" >&2
   exit 2
 fi
+if [ "$diag_w" = 1 ] && [ "$kcq2" != 1 ]; then
+  echo "--diag-w requiere --kcq2 o --fase5-completa" >&2
+  exit 2
+fi
+# Captura pre-reset al timeout (U y W): con --diag-post-reset o con --diag-w.
+pre_fault=0
+{ [ "$diag_post_reset" = 1 ] || [ "$diag_w" = 1 ]; } && pre_fault=1
 # Tiempo extra de las cargas largas para los límites (servicio, post-real, reloj).
 extra_s=$((carga_s + carga_gfx_s))
 export POLARIS_CARGA_S="$carga_s"
@@ -144,8 +155,8 @@ export POLARIS_VMID_SWEEP="$sweep"
 export POLARIS_KCQ="$kcq"
 export POLARIS_KCQ2="$kcq2"
 export POLARIS_TLB="$tlb"
-# --diag-post-reset habilita también la captura pre-reset del fault GMC al timeout.
-export POLARIS_PRE_FAULT="$diag_post_reset"
+# --diag-post-reset / --diag-w habilitan la captura pre-reset al timeout.
+export POLARIS_PRE_FAULT="$pre_fault"
 
 [ "$(id -u)" -eq 0 ] || { echo "Hay que correrlo como root: sudo bash $self" >&2; exit 1; }
 
@@ -196,7 +207,7 @@ if [ "${POLARIS_INTERNO:-0}" != 1 ]; then
     --setenv=POLARIS_KCQ="$kcq" \
     --setenv=POLARIS_KCQ2="$kcq2" \
     --setenv=POLARIS_TLB="$tlb" \
-    --setenv=POLARIS_PRE_FAULT="$diag_post_reset" \
+    --setenv=POLARIS_PRE_FAULT="$pre_fault" \
     bash "$usb/$(basename "$0")" "$@" || { echo "systemd-run falló" >&2; exit 1; }
   echo "Corriendo como servicio $unit. Ya puedes dejar el PC solo."
   [ "$vfio" = 1 ] && echo "La pantalla se apagará en el paso de VFIO."
@@ -278,6 +289,7 @@ echo "== Polaris: pruebas de Linux -> $out"
   echo "sweep: $sweep"
   echo "kcq: $kcq"
   echo "diag_post_reset: $diag_post_reset"
+  echo "diag_w: $diag_w"
   echo "completa: $completa"
 } > "$out/sistema.txt"
 cat "$out/sistema.txt"
