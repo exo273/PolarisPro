@@ -142,6 +142,17 @@ enum Submission<'a> {
         ib: GttBuffer<'a>,
     },
     Unmap,
+    /// UNMAP_QUEUES con action=reset_queues por PASID (`reset_queues_cpsch`).
+    Reset {
+        pasid: u32,
+    },
+}
+
+impl Submission<'_> {
+    /// UNMAP y reset terminan igual: fence QUERY_STATUS + check de preemption.
+    fn removes_queues(&self) -> bool {
+        matches!(self, Submission::Unmap | Submission::Reset { .. })
+    }
 }
 /// Dwords publicados por J y por UNMAP. MAP añade una frontera propia y usa 64.
 pub const KIQ_WPTR: u32 = 32;
@@ -215,6 +226,23 @@ pub fn kiq_unmap_queue(
     step: &mut dyn FnMut(&str),
 ) -> Result<Probe, Error> {
     kiq_submit(c, bar, l, ucode_status, Submission::Unmap, step)
+}
+
+/// Descarta las colas de un proceso que dejó de responder (`reset_queues_cpsch`
+/// de KFD: UNMAP_QUEUES con action=reset_queues y filtro por PASID). Pasa solo
+/// con el fence QUERY_STATUS y sin `queue_doorbell_id0` en el MQD de la KIQ;
+/// si no, el llamador debe escalar al reset del bus como `kfd_hws_hang`.
+pub fn kiq_reset_queues(
+    c: &mut dyn Card,
+    bar: Option<&mut dyn DoorbellBar>,
+    l: &ComputeLayout,
+    ucode_status: u32,
+    pasid: u32,
+    step: &mut dyn FnMut(&str),
+) -> Result<Probe, Error> {
+    // Validar antes de tocar la KIQ: el paquete no admite PASID 0 ni > 16 bits.
+    runlist::reset_queues(&mut Stream::new(&mut [0u32; 6]), pasid).map_err(|_| Error::Layout)?;
+    kiq_submit(c, bar, l, ucode_status, Submission::Reset { pasid }, step)
 }
 
 fn kiq_submit(
@@ -401,6 +429,11 @@ fn kiq_submit(
             runlist::unmap_queues(&mut stream).expect("caben");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
+        Submission::Reset { pasid } => {
+            step(&format!("KIQ: UNMAP_QUEUES reset_queues del PASID {pasid}"));
+            runlist::reset_queues(&mut stream, pasid).expect("PASID prevalidado");
+            runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
+        }
     }
     // gfx_v8_0_ring_emit_fence_compute: RELEASE_MEM con vaciado de L1/L2.
     gfx::fence_compute(
@@ -483,14 +516,14 @@ fn kiq_submit(
             Submission::Probe => {
                 query_status == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF
             }
-            Submission::Map { .. } | Submission::Unmap => {
+            Submission::Map { .. } | Submission::Unmap | Submission::Reset { .. } => {
                 query_status == RUNLIST_DONE && release == RELEASE_SEQ
             }
         };
         if complete {
             // kfd_mqd_manager_vi::check_preemption_failed: un fence completo
             // no basta si HIQ.MQD.queue_doorbell_id0 quedó distinto de cero.
-            let preempt_doorbell = if matches!(submission, Submission::Unmap) {
+            let preempt_doorbell = if submission.removes_queues() {
                 invalidate_hdp(c);
                 v.read32(c, l.kiq_mqd + 0x1b8)
             } else {
@@ -507,7 +540,7 @@ fn kiq_submit(
             // cola que el HWS ponga ahí se traba (W tras U: 044145 vs 045404).
             // amdgpu nunca detiene el MEC entre operaciones; aquí se espera,
             // con el MEC corriendo, a que las ranuras HWS queden inactivas.
-            let slots_active = if matches!(submission, Submission::Unmap) && preempt_doorbell == 0 {
+            let slots_active = if submission.removes_queues() && preempt_doorbell == 0 {
                 let mut waited = 0;
                 let mut mask = hws_slots_active(c);
                 while mask != 0 && waited < WAIT_US {
