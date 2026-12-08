@@ -34,15 +34,32 @@ extern "C" {
 
 pub struct Connection(u32);
 
+fn matching_service() -> u32 {
+    // IOKit consumes the dictionary on lookup.
+    unsafe {
+        let matching = IOServiceMatching(c"PolarisProUC".as_ptr());
+        if matching.is_null() {
+            0
+        } else {
+            IOServiceGetMatchingService(0, matching)
+        }
+    }
+}
+
 impl Connection {
+    pub(crate) fn is_present() -> bool {
+        let service = matching_service();
+        if service == 0 {
+            return false;
+        }
+        unsafe { IOObjectRelease(service) };
+        true
+    }
+
     pub fn open() -> Result<Self, Error> {
-        // IOKit consumes the matching dictionary; release the service after open.
+        // Release the service after opening the connection.
         unsafe {
-            let matching = IOServiceMatching(c"PolarisProUC".as_ptr());
-            if matching.is_null() {
-                return Err(Error::ServiceMissing);
-            }
-            let service = IOServiceGetMatchingService(0, matching);
+            let service = matching_service();
             if service == 0 {
                 return Err(Error::ServiceMissing);
             }

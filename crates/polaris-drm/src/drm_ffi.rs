@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use crate::{iokit::Connection, Device, DeviceInfo, Error};
+use std::{ffi::c_void, ptr};
+
+// Darwin errno.h; these entry points return negative errno like amdgpu_query_info.
+const EIO: i32 = 5;
+const EACCES: i32 = 13;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const ENOTSUP: i32 = 45;
+const AMDGPU_INFO_ACCEL_WORKING: u32 = 0;
+const AMDGPU_INFO_MEMORY: u32 = 0x19;
+
+type Handle = Device<Connection>;
+
+// A software IOService is not a DRM render node. Keep discovery explicit until
+// the Mesa winsys has a Darwin path that does not open a Linux device file.
+#[no_mangle]
+pub extern "C" fn polaris_drm_service_present() -> i32 {
+    i32::from(Connection::is_present())
+}
+
+// out points to writable storage for one opaque handle.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_open(out: *mut *mut Handle) -> i32 {
+    if out.is_null() {
+        return -EINVAL;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    match Connection::open().and_then(Device::new) {
+        Ok(device) => {
+            unsafe { out.write(Box::into_raw(Box::new(device))) };
+            0
+        }
+        Err(Error::ServiceMissing) => -ENODEV,
+        // IOServiceOpen reports BadArgument for a non-admin on PolarisProUC.
+        Err(Error::OpenFailed { code })
+            if code as u32 == 0xe00002c2 && unsafe { geteuid() } != 0 =>
+        {
+            -EACCES
+        }
+        Err(Error::Incompatible { .. }) => -ENOTSUP,
+        Err(_) => -EIO,
+    }
+}
+
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+// A non-null handle must come from polaris_drm_open and be released once.
+#[no_mangle]
+pub unsafe extern "C" fn amdgpu_device_deinitialize(device: *mut Handle) -> i32 {
+    if device.is_null() {
+        return -EINVAL;
+    }
+    drop(unsafe { Box::from_raw(device) });
+    0
+}
+
+fn copy_info<T>(value: &T, size: u32, out: *mut c_void) -> i32 {
+    let len = (size as usize).min(size_of::<T>());
+    unsafe { ptr::copy_nonoverlapping(ptr::from_ref(value).cast::<u8>(), out.cast::<u8>(), len) };
+    0
+}
+
+fn query_info(info: DeviceInfo, query: u32, size: u32, out: *mut c_void) -> i32 {
+    if size == 0 || out.is_null() {
+        return -EINVAL;
+    }
+    match query {
+        AMDGPU_INFO_ACCEL_WORKING => copy_info(&0u32, size, out),
+        AMDGPU_INFO_MEMORY => copy_info(&info.drm_memory(), size, out),
+        _ => -ENOTSUP,
+    }
+}
+
+// device is a live handle; out is writable for size bytes and does not alias it.
+#[no_mangle]
+pub unsafe extern "C" fn amdgpu_query_info(
+    device: *mut Handle,
+    query: u32,
+    size: u32,
+    out: *mut c_void,
+) -> i32 {
+    let Some(device) = (unsafe { device.as_ref() }) else {
+        return -EINVAL;
+    };
+    query_info(device.info(), query, size, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_writes_at_most_the_caller_size() {
+        let info = DeviceInfo {
+            va_start: 4096,
+            va_end: 8192,
+            gtt_bytes: 8192,
+            max_bo_bytes: 4096,
+        };
+        let mut dest = [0xffu8; 5];
+        let out = dest.as_mut_ptr().cast();
+        assert_eq!(query_info(info, AMDGPU_INFO_MEMORY, 3, out), 0);
+        assert_eq!(dest, [0, 0, 0, 255, 255]);
+        assert_eq!(query_info(info, AMDGPU_INFO_ACCEL_WORKING, 5, out), 0);
+        assert_eq!(dest, [0, 0, 0, 0, 255]);
+        assert_eq!(query_info(info, 0xff, 5, out), -ENOTSUP);
+        assert_eq!(dest, [0, 0, 0, 0, 255]);
+    }
+}

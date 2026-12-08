@@ -5,6 +5,8 @@ pub use polaris_pro_core::uapi::{Selector, Status};
 use polaris_pro_core::uapi::{ABI_VERSION, BACKEND_SOFTWARE};
 
 #[cfg(target_os = "macos")]
+mod drm_ffi;
+#[cfg(target_os = "macos")]
 pub mod iokit;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,19 +38,80 @@ pub struct Point {
     pub value: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceInfo {
+    pub va_start: u64,
+    va_end: u64,
+    pub gtt_bytes: u64,
+    pub max_bo_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrmHeap {
+    pub total_heap_size: u64,
+    pub usable_heap_size: u64,
+    pub heap_usage: u64,
+    pub max_allocation: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrmMemory {
+    pub vram: DrmHeap,
+    pub cpu_accessible_vram: DrmHeap,
+    pub gtt: DrmHeap,
+}
+
+impl DeviceInfo {
+    pub fn va_end(self) -> u64 {
+        self.va_end
+    }
+
+    pub fn drm_memory(self) -> DrmMemory {
+        DrmMemory {
+            gtt: DrmHeap {
+                total_heap_size: self.gtt_bytes,
+                usable_heap_size: self.gtt_bytes,
+                max_allocation: self.max_bo_bytes,
+                // ABI 2 reports limits, not current heap usage.
+                ..DrmHeap::default()
+            },
+            ..DrmMemory::default()
+        }
+    }
+}
+
 pub struct Device<B> {
     backend: B,
+    info: DeviceInfo,
 }
 
 impl<B: Backend> Device<B> {
     pub fn new(mut backend: B) -> Result<Self, Error> {
         let mut info = [0; 6];
         backend.call(Selector::Info, &[], &mut info)?;
-        let [abi, kind, ..] = info;
+        let [abi, kind, va_start, va_bytes, gtt_bytes, max_bo_bytes] = info;
         if abi != u64::from(ABI_VERSION) || kind != BACKEND_SOFTWARE {
             return Err(Error::Incompatible { abi, backend: kind });
         }
-        Ok(Self { backend })
+        let va_end = va_start.checked_add(va_bytes).ok_or(Error::Protocol)?;
+        if va_bytes == 0 || max_bo_bytes == 0 || max_bo_bytes > gtt_bytes {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            backend,
+            info: DeviceInfo {
+                va_start,
+                va_end,
+                gtt_bytes,
+                max_bo_bytes,
+            },
+        })
+    }
+
+    pub fn info(&self) -> DeviceInfo {
+        self.info
     }
 
     fn read(&mut self, selector: Selector, input: &[u64]) -> Result<u64, Error> {
