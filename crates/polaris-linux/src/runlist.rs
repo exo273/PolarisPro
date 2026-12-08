@@ -282,6 +282,23 @@ pub fn reset_queues(s: &mut Stream, pasid: u32) -> Result<(), Full> {
     ])
 }
 
+/// `gfx_v8_0_kcq_disable`: UNMAP_QUEUES action=reset_queues sobre la cola
+/// cuyo doorbell es `doorbell_index` (queue_sel=0, num_queues=1). Es el reset
+/// que amdgpu usa con sus propias KCQ.
+pub fn reset_queue_doorbell(s: &mut Stream, doorbell_index: u32) -> Result<(), Full> {
+    if doorbell_index >= 1 << 21 {
+        return Err(Full);
+    }
+    s.emit(&[
+        packet3(UNMAP_QUEUES, 4),
+        1 | (1 << 29), // action=reset_queues, queue_sel=specified, compute, num_queues=1
+        doorbell_index << 2,
+        0,
+        0,
+        0,
+    ])
+}
+
 /// `pm_query_status_vi`: fence MEC después de aceptar los comandos anteriores.
 pub fn query_status(s: &mut Stream, addr: u64, value: u32) -> Result<(), Full> {
     if addr & 3 != 0 {
@@ -433,6 +450,17 @@ mod tests {
         assert_eq!(reset_queues(&mut Stream::new(&mut [0u32; 6]), 0), Err(Full));
         assert_eq!(
             reset_queues(&mut Stream::new(&mut [0u32; 6]), 1 << 16),
+            Err(Full)
+        );
+        // gfx_v8_0_kcq_disable: ACTION(1) | NUM_QUEUES(1), DOORBELL_OFFSET0(idx).
+        let mut by_bell = [0u32; 6];
+        reset_queue_doorbell(&mut Stream::new(&mut by_bell), 4).unwrap();
+        assert_eq!(
+            by_bell,
+            [packet3(UNMAP_QUEUES, 4), 0x2000_0001, 0x10, 0, 0, 0]
+        );
+        assert_eq!(
+            reset_queue_doorbell(&mut Stream::new(&mut [0u32; 6]), 1 << 21),
             Err(Full)
         );
         let mut query = [0u32; 7];
