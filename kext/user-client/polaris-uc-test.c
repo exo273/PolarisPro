@@ -50,10 +50,14 @@ int main(void) {
 
     uint64_t info[6] = {0};
     kr = call(c, 0, NULL, 0, info, 6);
-    CHECK(kr == 0 && info[0] == 1 && info[1] == 0,
+    CHECK(kr == 0 && info[0] == 2 && info[1] == 0,
           "INFO: abi %" PRIu64 ", backend %" PRIu64 " (software), VA 0x%" PRIx64 "+%" PRIu64
           " MiB, BO max %" PRIu64 " MiB",
           info[0], info[1], info[2], info[3] >> 20, info[5] >> 20);
+    if (fails) {
+        IOServiceClose(c);
+        return 1;
+    }
     uint64_t va = info[2] + (1 << 20);
 
     uint64_t bo[3] = {0};
@@ -87,7 +91,7 @@ int main(void) {
     kr = IOConnectMapMemory64(c, (uint32_t)h, mach_task_self(), &addr, &size, kIOMapAnywhere);
     CHECK(kr == 0 && size == bo[2], "MAP al usuario: %" PRIu64 " bytes en %p (0x%x)", size,
           (void *)addr, kr);
-    if (kr == 0) {
+    if (kr == 0 && size >= 0x30000) {
         const uint32_t *p = (const uint32_t *)addr;
         size_t bad = 0, untouched = 0;
         for (size_t i = 0; i < 0x10000 / 4; i++) {
@@ -100,6 +104,30 @@ int main(void) {
               "lectura desde el usuario: 32768 dwords = 0xdeadbeef (%zu distintos), primeros 64 "
               "KiB intactos (%zu distintos)",
               bad, untouched);
+        uint64_t ctx = 0, sync = 0, point = 0;
+        kr = call(c, 8, NULL, 0, &ctx, 1);
+        CHECK(kr == 0 && ctx != 0, "CTX_CREATE (0x%x)", kr);
+        kr = call(c, 10, (uint64_t[]){0}, 1, &sync, 1);
+        CHECK(kr == 0 && sync != 0, "SYNC_CREATE (0x%x)", kr);
+        uint64_t submit[] = {ctx, h, 4, 8, 0x12345678, sync, 1, sync, 2};
+        kr = call(c, 15, submit, 9, &fence, 1);
+        CHECK(kr == kIOReturnNotReady && p[1] == 0 && p[2] == 0,
+              "SUBMIT_FILL no modifica el BO si falta la dependencia (0x%x)", kr);
+        kr = call(c, 13, (uint64_t[]){sync, 1}, 2, NULL, 0);
+        CHECK(kr == 0, "SYNC_SIGNAL (0x%x)", kr);
+        kr = call(c, 15, submit, 9, &fence, 1);
+        CHECK(kr == 0 && fence == 2 && p[0] == 0 && p[1] == 0x12345678 &&
+              p[2] == 0x12345678 && p[3] == 0, "SUBMIT_FILL: datos y vecinos (0x%x)", kr);
+        kr = call(c, 12, &sync, 1, &point, 1);
+        CHECK(kr == 0 && point == 2, "SYNC_QUERY: punto completado %" PRIu64, point);
+        kr = call(c, 14, (uint64_t[]){sync, 3}, 2, NULL, 0);
+        CHECK(kr == kIOReturnNotReady, "SYNC_POLL: punto futuro (0x%x)", kr);
+        kr = call(c, 11, &sync, 1, NULL, 0);
+        CHECK(kr == 0, "SYNC_DESTROY (0x%x)", kr);
+        kr = call(c, 9, &ctx, 1, NULL, 0);
+        CHECK(kr == 0, "CTX_DESTROY (0x%x)", kr);
+    }
+    if (addr != 0) {
         IOConnectUnmapMemory64(c, (uint32_t)h, mach_task_self(), addr);
     }
 
@@ -111,7 +139,7 @@ int main(void) {
     CHECK(kr == kIOReturnBadArgument, "VM_MAP desalineado: BadArgument (0x%x)", kr);
     kr = call(c, 6, (uint64_t[]){h, 0x2fffc, 8, 1}, 4, &fence, 1);
     CHECK(kr == kIOReturnBadArgument, "FILL fuera del BO: BadArgument (0x%x)", kr);
-    kr = call(c, 9, NULL, 0, NULL, 0);
+    kr = call(c, UINT32_MAX, NULL, 0, NULL, 0);
     CHECK(kr == kIOReturnUnsupported, "selector desconocido: Unsupported (0x%x)", kr);
 
     kr = call(c, 4, (uint64_t[]){va, 0x20000}, 2, &ptes, 1);

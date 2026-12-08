@@ -249,8 +249,9 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 - **Alcance:** RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos.
 - **Estado (2026-12-08):**
   1. ✅ RADV compila para Darwin x86_64: Mesa `dba445e` + un parche de 16 líneas, `scripts/build-mesa.sh`, 3 min desde cero.
-  2. ⏳ `polaris-drm`: los 39 símbolos de `libdrm`/`libdrm_amdgpu` que usa RADV (15 `amdgpu_*`, 13 `drmSyncobj*`, 11 `drm*`) más las ioctl `DRM_AMDGPU_*` (INFO, GEM, VA, CTX, CS, WAIT_CS) sobre el `IOUserClient`.
-  3. ⏳ Backend software primero: `vulkaninfo` lista la RX 580 (Polaris10) sin GPU real.
+  2. [ABI 2 del `IOUserClient`](../../kext/user-client/ABI.md): contextos, timelines y envío de relleno por CPU. Compilado; pendiente de prueba con la extensión cargada.
+  3. ⏳ `polaris-drm`: los 39 símbolos de `libdrm`/`libdrm_amdgpu` que usa RADV (15 `amdgpu_*`, 13 `drmSyncobj*`, 11 `drm*`) más las ioctl `DRM_AMDGPU_*` (INFO, GEM, VA, CTX, CS, WAIT_CS) sobre el `IOUserClient`.
+  4. ⏳ Backend software primero: `vulkaninfo` lista la RX 580 (Polaris10) sin GPU real.
 - **Criterio:** `vulkaninfo` muestra la RX 580 con `VK_KHR_ray_query`, `descriptorBuffer` y `sparseBinding`, y pasan los dEQP-VK de compute, copias, descriptor buffer y ray query.
 
 ### Fase 7 — Plugin real hasta Metal 3
