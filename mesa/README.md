@@ -33,7 +33,23 @@ b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
 sudo "$b/radv-probe" "$b/src/amd/vulkan/libvulkan_radeon.dylib" winsys
 ```
 
-La sonda no crea un dispositivo Vulkan ni toca la GPU.
+La sonda privada no crea un dispositivo Vulkan ni toca la GPU.
+
+## Aplicación Vulkan de relleno
+
+`build-mesa.sh` también compila `fill-app`, que carga este ICD directamente y
+usa sus entry points Vulkan, sin llamar a la sonda privada. El dispositivo
+CPU experimental solo se enumera con la variable explícita y el nombre de
+aplicación `PolarisPro fill test`. No es un ICD conforme ni se instala en el
+loader del sistema. Solo cubre la transferencia de prueba, sin PM4 ni GPU.
+
+```sh
+b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
+sudo env POLARIS_VK_FILL_TEST=1 "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib"
+```
+
+La app verifica que grabar `vkCmdFillBuffer` no cambia los datos y que
+`vkQueueSubmit` deja el patrón exacto sin alterar las palabras vecinas.
 
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`

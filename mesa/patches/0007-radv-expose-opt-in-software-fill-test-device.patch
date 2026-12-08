@@ -1,0 +1,358 @@
+From e9e28f8673ece40fc726df6240e58673519bd213 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:30:31 -0300
+Subject: [PATCH] radv: expose opt-in software fill test device
+
+---
+ src/amd/vulkan/radv_instance.c       |  10 +-
+ src/amd/vulkan/radv_polaris_winsys.c | 289 +++++++++++++++++++++++++++
+ 2 files changed, 297 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index 911883d..b9178ba 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -325,6 +325,8 @@ radv_instance_finish_rdp(struct radv_instance *instance)
+ 
+ #ifdef __APPLE__
+ extern int polaris_drm_service_present(void);
++VkResult polaris_fill_enumerate(struct vk_instance *vk);
++void polaris_fill_destroy_physical(struct vk_physical_device *physical);
+ 
+ static VkResult
+ radv_enumerate_polaris_iokit(struct vk_instance *vk)
+@@ -333,7 +335,10 @@ radv_enumerate_polaris_iokit(struct vk_instance *vk)
+    const bool present = polaris_drm_service_present() != 0;
+    if (RADV_DEBUG(instance, STARTUP))
+       fprintf(stderr, "radv: PolarisProUC %s; no hardware device exposed\n", present ? "present" : "absent");
+-   /* Discovery is not a winsys: the backend cannot execute Vulkan work yet. */
++   if (present && vk->app_info.app_name &&
++       !strcmp(vk->app_info.app_name, "PolarisPro fill test") &&
++       debug_get_bool_option("POLARIS_VK_FILL_TEST", false))
++      return polaris_fill_enumerate(vk);
+    return VK_SUCCESS;
+ }
+ #endif
+@@ -414,10 +419,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+ 
+ #ifdef __APPLE__
+    instance->vk.physical_devices.enumerate = radv_enumerate_polaris_iokit;
++   instance->vk.physical_devices.destroy = polaris_fill_destroy_physical;
+ #else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
+-#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
++#endif
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+       fprintf(stderr, "radv: info: Created an instance.\n");
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index 02c7f8f..d6c2762 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -10,6 +10,8 @@
+ #include "vk_command_pool.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_queue.h"
++#include "vk_instance.h"
++#include <string.h>
+ #include "util/macros.h"
+ 
+ struct polaris_device;
+@@ -311,6 +313,293 @@ polaris_radv_queue_contract_probe(void)
+    return 0;
+ }
+ 
++/* Opt-in, non-conformant transfer-only test device. */
++struct polaris_app_device {
++   struct vk_device vk;
++   struct polaris_winsys ws;
++   struct polaris_fill_queue queue;
++};
++struct polaris_app_pool {
++   struct vk_command_pool vk;
++   struct polaris_fill_command *cmd;
++};
++#define APP_DEVICE(h) container_of(vk_device_from_handle(h), struct polaris_app_device, vk)
++#define APP_POOL(h) container_of(vk_command_pool_from_handle(h), struct polaris_app_pool, vk)
++
++static void VKAPI_CALL
++app_destroy(VkDevice handle, const VkAllocationCallbacks *alloc)
++{
++   struct polaris_app_device *d = APP_DEVICE(handle);
++   vk_queue_finish(&d->queue.base);
++   d->ws.base.ctx_destroy(d->queue.ctx);
++   amdgpu_device_deinitialize(d->ws.device);
++   vk_object_base_finish(&d->vk.base);
++   free(d);
++}
++
++static void VKAPI_CALL
++app_get_queue(VkDevice h, uint32_t family, uint32_t index, VkQueue *out)
++{
++   *out = family || index ? VK_NULL_HANDLE : vk_queue_to_handle(&APP_DEVICE(h)->queue.base);
++}
++
++static VkResult VKAPI_CALL
++app_create_buffer(VkDevice h, const VkBufferCreateInfo *info, const VkAllocationCallbacks *alloc, VkBuffer *out)
++{
++   if (alloc || info->pNext || info->flags || info->usage != VK_BUFFER_USAGE_TRANSFER_DST_BIT ||
++       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || !info->size)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct radv_buffer *b = calloc(1, sizeof(*b));
++   if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   vk_buffer_init(&APP_DEVICE(h)->vk, &b->vk, info);
++   *out = radv_buffer_to_handle(b);
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_destroy_buffer(VkDevice h, VkBuffer buffer, const VkAllocationCallbacks *alloc)
++{
++   struct radv_buffer *b = radv_buffer_from_handle(buffer);
++   if (b) { vk_buffer_finish(&b->vk); free(b); }
++}
++
++static void VKAPI_CALL
++app_requirements(VkDevice h, VkBuffer buffer, VkMemoryRequirements *out)
++{
++   *out = (VkMemoryRequirements){ .size = radv_buffer_from_handle(buffer)->vk.size,
++                                  .alignment = 4, .memoryTypeBits = 1 };
++}
++
++struct polaris_app_memory {
++   struct vk_object_base base;
++   struct radeon_winsys_bo *bo;
++};
++VK_DEFINE_NONDISP_HANDLE_CASTS(polaris_app_memory, base, VkDeviceMemory, VK_OBJECT_TYPE_DEVICE_MEMORY)
++
++static VkResult VKAPI_CALL
++app_alloc(VkDevice h, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc, VkDeviceMemory *out)
++{
++   if (alloc || info->pNext || info->memoryTypeIndex) return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_app_device *d = APP_DEVICE(h);
++   struct polaris_app_memory *mem = calloc(1, sizeof(*mem));
++   if (!mem) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   VkResult r = d->ws.base.buffer_create(&d->ws.base, info->allocationSize, 4096,
++                                        RADEON_DOMAIN_GTT, 0, 0, 0, &mem->bo);
++   if (r != VK_SUCCESS) { free(mem); return r; }
++   vk_object_base_init(&d->vk, &mem->base, VK_OBJECT_TYPE_DEVICE_MEMORY);
++   *out = polaris_app_memory_to_handle(mem);
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_free(VkDevice h, VkDeviceMemory memory, const VkAllocationCallbacks *alloc)
++{
++   struct polaris_app_memory *mem = polaris_app_memory_from_handle(memory);
++   if (!mem) return;
++   struct polaris_app_device *d = APP_DEVICE(h);
++   d->ws.base.buffer_destroy(&d->ws.base, mem->bo);
++   vk_object_base_finish(&mem->base);
++   free(mem);
++}
++
++static VkResult VKAPI_CALL
++app_bind(VkDevice h, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
++{
++   struct radv_buffer *b = radv_buffer_from_handle(buffer);
++   struct radeon_winsys_bo *bo = polaris_app_memory_from_handle(memory)->bo;
++   if (offset || b->bo || b->vk.size > bo->size) return VK_ERROR_FEATURE_NOT_PRESENT;
++   b->bo = bo;
++   return VK_SUCCESS;
++}
++
++static VkResult VKAPI_CALL
++app_map(VkDevice h, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
++        VkMemoryMapFlags flags, void **out)
++{
++   struct polaris_winsys *ws = &APP_DEVICE(h)->ws;
++   struct radeon_winsys_bo *bo = polaris_app_memory_from_handle(memory)->bo;
++   if (flags || offset >= bo->size || (size != VK_WHOLE_SIZE && size > bo->size - offset))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   char *p = ws->base.buffer_map(&ws->base, bo, false, NULL);
++   if (!p) return VK_ERROR_MEMORY_MAP_FAILED;
++   *out = p + offset;
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_unmap(VkDevice h, VkDeviceMemory memory)
++{
++   struct polaris_winsys *ws = &APP_DEVICE(h)->ws;
++   ws->base.buffer_unmap(&ws->base, polaris_app_memory_from_handle(memory)->bo, false);
++}
++
++static VkResult VKAPI_CALL
++app_pool_create(VkDevice h, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *alloc, VkCommandPool *out)
++{
++   if (alloc || info->pNext || info->flags || info->queueFamilyIndex) return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_app_pool *pool = calloc(1, sizeof(*pool));
++   if (!pool) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   vk_object_base_init(&APP_DEVICE(h)->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
++   *out = vk_command_pool_to_handle(&pool->vk);
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_pool_destroy(VkDevice h, VkCommandPool handle, const VkAllocationCallbacks *alloc)
++{
++   if (!handle) return;
++   struct polaris_app_pool *pool = APP_POOL(handle);
++   if (pool->cmd) { vk_object_base_finish(&pool->cmd->base.vk.base); free(pool->cmd); }
++   vk_object_base_finish(&pool->vk.base);
++   free(pool);
++}
++
++static VkResult VKAPI_CALL
++app_commands(VkDevice h, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out)
++{
++   struct polaris_app_pool *pool = APP_POOL(info->commandPool);
++   if (info->pNext || info->commandBufferCount != 1 || info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || pool->cmd)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   pool->cmd = calloc(1, sizeof(*pool->cmd));
++   if (!pool->cmd) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct radv_cmd_buffer *cmd = &pool->cmd->base;
++   vk_object_base_init(&APP_DEVICE(h)->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
++   cmd->vk.pool = &pool->vk;
++   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
++   cmd->polaris_record_fill = polaris_record_fill;
++   *out = radv_cmd_buffer_to_handle(cmd);
++   return VK_SUCCESS;
++}
++
++static VkResult VKAPI_CALL
++app_begin(VkCommandBuffer h, const VkCommandBufferBeginInfo *info)
++{
++   struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(h);
++   if (info->flags || info->pNext || cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_INITIAL)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
++   return VK_SUCCESS;
++}
++
++static VkResult VKAPI_CALL
++app_end(VkCommandBuffer h)
++{
++   struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(h);
++   if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING) return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (cmd->vk.record_result == VK_SUCCESS) cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
++   return cmd->vk.record_result;
++}
++
++static VkResult VKAPI_CALL
++app_submit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
++{
++   if (fence || count != 1 || submits->pNext || submits->waitSemaphoreCount ||
++       submits->signalSemaphoreCount || submits->commandBufferCount != 1)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(submits->pCommandBuffers[0]);
++   if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE) return VK_ERROR_FEATURE_NOT_PRESENT;
++   VkResult r = vk_common_QueueSubmit(q, count, submits, fence);
++   if (r == VK_SUCCESS) cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
++   return r;
++}
++
++static VkResult VKAPI_CALL
++app_wait(VkQueue h)
++{
++   struct polaris_fill_queue *q = container_of(vk_queue_from_handle(h), struct polaris_fill_queue, base);
++   return q->ctx->ws->release_error ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++}
++
++static VkResult VKAPI_CALL
++app_create(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc, VkDevice *out)
++{
++   if (alloc || info->pNext || info->enabledExtensionCount || info->pEnabledFeatures || info->queueCreateInfoCount != 1 ||
++       info->pQueueCreateInfos->queueCount != 1 || info->pQueueCreateInfos->queueFamilyIndex || info->pQueueCreateInfos->flags)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_app_device *d = calloc(1, sizeof(*d));
++   if (!d) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   d->ws.base = polaris_callbacks;
++   int rc = polaris_drm_open(&d->ws.device);
++   VkResult r = VK_ERROR_INITIALIZATION_FAILED;
++   if (rc) goto fail;
++   r = d->ws.base.ctx_create(&d->ws.base, RADEON_CTX_PRIORITY_MEDIUM, &d->queue.ctx);
++   if (r != VK_SUCCESS) goto close;
++   d->queue.fill = polaris_submit_fill;
++   d->vk.alloc = *vk_default_allocator();
++   d->vk.physical = vk_physical_device_from_handle(physical);
++   d->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
++   list_inithead(&d->vk.queues);
++   vk_object_base_init(&d->vk, &d->vk.base, VK_OBJECT_TYPE_DEVICE);
++   d->vk.dispatch_table = (struct vk_device_dispatch_table){
++      .GetDeviceProcAddr = vk_common_GetDeviceProcAddr, .DestroyDevice = app_destroy, .GetDeviceQueue = app_get_queue,
++      .CreateBuffer = app_create_buffer, .DestroyBuffer = app_destroy_buffer, .GetBufferMemoryRequirements = app_requirements,
++      .AllocateMemory = app_alloc, .FreeMemory = app_free, .BindBufferMemory = app_bind, .MapMemory = app_map, .UnmapMemory = app_unmap,
++      .CreateCommandPool = app_pool_create, .DestroyCommandPool = app_pool_destroy, .AllocateCommandBuffers = app_commands,
++      .BeginCommandBuffer = app_begin, .EndCommandBuffer = app_end, .CmdFillBuffer = radv_CmdFillBuffer,
++      .QueueSubmit = app_submit, .QueueSubmit2 = vk_common_QueueSubmit2, .QueueWaitIdle = app_wait,
++   };
++   r = vk_queue_init(&d->queue.base, &d->vk, info->pQueueCreateInfos, 0);
++   if (r != VK_SUCCESS) {
++      vk_object_base_finish(&d->vk.base);
++      d->ws.base.ctx_destroy(d->queue.ctx);
++      goto close;
++   }
++   d->queue.base.driver_submit = polaris_fill_queue_submit;
++   *out = vk_device_to_handle(&d->vk);
++   return VK_SUCCESS;
++close:
++   amdgpu_device_deinitialize(d->ws.device);
++fail:
++   free(d);
++   return r;
++}
++
++static void VKAPI_CALL
++app_queues(VkPhysicalDevice h, uint32_t *count, VkQueueFamilyProperties *out)
++{
++   if (!out) { *count = 1; return; }
++   if (!*count) return;
++   *count = 1;
++   *out = (VkQueueFamilyProperties){ .queueFlags = VK_QUEUE_TRANSFER_BIT, .queueCount = 1 };
++}
++
++static void VKAPI_CALL
++app_memory(VkPhysicalDevice h, VkPhysicalDeviceMemoryProperties *out)
++{
++   *out = (VkPhysicalDeviceMemoryProperties){
++      .memoryTypeCount = 1, .memoryTypes = {{VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0}},
++      .memoryHeapCount = 1, .memoryHeaps = {{16u << 20, 0}},
++   };
++}
++
++VkResult polaris_fill_enumerate(struct vk_instance *vk);
++VkResult
++polaris_fill_enumerate(struct vk_instance *vk)
++{
++   static const struct vk_properties props = {
++      .apiVersion = VK_API_VERSION_1_0, .deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU,
++      .deviceName = "PolarisPro experimental fill",
++   };
++   const struct vk_physical_device_dispatch_table dispatch = {
++      .CreateDevice = app_create, .GetPhysicalDeviceQueueFamilyProperties = app_queues,
++      .GetPhysicalDeviceMemoryProperties = app_memory,
++   };
++   struct vk_physical_device *p = calloc(1, sizeof(*p));
++   if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   VkResult r = vk_physical_device_init(p, vk, NULL, NULL, &props, &dispatch);
++   if (r != VK_SUCCESS) { free(p); return r; }
++   list_addtail(&p->link, &vk->physical_devices.list);
++   return VK_SUCCESS;
++}
++
++void polaris_fill_destroy_physical(struct vk_physical_device *physical);
++void
++polaris_fill_destroy_physical(struct vk_physical_device *physical)
++{
++   vk_physical_device_finish(physical);
++   free(physical);
++}
++
+ /* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+-- 
+2.50.1 (Apple Git-155)
+
