@@ -144,6 +144,15 @@ pub unsafe extern "C" fn polaris_drm_bo_release(device: *mut Handle, bo: *mut Ma
     }
 }
 
+// Drop only the userspace token after a failed release. The BO remains
+// tracked by the connection until close; the caller must not use the token again.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_drop_handle(bo: *mut MappedBuffer) {
+    if !bo.is_null() {
+        drop(unsafe { Box::from_raw(bo) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

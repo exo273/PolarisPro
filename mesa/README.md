@@ -13,6 +13,18 @@
   `/dev/dri`. Devuelve cero dispositivos Vulkan hasta disponer de un winsys
   funcional. La sonda se ejecuta al final de `scripts/build-mesa.sh` sin sudo.
 
+La sonda privada del winsys ejercita `buffer_create` y `buffer_destroy` del
+adaptador de Darwin. Comprueba que se rechace VRAM, que dos BO de GTT tengan
+VA alineadas y que el primer rango se pueda reutilizar después de destruirlo.
+Para ejecutar la ruta completa con `PolarisProUC` ya cargado:
+
+```sh
+b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
+sudo "$b/radv-probe" "$b/src/amd/vulkan/libvulkan_radeon.dylib" winsys
+```
+
+La sonda no crea un dispositivo Vulkan ni toca la GPU.
+
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`
 (por defecto `~/Proyectos/mesa-src`).

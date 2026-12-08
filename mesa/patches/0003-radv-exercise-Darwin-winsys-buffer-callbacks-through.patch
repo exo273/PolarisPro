@@ -1,0 +1,139 @@
+From a97cfcaa86cb284e62ff38ed6bd2ba82a7117c51 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 22:51:33 -0300
+Subject: [PATCH] radv: exercise Darwin winsys buffer callbacks through IOKit
+
+---
+ src/amd/vulkan/meson.build           |   4 ++
+ src/amd/vulkan/radv_polaris_winsys.c | 104 +++++++++++++++++++++++++++
+ 2 files changed, 108 insertions(+)
+ create mode 100644 src/amd/vulkan/radv_polaris_winsys.c
+
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index e145a39..8198623 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -285,6 +285,10 @@ if radv_u_trace
+   radv_flags += '-DRADV_U_TRACE=1'
+ endif
+ 
++if host_machine.system() == 'darwin'
++  libradv_files += files('radv_polaris_winsys.c')
++endif
++
+ # macOS ld: the weak `annotate_*` layer entrypoints resolve to NULL only with
+ # dynamic_lookup (same as KosmicKrisp).
+ radv_darwin_link_args = host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup'] : []
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+new file mode 100644
+index 0000000..8d2388b
+--- /dev/null
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: MIT */
++#include <errno.h>
++#include <stdlib.h>
++
++#include "radv_radeon_winsys.h"
++#include "util/macros.h"
++
++struct polaris_device;
++struct polaris_bo;
++extern int polaris_drm_open(struct polaris_device **device);
++extern int amdgpu_device_deinitialize(struct polaris_device *device);
++extern int polaris_drm_bo_create(struct polaris_device *device, uint64_t bytes, uint64_t alignment,
++                                 struct polaris_bo **bo, uint64_t *va);
++extern int polaris_drm_bo_release(struct polaris_device *device, struct polaris_bo *bo);
++extern void polaris_drm_bo_drop_handle(struct polaris_bo *bo);
++
++struct polaris_winsys {
++   struct radeon_winsys base;
++   struct polaris_device *device;
++   int release_error;
++};
++
++struct polaris_winsys_bo {
++   struct radeon_winsys_bo base;
++   struct polaris_bo *handle;
++};
++
++static VkResult
++polaris_buffer_create(struct radeon_winsys *base, uint64_t size, unsigned alignment,
++                      enum radeon_bo_domain domain, enum radeon_bo_flag flags,
++                      unsigned priority, uint64_t address, struct radeon_winsys_bo **out)
++{
++   struct polaris_winsys *ws = (struct polaris_winsys *)base;
++   *out = NULL;
++   if (ws->release_error)
++      return VK_ERROR_DEVICE_LOST;
++   if (domain != RADEON_DOMAIN_GTT || address || (flags & ~RADEON_FLAG_NO_INTERPROCESS_SHARING))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_winsys_bo *bo = calloc(1, sizeof(*bo));
++   if (!bo)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   int rc = polaris_drm_bo_create(ws->device, size, alignment ? alignment : 1, &bo->handle, &bo->base.va);
++   if (rc) {
++      free(bo);
++      return rc == -ENOSPC || rc == -EINVAL ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_DEVICE_LOST;
++   }
++   bo->base.size = size;
++   bo->base.initial_domain = domain;
++   *out = &bo->base;
++   return VK_SUCCESS;
++}
++
++static void
++polaris_buffer_destroy(struct radeon_winsys *base, struct radeon_winsys_bo *buffer)
++{
++   struct polaris_winsys *ws = (struct polaris_winsys *)base;
++   struct polaris_winsys_bo *bo = (struct polaris_winsys_bo *)buffer;
++   int rc = polaris_drm_bo_release(ws->device, bo->handle);
++   if (rc) {
++      /* Keep the range reserved in the connection; close reclaims it. */
++      ws->release_error = rc;
++      polaris_drm_bo_drop_handle(bo->handle);
++   }
++   free(bo);
++}
++
++/* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
++PUBLIC int polaris_radv_winsys_probe(void);
++
++PUBLIC int
++polaris_radv_winsys_probe(void)
++{
++   struct polaris_winsys ws = {
++      .base = { .buffer_create = polaris_buffer_create, .buffer_destroy = polaris_buffer_destroy },
++   };
++   int rc = polaris_drm_open(&ws.device);
++   if (rc)
++      return rc;
++
++   struct radeon_winsys *base = &ws.base;
++   struct radeon_winsys_bo *a = NULL, *b = NULL, *c = NULL;
++   const unsigned align = 1u << 20;
++   rc = -EIO;
++   if (base->buffer_create(base, 4096, align, RADEON_DOMAIN_VRAM, 0, 0, 0, &a) !=
++       VK_ERROR_FEATURE_NOT_PRESENT || a)
++      goto done;
++   if (base->buffer_create(base, 4096, align, RADEON_DOMAIN_GTT, 0, 0, 0, &a) != VK_SUCCESS ||
++       base->buffer_create(base, 4096, align, RADEON_DOMAIN_GTT, 0, 0, 0, &b) != VK_SUCCESS)
++      goto done;
++   uint64_t first = a->va;
++   if (!first || first % align || b->va != first + align)
++      goto done;
++   base->buffer_destroy(base, a);
++   a = NULL;
++   if (base->buffer_create(base, 4096, align, RADEON_DOMAIN_GTT, 0, 0, 0, &c) == VK_SUCCESS && c->va == first)
++      rc = 0;
++
++done:
++   if (a) base->buffer_destroy(base, a);
++   if (b) base->buffer_destroy(base, b);
++   if (c) base->buffer_destroy(base, c);
++   int close_rc = amdgpu_device_deinitialize(ws.device);
++   return ws.release_error ? ws.release_error : (rc ? rc : close_rc);
++}
+-- 
+2.50.1 (Apple Git-155)
+
