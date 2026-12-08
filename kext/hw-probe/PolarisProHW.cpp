@@ -26,10 +26,24 @@ struct Reg {
     uint32_t dword;
 };
 constexpr Reg kRegs[] = {
+    // Estado general.
     {"GRBM_STATUS", 0x2004},      {"GRBM_STATUS2", 0x2002},   {"SRBM_STATUS", 0x0394},
     {"CP_STAT", 0x21a0},          {"CP_ME_CNTL", 0x21b6},     {"CP_MEC_CNTL", 0x208d},
     {"RLC_CNTL", 0xec00},         {"RLC_STAT", 0xec04},       {"SDMA0_STATUS_REG", 0x340d},
     {"SDMA1_STATUS_REG", 0x360d}, {"MC_VM_FB_LOCATION", 0x0809}, {"CONFIG_MEMSIZE", 0x150a},
+    // Paso 3: qué dejó programado el driver de Apple (VM, anillos, IH). Ninguno es
+    // un puerto de microcódigo ni un registro con banco SRBM/GRBM.
+    {"MC_VM_FB_OFFSET", 0x081a},  {"MC_VM_AGP_BASE", 0x080c}, {"MC_VM_AGP_BOT", 0x080b},
+    {"MC_VM_AGP_TOP", 0x080a},    {"MC_VM_SYSTEM_APERTURE_LOW_ADDR", 0x080d},
+    {"MC_VM_SYSTEM_APERTURE_HIGH_ADDR", 0x080e}, {"MC_VM_MX_L1_TLB_CNTL", 0x0819},
+    {"VM_L2_CNTL", 0x0500},       {"VM_CONTEXT0_CNTL", 0x0504}, {"VM_CONTEXT1_CNTL", 0x0505},
+    {"VM_CONTEXT0_PAGE_TABLE_BASE_ADDR", 0x054f}, {"VM_CONTEXT0_PAGE_TABLE_START_ADDR", 0x0557},
+    {"VM_CONTEXT0_PAGE_TABLE_END_ADDR", 0x055f}, {"BIF_FB_EN", 0x1524},
+    {"SDMA0_F32_CNTL", 0x3412},   {"SDMA1_F32_CNTL", 0x3612}, {"SDMA0_GFX_RB_CNTL", 0x3480},
+    {"SDMA1_GFX_RB_CNTL", 0x3680}, {"SDMA0_GFX_RB_BASE", 0x3481}, {"SDMA0_GFX_RB_BASE_HI", 0x3482},
+    {"SDMA0_GFX_RB_RPTR", 0x3483}, {"SDMA0_GFX_RB_WPTR", 0x3484}, {"SDMA0_VERSION", 0x341d},
+    {"CP_RB0_CNTL", 0x3041},      {"CP_RB0_BASE", 0x3040},    {"IH_RB_CNTL", 0x0e30},
+    {"IH_CNTL", 0x0e36},
 };
 constexpr uint32_t kVendorDevice = 0x67df1002;
 constexpr IOByteCount kMinMmio = 0x40000;

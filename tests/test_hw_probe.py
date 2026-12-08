@@ -28,10 +28,20 @@ class HwProbe(unittest.TestCase):
 
     def test_register_list_stays_inside_the_first_256_kib(self):
         source = (PROBE / "PolarisProHW.cpp").read_text()
-        offsets = [int(x, 16) for x in re.findall(r'\{"\w+", (0x[0-9a-f]+)\}', source)]
-        self.assertEqual(len(offsets), 12)
+        offsets = [int(x, 16) for x in re.findall(r'\{"\w+",\s*(0x[0-9a-f]+)\}', source)]
+        self.assertEqual(len(offsets), 39)
+        self.assertEqual(len(set(offsets)), len(offsets))
         self.assertTrue(all(o * 4 < 0x40000 for o in offsets))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HwProbeNoPorts(unittest.TestCase):
+    def test_no_microcode_ports_or_banked_queue_registers(self):
+        source = (PROBE / "PolarisProHW.cpp").read_text()
+        names = re.findall(r'\{"(\w+)",', source)
+        for name in names:
+            self.assertNotIn("UCODE", name)
+            self.assertFalse(name.startswith("CP_HQD"), name)
