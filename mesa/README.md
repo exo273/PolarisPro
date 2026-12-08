@@ -48,8 +48,13 @@ b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
 sudo env POLARIS_VK_FILL_TEST=1 "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib"
 ```
 
-La app verifica que grabar `vkCmdFillBuffer` no cambia los datos y que
-`vkQueueSubmit` deja el patrón exacto sin alterar las palabras vecinas.
+La app verifica que grabar `vkCmdFillBuffer` no cambia los datos. Comprueba
+que un fence nuevo no esté señalado y que una espera de cero nanosegundos
+venza, lo adjunta a `vkQueueSubmit`, espera con `vkWaitForFences` y recién
+entonces verifica el patrón y sus vecinos. Por último resetea el fence y
+comprueba que vuelva a `VK_NOT_READY`. El fence es local al proceso y solo
+se señala cuando termina el relleno síncrono del ABI 2; no hay semáforos ni
+fences exportables.
 
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`
