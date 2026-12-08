@@ -28,6 +28,8 @@ int main(int argc, char **argv) {
     if (argc == 3) {
         int (*winsys_probe)(void) = dlsym(lib, "polaris_radv_winsys_probe");
         REQUIRE(winsys_probe);
+        int (*contract_probe)(void) = dlsym(lib, "polaris_radv_winsys_contract_probe");
+        REQUIRE(contract_probe && contract_probe() == 0);
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);
@@ -38,7 +40,7 @@ int main(int argc, char **argv) {
             puts("OK: winsys Darwin presente; apertura sin privilegios rechazada");
         } else {
             REQUIRE(!strcmp(argv[2], "winsys") && rc == 0);
-            puts("OK: callbacks RADV BO/VA vía IOKit: alineación, rechazo y reutilización");
+            puts("OK: winsys RADV vía IOKit: BO/VA, mapa CPU, relleno, fence y timeline");
         }
     }
     return 0;

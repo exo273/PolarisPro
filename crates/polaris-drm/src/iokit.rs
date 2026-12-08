@@ -131,6 +131,38 @@ impl Backend for Connection {
 }
 
 impl Device<Connection> {
+    pub(crate) fn map_cpu(&self, mapped: &crate::MappedBuffer) -> Result<u64, Error> {
+        let (bo, active) = self.tracked(mapped)?;
+        if !active {
+            return Err(Error::Status(Status::NotMapped));
+        }
+        let kind = u32::try_from(bo.handle).map_err(|_| Error::Protocol)?;
+        let (mut address, mut size) = (0, 0);
+        let task = unsafe { mach_task_self_ };
+        check(unsafe {
+            IOConnectMapMemory64(self.backend.0, kind, task, &mut address, &mut size, 1)
+        })?;
+        if address == 0
+            || address % 4 != 0
+            || size < bo.bytes
+            || address.checked_add(size).is_none()
+        {
+            let _ = self.unmap_cpu(mapped, address);
+            return Err(Error::Protocol);
+        }
+        Ok(address)
+    }
+
+    pub(crate) fn unmap_cpu(
+        &self,
+        mapped: &crate::MappedBuffer,
+        address: u64,
+    ) -> Result<(), Error> {
+        let (bo, _) = self.tracked(mapped)?;
+        let kind = u32::try_from(bo.handle).map_err(|_| Error::Protocol)?;
+        check(unsafe { IOConnectUnmapMemory64(self.backend.0, kind, mach_task_self_, address) })
+    }
+
     pub fn read_buffer_words(&mut self, buffer: Buffer, words: &mut [u32]) -> Result<(), Error> {
         let kind = u32::try_from(buffer.handle).map_err(|_| Error::Protocol)?;
         let (mut address, mut size) = (0, 0);
