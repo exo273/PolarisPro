@@ -18,7 +18,8 @@ On macOS, the sole RX 580 drives the display. The lab kext is C-only with linked
 - **Phase 3:** 3.1–3.3 (MMIO, indirect registers, VFIO), 3.4 (Rust POST), and MC loading from 3.5 passed on the RX 580. Run `20261203-181949` finished with MC trained, eight registers checked, and a bounded VRAM test passed. Run `20261203-231226` met the minimal 3.6 criterion: microcode loaded through the SMU, commands on GFX, SDMA0 and SDMA1, fences, and IH TRAP/EOP entries delivered as MSI. **Closed** in run `20261204-022420`, with all 11 stages A–K passing: BAR2 doorbells, GFX8 clear state, compute KIQ (MEC1), and VMID 0 GART with one host page also passed. KCQ via `MAP_QUEUES`, VMID 1–15, and full GART remain for phase 5.
 - **Phase 4:** PowerPlay ranges and levels, PCIe/ULV/ACPI, memory timings, fan, and EVV voltages compared with the SMC dump. On the RX 580: selectable sclk/mclk DPM, manual and automatic fan, one hour of SDMA load with DPM (`20261204-200512`), and the first gfx803 shader executed on the GFX ring with GFX golden registers applied (`20261204-233315`). **Closed** in `20261205-001519`: 10 minutes of shaders across all 36 CUs with verified results, DPM traversing every level, maximum 59 °C, and no hangs. DIDT and AVFS remain nonblocking work.
 - **Phase 5:** VMID1 host-page writes, bidirectional 64 KiB userspace/VRAM copies, sparse remapping and VMID1/VMID2 address/data isolation passed on the RX 580 (`20261206-032538`; [details](phase-5.md)). S checked 131,072 dwords, four fence pairs, 16 preserved VMID2-buffer PTEs and `fault=0`. T (VMID 1–15), U (user KCQ), V (VMID2 TLB) and W (two concurrent KCQs) passed on hardware (full batch in `20261207-051234`), and X (VM faults and recovery) in `20261207-160502`. **Phase 5 closed** on 2026-12-07: the `IOUserClient` (software backend) passed 18/18 on macOS.
-- **Phases 6–10:** not started (see the [technical plan](plan.md)).
+- **Phase 6: in progress** ([details](phase-6.md)). RADV runs over the software backend. On the RX 580 from macOS: `PolarisProOwn` claimed the card, SDMA1 passed 65/65 verified 4 KiB fills, and one 4-byte `vkCmdFillBuffer` went Vulkan → `polaris-drm` → SDMA1 → VRAM and was read back by the application.
+- **Phases 7–10:** not started (see the [technical plan](plan.md)).
 - **Proposed ecosystem:** a SwiftUI app for installation, diagnostics, and recovery; later, local GPU-assisted video tools for basic denoising, adaptive studio denoising, and eye-contact correction. None is released or measured yet.
 - **PCIe ReBAR:** `lspci.txt` from run `20261205-001519` (`collect/0000-02-00.0_67df_1da2-e366/`) reports:
   ```text
@@ -66,6 +67,6 @@ Run `20261204-022420` also passed doorbells, clear state, KIQ, and VMID 0 GART (
 
 ## Decisions for the macOS driver
 
-1. **Recovery for the only GPU:** complete and test rollback before a macOS kext claims the RX 580. A second Polaris would reduce risk but does not block current Linux tests.
+1. **Recovery for the only GPU:** real-GPU macOS tests boot from a separate OpenCore USB, with the internal EFI and SSH as recovery ([phase 6](phase-6.md)); engine reset is still needed before reuse. A second Polaris would reduce risk but does not block current Linux tests.
 2. **Shader translator:** a Rust implementation or metal2vulkan (LGPL). Phase 3 does not depend on this choice.
 3. **Metal ordering:** complete Metal 3 before extending the Metal 4 API, or add early API support with emulated functions.

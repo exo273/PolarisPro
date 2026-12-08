@@ -1,6 +1,6 @@
 # Recuperación de macOS por SSH, sin segunda GPU
 
-La RX 580 es la única GPU. SSH desde el teléfono sirve para distinguir una pantalla negra de una máquina que dejó de responder; no restablece el PCIe, no contiene el DMA y no funciona si se cuelga el kernel. `PolarisProUC` debe seguir en backend software (`IOResources`): este procedimiento no autoriza reclamar la RX 580.
+La RX 580 es la única GPU. SSH desde el teléfono sirve para distinguir una pantalla negra de una máquina que dejó de responder; no restablece el PCIe, no contiene el DMA y no funciona si se cuelga el kernel. `PolarisProUC` sigue en backend software (`IOResources`). Las pruebas que reclaman la RX 580 (`PolarisProOwn`) arrancan solo desde la USB de pruebas y se revierten arrancando desde el EFI interno; ver [fase 6](fase-6.md).
 
 ## Ensayo sin tocar la GPU
 

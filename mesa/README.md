@@ -41,7 +41,7 @@ La sonda privada no crea un dispositivo Vulkan ni toca la GPU.
 usa sus entry points Vulkan, sin llamar a la sonda privada. El dispositivo
 CPU experimental solo se enumera con la variable explícita y el nombre de
 aplicación `PolarisPro fill test`. No es un ICD conforme ni se instala en el
-loader del sistema. Solo cubre la transferencia de prueba, sin PM4 ni GPU.
+loader del sistema. Sin el modo SDMA1 (abajo), solo cubre la transferencia de prueba, sin PM4 ni GPU.
 
 ```sh
 b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
@@ -67,6 +67,21 @@ con layouts de transferencia o `GENERAL`; tiling óptimo, muestreo y
 render siguen fuera de alcance.
 La sonda sin sudo verifica el orden, el consumo del semáforo y que una
 espera insatisfecha o un fallo no señalen el fence.
+
+### Modo SDMA1 en la RX 580
+
+Con `PolarisProOwn` 0.4.0 cargado y el arranque de pruebas descrito en
+[fase 6](../docs/es/fase-6.md), el argumento `sdma1` y
+`POLARIS_VK_SDMA1_TEST=1` envían un único `vkCmdFillBuffer` de 4 bytes a
+SDMA1. El kext rellena una ventana de VRAM, verifica la palabra y los
+centinelas, y `polaris-drm` copia ese valor al búfer compartido. Si falla,
+devuelve error; nunca rellena por CPU. Pasó en la RX 580 el 2026-12-08.
+
+```sh
+sudo bash kext/hw-own/install.sh preflight &&
+sudo env POLARIS_VK_FILL_TEST=1 POLARIS_VK_SDMA1_TEST=1 \
+  "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib" sdma1
+```
 
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`
