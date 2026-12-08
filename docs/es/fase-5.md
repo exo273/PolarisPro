@@ -149,7 +149,7 @@ El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. 
 
 **Validada en la RX 580 (`20261207-222055`, `gfx-Z: OK`):** marca previa `0x5a010001`; marca posterior y fence colgada en 0; tras el soft reset, fence nueva `0x5a010004` por el doorbell de BAR2 y el trabajo colgado no continuó. **28,5 ms**, sin reset del bus. Corre solo, sin `--fase5-completa`, Y ni KCQ. La KCQ colgada tiene su propia etapa, ZK.
 
-## Etapa ZK — recuperación de una KCQ colgada (pendiente de hardware)
+## Etapa ZK — recuperación de una KCQ colgada (validada en hardware)
 
 `sudo bash polaris-linux.sh --recuperar-kcq` usa la KCQ HWS de U (VMID8, PASID 1) con un `WAIT_REG_MEM` sobre una puerta en VRAM que vale 0, como `reset_queues_cpsch` de KFD:
 
@@ -161,6 +161,8 @@ El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. 
 **Primera corrida (`20261207-232610`, FALLA):** la cola se colgó bien (marca previa y nada después en 10 ms), `reset_queues` devolvió la fence en ~126 ms, pero al abrir la puerta la cola **siguió** (marca posterior `0x4b435103` y fence `0x4b435102`). El reset del bus recuperó la tarjeta en 284 ms. Causa: el check de desalojo leía `0x1b8` del MQD de la KIQ (`gds_cs_ctxsw_cnt2`); `queue_doorbell_id0` está en `0x3c0` (dword 240 de `vi_mqd`), así que nunca pudo ver que el MEC abandonó la orden. Corregido, y ZK ahora sigue a KFD en gfx8: si el MEC abandona `reset_queues`, la puerta queda cerrada, MEC1 en HALT, y la recuperación es el reset del bus (`kfd_hws_hang`).
 
 **Segunda corrida (`20261207-235021`, FALLA):** con el offset corregido el MEC **aceptó** `reset_queues` por PASID (`queue_doorbell_id0 = 0`, fence en ~120 ms), pero la ranura siguió activa (`slots_active 1`) y la cola continuó al abrir la puerta. El bus volvió a recuperar la tarjeta (290 ms). La fence de la KIQ no prueba que la cola salió. ZK ahora identifica la ranura por `ACTIVE` + MQD + doorbell (como `detect_queue_hang`) y exige que se vacíe con MEC1 corriendo tras cada escalón: `reset_queues` por PASID, por doorbell (`gfx_v8_0_kcq_disable`) y `DEQUEUE_REQUEST = RESET_WAVES` en esa ranura (`kgd_hqd_destroy`). Si ninguno la vacía, puerta cerrada y reset del bus.
+
+**Validada en la RX 580 (`20261208-001053`, `gfx-ZK: OK`):** marca previa `0x4b435101`, nada después de la puerta. Ranura identificada `MEC1/pipe0/q0`. `reset_queues` por PASID: aceptado, pero la ranura **siguió activa**. `reset_queues` por doorbell: la ranura se vació. Con MEC1 corriendo y la puerta abierta 20 ms, ni marca posterior ni fence. Escalera completa en 150 ms; reset del bus y arranque en 293 ms. En gfx8 el reset por PASID de KFD no saca esta cola; el de doorbell (`gfx_v8_0_kcq_disable`) sí.
 
 `gfx-ZK: OK` exige el descarte (o el abandono informado por el MEC) y el reset del bus. Un reset aceptado tras el cual la cola sigue es FALLA. Si el descarte falla, igual se escala al bus (como `kfd_hws_hang`), pero queda en FALLA. Corre solo. Simulación: controles para un reset que no descarta, una cola que ignora la puerta y un reset rechazado por el MEC.
 
