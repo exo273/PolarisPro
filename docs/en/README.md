@@ -12,6 +12,7 @@ Start with the [execution roadmap](roadmap.md) for current hardware status and t
 - [GFX and SDMA bring-up over VFIO](gfx-sdma-vfio.md)
 - [Phase 4: PowerPlay](phase-4.md)
 - [Phase 5: per-process memory and sparse mappings](phase-5.md)
+- [Phase 6: RADV on macOS and the first real-GPU path](phase-6.md)
 
 ## Metal and GPU compute
 
