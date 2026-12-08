@@ -54,6 +54,10 @@ del consumidor. Cambia un centinela tras el reset para detectar si se ejecuta
 la grabación anterior. Cada envío se comprueba con un `VkFence` que se vuelve
 a usar tras resetearlo. El backend sigue siendo síncrono: solo acepta una
 espera binaria ya señalada y no implementa timelines ni objetos exportables.
+La app también ejecuta `vkCmdCopyBuffer` con dos regiones entre BO distintos y
+comprueba que no se escriba al grabar, que el origen se preserve y que los
+centinelas del destino queden intactos. La copia usa mapeos IOKit y `memcpy`
+por CPU en espacio de usuario, sin cambiar el ABI 2.
 La sonda sin sudo verifica el orden, el consumo del semáforo y que una
 espera insatisfecha o un fallo no señalen el fence.
 

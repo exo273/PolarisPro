@@ -39,11 +39,21 @@ int main(int argc, char **argv) {
     DEV(GetFenceStatus); DEV(WaitForFences); DEV(ResetFences); DEV(DestroyCommandPool); DEV(DestroyBuffer); DEV(FreeMemory); DEV(DestroyDevice);
     VkQueue q; GetDeviceQueue(device,0,0,&q); CHECK(q);
     VkBuffer b;
-    CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=20,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&b)==VK_SUCCESS);
+    CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=20,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT},NULL,&b)==VK_SUCCESS);
     VkMemoryRequirements req; GetBufferMemoryRequirements(device,b,&req); CHECK(req.size>=20 && (req.memoryTypeBits&1));
     VkDeviceMemory mem;
     CHECK(AllocateMemory(device,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size},NULL,&mem)==VK_SUCCESS);
     CHECK(BindBufferMemory(device,b,mem,0)==VK_SUCCESS);
+    DEV(CmdCopyBuffer);
+    VkBuffer dst;
+    CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=20,
+          .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&dst)==VK_SUCCESS);
+    GetBufferMemoryRequirements(device,dst,&req);
+    VkDeviceMemory dst_mem;
+    CHECK(AllocateMemory(device,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .allocationSize=req.size},NULL,&dst_mem)==VK_SUCCESS);
+    CHECK(BindBufferMemory(device,dst,dst_mem,0)==VK_SUCCESS);
+    const uint32_t seed[5] = {11,12,13,14,15};
     void *p; CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS);
     volatile uint32_t *words=p; words[0]=7; words[1]=0; words[2]=0; words[3]=0; words[4]=9;
     UnmapMemory(device,mem);
@@ -66,7 +76,11 @@ int main(int argc, char **argv) {
                                    .waitSemaphoreCount=1,.pWaitSemaphores=&sem,.pWaitDstStageMask=&stage};
     uint32_t previous[5] = {7,0,0,0,9};
     for (uint32_t i=1; i<=16; i++) {
-        fprintf(stderr, "Iteración de relleno/sincronización %u/16\n", i);
+        fprintf(stderr, "Iteración de relleno/copia/sincronización %u/16\n", i);
+        CHECK(MapMemory(device,dst_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS);
+        words=p;
+        for (unsigned j=0; j<5; j++) words[j]=seed[j];
+        UnmapMemory(device,dst_mem);
         CHECK(GetFenceStatus(device,fence)==VK_NOT_READY);
         CHECK(WaitForFences(device,1,&fence,VK_TRUE,0)==VK_TIMEOUT);
         CHECK(BeginCommandBuffer(cb[0],&begin)==VK_SUCCESS);
@@ -88,11 +102,16 @@ int main(int argc, char **argv) {
         CHECK(ResetCommandBuffer(cb[1],0)==VK_SUCCESS);
         CHECK(BeginCommandBuffer(cb[1],&begin)==VK_SUCCESS);
         CmdFillBuffer(cb[1],b,4,4,300+i);
+        const VkBufferCopy regions[] = {{12,12,4}, {8,4,4}};
+        CmdCopyBuffer(cb[1],b,dst,2,regions);
         CHECK(EndCommandBuffer(cb[1])==VK_SUCCESS);
         CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
         CHECK(words[0]==7 && words[1]==100+i && words[2]==i && words[3]==200+i && words[4]==9);
         words[3]=400+i; /* Detect accidental replay of the old recording. */
         UnmapMemory(device,mem);
+        CHECK(MapMemory(device,dst_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (unsigned j=0; j<5; j++) CHECK(words[j]==seed[j]);
+        UnmapMemory(device,dst_mem);
         CHECK(QueueSubmit(q,1,&consumer,fence)==VK_SUCCESS);
         CHECK(WaitForFences(device,1,&fence,VK_TRUE,1000000000)==VK_SUCCESS);
         CHECK(GetFenceStatus(device,fence)==VK_SUCCESS);
@@ -100,14 +119,19 @@ int main(int argc, char **argv) {
         previous[1]=300+i; previous[2]=i; previous[3]=400+i;
         for (unsigned j=0; j<5; j++) CHECK(words[j]==previous[j]);
         UnmapMemory(device,mem);
+        CHECK(MapMemory(device,dst_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        const uint32_t copied[] = {11,i,13,400+i,15};
+        for (unsigned j=0; j<5; j++) CHECK(words[j]==copied[j]);
+        UnmapMemory(device,dst_mem);
         CHECK(ResetFences(device,1,&fence)==VK_SUCCESS);
         CHECK(GetFenceStatus(device,fence)==VK_NOT_READY);
         CHECK(ResetCommandBuffer(cb[0],0)==VK_SUCCESS);
         CHECK(ResetCommandBuffer(cb[1],0)==VK_SUCCESS);
     }
+    DestroyBuffer(device,dst,NULL); FreeMemory(device,dst_mem,NULL);
     DestroySemaphore(device,sem,NULL); DestroyFence(device,fence,NULL);
     DestroyCommandPool(device,pool,NULL); DestroyBuffer(device,b,NULL); FreeMemory(device,mem,NULL);
     DestroyDevice(device,NULL); DestroyInstance(instance,NULL); dlclose(lib);
-    puts("OK: app Vulkan: 16 iteraciones, rellenos, reset, semáforo binario y fence");
+    puts("OK: app Vulkan: 16 iteraciones: relleno, copia multirregión, reset, semáforo y fence");
     return 0;
 }

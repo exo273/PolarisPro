@@ -41,6 +41,9 @@ int main(int argc, char **argv) {
         int (*batch)(void) = dlsym(lib, "polaris_radv_batch_contract_probe");
         REQUIRE(batch && batch() == 0);
         puts("OK: lote de rellenos y dependencias binarias");
+        int (*copy_contract)(void) = dlsym(lib, "polaris_radv_copy_contract_probe");
+        REQUIRE(copy_contract && copy_contract() == 0);
+        puts("OK: copia CPU multirregión y rechazo sin escrituras");
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);
