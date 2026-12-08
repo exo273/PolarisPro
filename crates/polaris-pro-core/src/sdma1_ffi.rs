@@ -180,7 +180,40 @@ pub unsafe extern "C" fn polaris_own_sdma1_selftest(
     out.error
 }
 
+/// # Safety
+/// `dev` and `out` must be valid and `fw` must contain `fw_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_own_sdma1_word(
+    dev: *const PolarisOwnDevice,
+    fw: *const u8,
+    fw_len: usize,
+    out: *mut PolarisOwnReport,
+    value: u32,
+) -> u32 {
+    if dev.is_null() || fw.is_null() || out.is_null() {
+        return OWN_ERR_NULL;
+    }
+    let rep = run_test(
+        unsafe { &*dev },
+        unsafe { core::slice::from_raw_parts(fw, fw_len) },
+        false,
+        Some(value),
+    );
+    let error = rep.error;
+    unsafe { out.write(rep) };
+    error
+}
+
 fn run(dev: &PolarisOwnDevice, fw: &[u8], dry_run: bool) -> PolarisOwnReport {
+    run_test(dev, fw, dry_run, None)
+}
+
+fn run_test(
+    dev: &PolarisOwnDevice,
+    fw: &[u8],
+    dry_run: bool,
+    requested: Option<u32>,
+) -> PolarisOwnReport {
     let mut rep = PolarisOwnReport::default();
     let parsed = match Firmware::parse(Kind::Sdma, fw) {
         Ok(f) if f.crc_matches() => f,
@@ -250,7 +283,13 @@ fn run(dev: &PolarisOwnDevice, fw: &[u8], dry_run: bool) -> PolarisOwnReport {
         }
     };
     rep.window_mc = engine.topology().window_mc;
-    let r: SelftestReport = sdma1::selftest(&mut engine, &a, parsed.ucode(), rep.ucode_version);
+    let r: SelftestReport = sdma1::run_fill_test(
+        &mut engine,
+        &a,
+        parsed.ucode(),
+        rep.ucode_version,
+        requested,
+    );
     rep.stage = r.stage as u32;
     rep.error = r.error.map_or_else(
         || {

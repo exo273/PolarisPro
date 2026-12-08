@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FALLA: %s\n", #x); return 1; } } while (0)
 #define INST(T) PFN_vk##T T = (PFN_vk##T)get(instance, "vk" #T); CHECK(T)
 #define DEV(T) PFN_vk##T T = (PFN_vk##T)GetDeviceProcAddr(device, "vk" #T); CHECK(T)
 int main(int argc, char **argv) {
-    if (argc != 2 && (argc != 3 || strcmp(argv[2], "denied"))) return 2;
+    const int sdma = argc == 3 && !strcmp(argv[2], "sdma1");
+    if (argc != 2 && (argc != 3 || (!sdma && strcmp(argv[2], "denied")))) return 2;
+    const char *mode = getenv("POLARIS_VK_SDMA1_TEST");
+    CHECK(sdma == (mode && !strcmp(mode, "1")));
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 1; }
     PFN_vkGetInstanceProcAddr get = dlsym(lib, "vk_icdGetInstanceProcAddr"); CHECK(get);
@@ -25,7 +29,7 @@ int main(int argc, char **argv) {
     VkDeviceQueueCreateInfo qi = {.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueCount=1,.pQueuePriorities=&priority};
     VkDevice device;
     VkResult result = CreateDevice(physical, &(VkDeviceCreateInfo){.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi}, NULL, &device);
-    if (argc == 3) {
+    if (argc == 3 && !sdma) {
         DestroyInstance(instance, NULL);
         dlclose(lib);
         CHECK(result == VK_ERROR_INITIALIZATION_FAILED);
@@ -44,6 +48,38 @@ int main(int argc, char **argv) {
     VkDeviceMemory mem;
     CHECK(AllocateMemory(device,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size},NULL,&mem)==VK_SUCCESS);
     CHECK(BindBufferMemory(device,b,mem,0)==VK_SUCCESS);
+    if (sdma) {
+        void *data;
+        CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&data)==VK_SUCCESS);
+        volatile uint32_t *w = data;
+        for (unsigned j=0; j<5; j++) w[j]=j+11;
+        UnmapMemory(device,mem);
+        VkCommandPool cp;
+        CHECK(CreateCommandPool(device,&(VkCommandPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&cp)==VK_SUCCESS);
+        VkCommandBuffer cmd;
+        CHECK(AllocateCommandBuffers(device,&(VkCommandBufferAllocateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=cp,.commandBufferCount=1},&cmd)==VK_SUCCESS);
+        CHECK(BeginCommandBuffer(cmd,&(VkCommandBufferBeginInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO})==VK_SUCCESS);
+        CmdFillBuffer(cmd,b,8,4,0xa51937c2);
+        CHECK(EndCommandBuffer(cmd)==VK_SUCCESS);
+        CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&data)==VK_SUCCESS);
+        w=data;
+        for (unsigned j=0; j<5; j++) CHECK(w[j]==j+11);
+        UnmapMemory(device,mem);
+        VkFence done;
+        CHECK(CreateFence(device,&(VkFenceCreateInfo){.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},NULL,&done)==VK_SUCCESS);
+        CHECK(GetFenceStatus(device,done)==VK_NOT_READY);
+        CHECK(QueueSubmit(q,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd},done)==VK_SUCCESS);
+        CHECK(WaitForFences(device,1,&done,VK_TRUE,1000000000)==VK_SUCCESS);
+        CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&data)==VK_SUCCESS);
+        w=data;
+        for (unsigned j=0; j<5; j++) CHECK(w[j]==(j==2 ? 0xa51937c2u : j+11));
+        UnmapMemory(device,mem);
+        DestroyFence(device,done,NULL); DestroyCommandPool(device,cp,NULL);
+        DestroyBuffer(device,b,NULL); FreeMemory(device,mem,NULL);
+        DestroyDevice(device,NULL); DestroyInstance(instance,NULL); dlclose(lib);
+        puts("OK: Vulkan -> polaris-drm -> SDMA1 -> VRAM -> lectura del buffer con vecinos intactos");
+        return 0;
+    }
     DEV(CmdCopyBuffer);
     VkBuffer dst;
     CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=20,

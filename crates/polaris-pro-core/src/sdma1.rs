@@ -628,7 +628,22 @@ pub struct SelftestReport {
 }
 
 pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -> SelftestReport {
+    run_fill_test(e, d, ucode, version, None)
+}
+
+pub(crate) fn run_fill_test(
+    e: &mut Engine<'_>,
+    d: &dyn Delay,
+    ucode: &[u8],
+    version: u32,
+    requested: Option<u32>,
+) -> SelftestReport {
     let w = e.device;
+    let bytes = if requested.is_some() {
+        4
+    } else {
+        SELFTEST_BYTES
+    };
     let base = POOL_OFFSET + SELFTEST_OFFSET;
     let mut rep = SelftestReport {
         stage: SelftestStage::Start,
@@ -647,8 +662,9 @@ pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -
         return rep;
     }
     w.write32(base - 4, SELFTEST_SENTINEL);
-    w.write32(base + SELFTEST_BYTES, SELFTEST_SENTINEL);
-    for i in 0..SELFTEST_BYTES / 4 {
+    let pattern = requested.unwrap_or(SELFTEST_VALUE);
+    w.write32(base + bytes, SELFTEST_SENTINEL);
+    for i in 0..bytes / 4 {
         w.write32(base + 4 * i, !SELFTEST_VALUE);
     }
     w.store_fence();
@@ -662,14 +678,14 @@ pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -
         return rep;
     }
     // Cambiar el patrón entre envíos evita validar un relleno omitido.
-    for i in 0..65 {
-        let value = if i % 2 == 0 {
-            SELFTEST_VALUE
-        } else {
-            !SELFTEST_VALUE
-        };
+    for i in 0..if requested.is_some() { 1 } else { 65 } {
+        let value = if i % 2 == 0 { pattern } else { !pattern };
+        if requested.is_some() {
+            w.write32(base, !pattern);
+            w.store_fence();
+        }
         rep.stage = SelftestStage::Fill;
-        let result = e.fill(d, dst, value, SELFTEST_BYTES, SELFTEST_TIMEOUT_US);
+        let result = e.fill(d, dst, value, bytes, SELFTEST_TIMEOUT_US);
         rep.sample = e.sample;
         match result {
             Ok(us) => rep.waited_us = us,
@@ -682,10 +698,10 @@ pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -
         }
         rep.stage = SelftestStage::Verify;
         rep.seen = w.read32(base);
-        rep.seen_last = w.read32(base + SELFTEST_BYTES - 4);
-        let all = (0..SELFTEST_BYTES / 4).all(|i| w.read32(base + 4 * i) == value);
+        rep.seen_last = w.read32(base + bytes - 4);
+        let all = (0..bytes / 4).all(|i| w.read32(base + 4 * i) == value);
         rep.sentinels_ok = u32::from(w.read32(base - 4) == SELFTEST_SENTINEL)
-            + u32::from(w.read32(base + SELFTEST_BYTES) == SELFTEST_SENTINEL);
+            + u32::from(w.read32(base + bytes) == SELFTEST_SENTINEL);
         if !all || rep.sentinels_ok != 2 || e.rejected != 0 {
             e.stop();
             return rep;
@@ -1104,6 +1120,29 @@ mod tests {
         assert_eq!(r.fills_verified, 0);
         assert_eq!(r.sample, [0, 2, 2, 128, 128]);
         assert!(!e.running());
+    }
+
+    #[test]
+    fn requested_pattern_is_read_back_from_sdma_and_has_guards() {
+        let g = Gpu::new();
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = run_fill_test(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a, Some(0xdeadbeef));
+        assert_eq!(
+            (r.stage, r.seen, r.sentinels_ok, r.fills_verified),
+            (SelftestStage::Done, 0xdeadbeef, 2, 1)
+        );
+    }
+
+    #[test]
+    fn requested_pattern_is_not_accepted_if_only_the_control_wrote_it() {
+        let g = Gpu::new();
+        g.skip_fill.set(true);
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = run_fill_test(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a, Some(SELFTEST_VALUE));
+        assert_eq!(r.stage, SelftestStage::Verify);
+        assert_eq!(r.fills_verified, 0);
+        assert_eq!(r.seen, !SELFTEST_VALUE);
+        assert_eq!(r.sentinels_ok, 2);
     }
 
     #[test]
