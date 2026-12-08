@@ -213,7 +213,7 @@ pub unsafe extern "C" fn polaris_drm_ctx_destroy(device: *mut Handle, ctx: u64) 
         .map_or_else(buffer_errno, |()| 0)
 }
 
-// Synchronous software fill only: no IB or PM4 is accepted here.
+// Synchronous fill, with an opt-in one-word SDMA1 staging path. No IB or PM4 is accepted.
 #[no_mangle]
 pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
     device: *mut Handle,
@@ -226,6 +226,30 @@ pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
     let (Some(device), Some(bo)) = (unsafe { (device.as_mut(), bo.as_ref()) }) else {
         return -EINVAL;
     };
+    if std::env::var("POLARIS_VK_SDMA1_TEST").as_deref() == Ok("1") {
+        let result = (|| {
+            let (buffer, active) = device.tracked(bo)?;
+            if !active
+                || bytes != 4
+                || !offset.is_multiple_of(4)
+                || offset
+                    .checked_add(bytes)
+                    .is_none_or(|end| end > buffer.bytes)
+            {
+                return Err(Error::Status(Status::BadArgument));
+            }
+            let address = device.map_cpu(bo)?;
+            let result = crate::iokit::sdma1_word(value).map(|seen| unsafe {
+                // Only copy back a word verified in VRAM; never synthesize the requested value.
+                ptr::write_volatile(
+                    (address as *mut u8).add(offset as usize).cast::<u32>(),
+                    seen,
+                );
+            });
+            result.and(device.unmap_cpu(bo, address))
+        })();
+        return result.map_or_else(buffer_errno, |()| 0);
+    }
     let result = (|| {
         let (buffer, active) = device.tracked(bo)?;
         if !active {

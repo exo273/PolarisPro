@@ -75,8 +75,8 @@ check)
     grep -vE 'PolarisProHW: [A-Z0-9_]+ \(' | tail -40 || echo "(sin líneas o tardó demasiado)"
   ;;
 batch)
-  kmutil showloaded 2>/dev/null | grep -E "cl\.polarispro\.hwown \(0\.3\.0\)" > /dev/null || {
-    echo "Se requiere PolarisProOwn 0.3.0 cargado: no se ejecuta el lote" >&2; exit 1;
+  kmutil showloaded 2>/dev/null | grep -E "cl\.polarispro\.hwown \(0\.4\.0\)" > /dev/null || {
+    echo "Se requiere PolarisProOwn 0.4.0 cargado: no se ejecuta el lote" >&2; exit 1;
   }
   args=" $(sysctl -n kern.bootargs) "
   for flag in polarispro_own=1 polarispro_sdma1_write=1 polarispro_hw=1; do

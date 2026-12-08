@@ -22,7 +22,7 @@ CATEGORIES = {"IOFramebuffer", "ATIFramebuffer", "AMDSupport", "AMDRadeonX4000HW
 APPLE_MAX_SCORE = 65051
 FORBIDDEN = ("configWrite", "setBusMaster", "setMemoryEnable", "setIOEnable", "IODMACommand",
              "ioWrite", "IOBufferMemoryDescriptor", "kIOMapInhibitCache")
-RUST = ["_polaris_own_sdma1_selftest", "_polaris_own_window"]
+RUST = ["_polaris_own_sdma1_selftest", "_polaris_own_sdma1_word", "_polaris_own_window"]
 
 
 def check(binary: pathlib.Path, manifest: pathlib.Path) -> int:

@@ -3,9 +3,111 @@ use crate::{Backend, Buffer, Device, Error, Selector, Status};
 use std::ffi::{c_char, c_void};
 use std::ptr;
 
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        text: *const c_char,
+        encoding: u32,
+    ) -> *mut c_void;
+    fn CFNumberCreate(alloc: *const c_void, kind: isize, value: *const c_void) -> *mut c_void;
+    fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
+    fn CFGetTypeID(value: *const c_void) -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFEqual(a: *const c_void, b: *const c_void) -> bool;
+    fn CFRelease(value: *const c_void);
+}
+
+struct Cf(*mut c_void);
+impl Drop for Cf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+}
+struct Io(u32);
+impl Drop for Io {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                IOObjectRelease(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn sdma1_word(value: u32) -> Result<u32, Error> {
+    // kCFNumberSInt64Type, kCFStringEncodingUTF8.
+    const S64: isize = 4;
+    let string = |s: &std::ffi::CStr| {
+        Cf(unsafe { CFStringCreateWithCString(ptr::null(), s.as_ptr(), 0x08000100) })
+    };
+    let key = string(c"IOMatchCategory");
+    let category = string(c"AMDRadeonX4000HWServices");
+    let request = string(c"RunSDMA1Word");
+    let reply = string(c"SDMA1VerifiedWord");
+    let wide = i64::from(value);
+    let number = Cf(unsafe { CFNumberCreate(ptr::null(), S64, (&wide as *const i64).cast()) });
+    if [&key, &category, &request, &reply, &number]
+        .iter()
+        .any(|v| v.0.is_null())
+    {
+        return Err(Error::Protocol);
+    }
+    let matching = unsafe { IOServiceMatching(c"PolarisProOwn".as_ptr()) };
+    if matching.is_null() {
+        return Err(Error::ServiceMissing);
+    }
+    let mut iterator = Io(0);
+    check(unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator.0) })?;
+    let mut found = None;
+    loop {
+        let service = Io(unsafe { IOIteratorNext(iterator.0) });
+        if service.0 == 0 {
+            break;
+        }
+        let actual =
+            Cf(unsafe { IORegistryEntryCreateCFProperty(service.0, key.0, ptr::null(), 0) });
+        if !actual.0.is_null() && unsafe { CFEqual(actual.0, category.0) } {
+            if found.is_some() {
+                return Err(Error::Protocol);
+            }
+            found = Some(service);
+        }
+    }
+    let service = found.ok_or(Error::ServiceMissing)?;
+    check(unsafe { IORegistryEntrySetCFProperty(service.0, request.0, number.0) })?;
+    let actual = Cf(unsafe { IORegistryEntryCreateCFProperty(service.0, reply.0, ptr::null(), 0) });
+    let mut seen = 0i64;
+    if actual.0.is_null()
+        || !unsafe {
+            CFGetTypeID(actual.0) == CFNumberGetTypeID()
+                && CFNumberGetValue(actual.0, S64, (&mut seen as *mut i64).cast())
+        }
+    {
+        return Err(Error::Protocol);
+    }
+    // IOKit can sign-extend a 32-bit OSNumber during serialization.
+    let seen = seen as u32;
+    if seen != value {
+        return Err(Error::Protocol);
+    }
+    Ok(seen)
+}
+
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingServices(port: u32, matching: *mut c_void, iterator: *mut u32) -> i32;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        alloc: *const c_void,
+        options: u32,
+    ) -> *mut c_void;
+    fn IORegistryEntrySetCFProperty(entry: u32, key: *const c_void, value: *const c_void) -> i32;
     fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
     fn IOObjectRelease(object: u32) -> i32;
     fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;

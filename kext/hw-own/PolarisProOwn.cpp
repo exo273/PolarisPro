@@ -54,6 +54,7 @@ struct PolarisOwnReport {
 };
 uint32_t polaris_own_sdma1_selftest(const PolarisOwnDevice *, const uint8_t *, size_t,
                                     PolarisOwnReport *, bool dryRun);
+uint32_t polaris_own_sdma1_word(const PolarisOwnDevice *, const uint8_t *, size_t, PolarisOwnReport *, uint32_t);
 void polaris_own_window(uint64_t *offset, uint64_t *bytes);
 }
 
@@ -105,7 +106,7 @@ public:
     IOReturn setProperties(OSObject *properties) override;
 
 private:
-    IOReturn runSelftest(bool dryRun);
+    IOReturn runSelftest(bool dryRun, const OSNumber *requested);
     void publish(const char *key, const char *value) {
         OSString *s = OSString::withCString(value);
         if (s) {
@@ -155,7 +156,11 @@ void PolarisProOwn::stop(IOService *provider) {
 IOReturn PolarisProOwn::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     const bool dryRun = dict && dict->getObject("CheckSDMA1Preflight");
-    if (!dryRun && (!dict || !dict->getObject("RunSDMA1Selftest"))) {
+    OSObject *word = dict ? dict->getObject("RunSDMA1Word") : nullptr;
+    const auto *requested = OSDynamicCast(OSNumber, word);
+    if (word && (!requested || requested->unsigned64BitValue() > UINT32_MAX || dryRun ||
+                 dict->getObject("RunSDMA1Selftest"))) return kIOReturnBadArgument;
+    if (!requested && !dryRun && (!dict || !dict->getObject("RunSDMA1Selftest"))) {
         return kIOReturnUnsupported;
     }
     const OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
@@ -171,10 +176,10 @@ IOReturn PolarisProOwn::setProperties(OSObject *properties) {
                     writeOptIn != 1)) {
         return kIOReturnNotPermitted;
     }
-    return runSelftest(dryRun);
+    return runSelftest(dryRun, requested);
 }
 
-IOReturn PolarisProOwn::runSelftest(bool dryRun) {
+IOReturn PolarisProOwn::runSelftest(bool dryRun, const OSNumber *requested) {
 #ifndef POLARIS_HAVE_SDMA1_FW
     publish("SDMA1Result", "sin firmware: compilar con target/firmware/amdgpu/polaris10_sdma1.bin");
     return kIOReturnUnsupported;
@@ -215,8 +220,12 @@ IOReturn PolarisProOwn::runSelftest(bool dryRun) {
                              consoleBytes,
                              bar0->getPhysicalAddress()};
         PolarisOwnReport rep{};
-        uint32_t err =
+        uint32_t err = requested ? polaris_own_sdma1_word(&dev, kPolarisSdma1Fw, sizeof(kPolarisSdma1Fw), &rep, requested->unsigned32BitValue()) :
             polaris_own_sdma1_selftest(&dev, kPolarisSdma1Fw, sizeof(kPolarisSdma1Fw), &rep, dryRun);
+        if (requested && rep.stage == 4 && !setProperty("SDMA1VerifiedWord", rep.seen, 32)) {
+            err = 104;
+            rep.stage = 3;
+        }
         static const char *const kStages[] = {"?", "arranque", "relleno", "verificación", "relleno confirmado", "preflight de solo lectura", "control WRITE_LINEAR"};
         char line[160];
         snprintf(line, sizeof(line), "%s: etapa %s, error %u", (rep.stage == 4 || rep.stage == 5) ? "OK" : "FALLA",
