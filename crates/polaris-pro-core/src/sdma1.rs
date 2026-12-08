@@ -282,6 +282,13 @@ impl Guarded<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Transfer {
+    Fill(u32),
+    Copy(u64),
+    Control(u32),
+}
+
 /// Estado del motor. Vive en el kext mientras el servicio esté activo.
 pub struct Engine<'a> {
     device: &'a dyn HardwareClaim,
@@ -465,50 +472,64 @@ impl<'a> Engine<'a> {
         bytes: u64,
         timeout_us: u32,
     ) -> Result<u32, EngineError> {
-        self.submit(d, dst, value, bytes, timeout_us, false)
+        self.submit(d, dst, bytes, timeout_us, Transfer::Fill(value))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Copia entre rangos disjuntos del pool, sin acceso a memoria del host.
+    pub fn copy(
+        &mut self,
+        d: &dyn Delay,
+        src: u64,
+        dst: u64,
+        bytes: u64,
+        timeout_us: u32,
+    ) -> Result<u32, EngineError> {
+        self.submit(d, dst, bytes, timeout_us, Transfer::Copy(src))
+    }
+
+    fn valid_range(&self, start: u64, bytes: u64) -> bool {
+        let pool = self.pool_mc(0);
+        bytes != 0
+            && start.is_multiple_of(4)
+            && bytes.is_multiple_of(4)
+            && start >= pool
+            && start
+                .checked_add(bytes)
+                .is_some_and(|end| end <= pool + POOL_BYTES)
+    }
+
     fn submit(
         &mut self,
         d: &dyn Delay,
         dst: u64,
-        value: u32,
         bytes: u64,
         timeout_us: u32,
-        control: bool,
+        transfer: Transfer,
     ) -> Result<u32, EngineError> {
         if !self.running {
             return Err(EngineError::Stopped);
         }
         let w = self.device;
-        let pool = self.pool_mc(0);
-        if bytes == 0
-            || !dst.is_multiple_of(4)
-            || !bytes.is_multiple_of(4)
-            || dst < pool
-            || dst.checked_add(bytes).is_none_or(|e| e > pool + POOL_BYTES)
-        {
+        if !self.valid_range(dst, bytes) {
             return Err(EngineError::BadArgument);
         }
-        // Paquetes: CONSTANT_FILL por tramos, FENCE sin TRAP, relleno con NOP.
+        if let Transfer::Copy(src) = transfer {
+            if !self.valid_range(src, bytes) || overlaps(src, bytes, dst, bytes) {
+                return Err(EngineError::BadArgument);
+            }
+        }
         let mut buf = [sdma::RING_NOP; 32];
         let seq = self.seq.wrapping_add(1).max(1);
         let len = {
             let mut s = Stream::new(&mut buf);
-            if control {
-                if bytes != 4 {
-                    return Err(EngineError::BadArgument);
-                }
-                sdma::write_linear(&mut s, dst, &[value]).map_err(|_| EngineError::BadArgument)?;
-            } else {
-                let mut done = 0u64;
-                while done < bytes {
-                    let n = (bytes - done).min(u64::from(sdma::FILL_MAX_BYTES)) as u32;
-                    sdma::constant_fill(&mut s, dst + done, value, n)
-                        .map_err(|_| EngineError::BadArgument)?;
-                    done += u64::from(n);
-                }
+            match transfer {
+                Transfer::Control(value) if bytes == 4 => sdma::write_linear(&mut s, dst, &[value]),
+                Transfer::Control(_) => return Err(EngineError::BadArgument),
+                Transfer::Fill(value) => sdma::constant_fill(&mut s, dst, value, bytes as u32),
+                Transfer::Copy(src) => sdma::copy_linear(&mut s, src, dst, bytes as u32),
+            }
+            .map_err(|_| EngineError::BadArgument)?;
+            if !matches!(transfer, Transfer::Control(_)) {
                 let f = self.topo.window_mc + WB_FENCE;
                 // Linux c343a27ed908: NOP previo a FENCE para evitar cuelgues de SDMA 3.x.
                 s.emit(&[
@@ -553,7 +574,7 @@ impl<'a> Engine<'a> {
         let mut waited = 0;
         loop {
             Self::invalidate_hdp(&g);
-            let (signal, expected) = if control {
+            let (signal, expected) = if let Transfer::Control(value) = transfer {
                 (w.read32(dst - self.topo.window_mc), value)
             } else {
                 (w.read32(WB_FENCE), seq)
@@ -670,7 +691,13 @@ pub(crate) fn run_fill_test(
     w.store_fence();
     let dst = e.pool_mc(SELFTEST_OFFSET);
     rep.stage = SelftestStage::Control;
-    if let Err(err) = e.submit(d, dst, SELFTEST_VALUE, 4, SELFTEST_TIMEOUT_US, true) {
+    if let Err(err) = e.submit(
+        d,
+        dst,
+        4,
+        SELFTEST_TIMEOUT_US,
+        Transfer::Control(SELFTEST_VALUE),
+    ) {
         rep.sample = e.sample;
         rep.waited_us = e.sample[0];
         rep.error = Some(err);
@@ -785,6 +812,17 @@ mod tests {
                 let addr = u64::from(dw(rptr + 1)) | (u64::from(dw(rptr + 2)) << 32);
                 match h & 0xff {
                     0 => rptr += 1,
+                    1 => {
+                        let bytes = u64::from(dw(rptr + 1));
+                        assert_eq!(dw(rptr + 2), 0);
+                        let src = u64::from(dw(rptr + 3)) | (u64::from(dw(rptr + 4)) << 32);
+                        let dst = u64::from(dw(rptr + 5)) | (u64::from(dw(rptr + 6)) << 32);
+                        for off in (0..bytes).step_by(4) {
+                            let value = self.mc(src + off);
+                            self.vram.borrow_mut().insert(dst - FB + off, value);
+                        }
+                        rptr += 7;
+                    }
                     2 => {
                         assert_eq!(dw(rptr + 3), 1);
                         let value = dw(rptr + 4);
@@ -1056,6 +1094,67 @@ mod tests {
         assert_eq!(g.mc(dst), 7);
         assert_eq!(g.read32(WB_FENCE), 1);
         assert!(!e.running());
+    }
+
+    #[test]
+    fn copies_between_vram_buffers_across_ring_wrap() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        let src = e.pool_mc(0x1000);
+        let dst = e.pool_mc(0x3000);
+        let bytes = 4096;
+        g.write32(POOL_OFFSET + 0x3000 - 4, 11);
+        g.write32(POOL_OFFSET + 0x3000 + bytes, 12);
+        for i in 0..65 {
+            e.fill(&NoDelay, src, i, bytes, 100).unwrap();
+            e.copy(&NoDelay, src, dst, bytes, 100).unwrap();
+            assert!((0..bytes).step_by(4).all(|off| g.mc(dst + off) == i));
+        }
+        assert_eq!(g.mc(dst - 4), 11);
+        assert_eq!(g.mc(dst + bytes), 12);
+        assert_eq!(e.seq, 130);
+    }
+
+    #[test]
+    fn copy_fence_without_rptr_writeback_does_not_complete() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        let src = e.pool_mc(0);
+        let dst = e.pool_mc(4);
+        g.write32(POOL_OFFSET, 0x1122_3344);
+        g.skip_rptr_wb.set(true);
+        assert_eq!(e.copy(&NoDelay, src, dst, 4, 15), Err(EngineError::Timeout));
+        assert_eq!(g.mc(dst), 0x1122_3344);
+        assert_eq!(g.read32(WB_FENCE), 1);
+        assert!(!e.running());
+        assert_eq!(g.reg(reg::GFX_RB_CNTL) & 1, 0);
+        assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
+    }
+
+    #[test]
+    fn copy_rejects_overlap_and_out_of_pool_without_writes() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        let pool = e.pool_mc(0);
+        let writes = g.writes.borrow().len();
+        let before = g.vram.borrow().clone();
+        for (src, dst, bytes) in [
+            (pool, pool + 4, 8),
+            (pool + 4, pool, 8),
+            (pool, pool, 4),
+            (pool - 4, pool + 4, 4),
+            (pool, pool + POOL_BYTES - 4, 8),
+            (pool, pool + 6, 4),
+            (pool, pool + 8, 0),
+            (pool, pool + 8, u64::MAX - 3),
+        ] {
+            assert_eq!(
+                e.copy(&NoDelay, src, dst, bytes, 100),
+                Err(EngineError::BadArgument)
+            );
+        }
+        assert_eq!(g.writes.borrow().len(), writes);
+        assert_eq!(*g.vram.borrow(), before);
     }
 
     #[test]

@@ -53,6 +53,16 @@ sudo env POLARIS_VK_FILL_TEST=1 POLARIS_VK_SDMA1_TEST=1 \
 
 `batch` records the capture and each stage under `target/hw-own/diagnosticos/lote.*` (a root-only directory). From the internal EFI, `kext/hw-own/collect.sh` recovers logs from earlier boots.
 
+## Exit criteria
+
+Phase 6 closes when all of the following pass on the physical RX 580 under macOS:
+
+- Vulkan completes multiple fill and copy submissions on VRAM-resident buffers, and SDMA1 executes verified work again after a demonstrated recovery.
+- A compute shader submitted from Vulkan through MEC/KCQ produces the expected output.
+- `vulkaninfo` identifies the RX 580, and selected dEQP-VK copy and basic compute cases pass. Record the exact cases and results; this is not full Vulkan conformance.
+
+Ray query and descriptor buffers move to phase 7. Rendering and display output are not phase 6 exit criteria.
+
 ## Next
 
 1. An SDMA1 session with several Vulkan submissions, dedicated VRAM regions, and larger ranges.
