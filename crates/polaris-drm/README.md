@@ -8,4 +8,18 @@ cargo build -p polaris-drm --example uc-smoke
 sudo ./target/debug/examples/uc-smoke
 ```
 
-La última llamada requiere que PolarisProUC 0.2.0 esté cargado y que el usuario tenga permisos de administrador. No instala ni modifica la extensión. Aún no exporta la ABI de libdrm ni integra RADV; no ejecuta PM4 ni accede a la GPU.
+La última llamada requiere que PolarisProUC 0.2.0 esté cargado y que el usuario tenga permisos de administrador. No instala ni modifica la extensión. No ejecuta PM4 ni accede a la GPU.
+
+## Primera interfaz C
+
+`libpolaris_drm.dylib` detecta `PolarisProUC` con `polaris_drm_service_present`; `polaris_drm_open` abre y negocia el ABI. Exporta `amdgpu_query_info` (`MEMORY` y `ACCEL_WORKING`) y `amdgpu_device_deinitialize`. No crea un nodo DRM ni enumera desde RADV. Los límites de GTT provienen del kext; ABI 2 no informa uso actual de memoria.
+
+Para compilar la sonda con los headers de libdrm fijados por `scripts/build-mesa.sh`:
+
+```sh
+cargo build -p polaris-drm
+libdrm="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/libdrm"
+clang -Wall -Werror -I "$libdrm/amdgpu" -I "$libdrm/include/drm" \
+  crates/polaris-drm/examples/drm-info.c -o target/debug/drm-info
+sudo ./target/debug/drm-info "$PWD/target/debug/libpolaris_drm.dylib" info
+```
