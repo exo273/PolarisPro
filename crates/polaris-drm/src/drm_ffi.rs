@@ -153,6 +153,78 @@ pub unsafe extern "C" fn polaris_drm_bo_drop_handle(bo: *mut MappedBuffer) {
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_cpu_map(
+    device: *mut Handle,
+    bo: *const MappedBuffer,
+    address: *mut u64,
+) -> i32 {
+    let (Some(device), Some(bo), Some(address)) =
+        (unsafe { (device.as_ref(), bo.as_ref(), address.as_mut()) })
+    else {
+        return -EINVAL;
+    };
+    *address = 0;
+    match device.map_cpu(bo) {
+        Ok(mapped) => {
+            *address = mapped;
+            0
+        }
+        Err(e) => buffer_errno(e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_cpu_unmap(
+    device: *mut Handle,
+    bo: *const MappedBuffer,
+    address: u64,
+) -> i32 {
+    let (Some(device), Some(bo)) = (unsafe { (device.as_ref(), bo.as_ref()) }) else {
+        return -EINVAL;
+    };
+    device
+        .unmap_cpu(bo, address)
+        .map_or_else(buffer_errno, |()| 0)
+}
+
+// Diagnostic software operation only: no IB or PM4 is accepted here.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
+    device: *mut Handle,
+    bo: *const MappedBuffer,
+    value: u32,
+) -> i32 {
+    let (Some(device), Some(bo)) = (unsafe { (device.as_mut(), bo.as_ref()) }) else {
+        return -EINVAL;
+    };
+    let result = (|| {
+        let (buffer, active) = device.tracked(bo)?;
+        if !active {
+            return Err(Error::Status(Status::NotMapped));
+        }
+        let ctx = device.create_context()?;
+        let work = (|| {
+            let sync = device.create_timeline(0)?;
+            let point = crate::Point {
+                timeline: sync,
+                value: 1,
+            };
+            let result = (|| {
+                let fence = device.submit_fill(ctx, buffer, 4..12, value, None, Some(point))?;
+                device.check_fence(fence)?;
+                if device.timeline_value(sync)? != 1 {
+                    return Err(Error::Protocol);
+                }
+                Ok(())
+            })();
+            result.and(device.destroy_timeline(sync))
+        })();
+        work.and(device.destroy_context(ctx))
+    })();
+    result.map_or_else(buffer_errno, |()| 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

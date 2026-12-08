@@ -1,0 +1,140 @@
+From ed02a39c28d67abd61e3d6dc643aadd116c4da6e Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:02:32 -0300
+Subject: [PATCH] radv: map Darwin software buffers into CPU space
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 77 +++++++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index 8d2388b..60b4a6a 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -14,6 +14,10 @@ extern int polaris_drm_bo_create(struct polaris_device *device, uint64_t bytes,
+ extern int polaris_drm_bo_release(struct polaris_device *device, struct polaris_bo *bo);
+ extern void polaris_drm_bo_drop_handle(struct polaris_bo *bo);
+ 
++extern int polaris_drm_bo_cpu_map(struct polaris_device *, const struct polaris_bo *, uint64_t *);
++extern int polaris_drm_bo_cpu_unmap(struct polaris_device *, const struct polaris_bo *, uint64_t);
++extern int polaris_drm_bo_fill_probe(struct polaris_device *, const struct polaris_bo *, uint32_t);
++
+ struct polaris_winsys {
+    struct radeon_winsys base;
+    struct polaris_device *device;
+@@ -23,6 +27,7 @@ struct polaris_winsys {
+ struct polaris_winsys_bo {
+    struct radeon_winsys_bo base;
+    struct polaris_bo *handle;
++   uint64_t cpu;
+ };
+ 
+ static VkResult
+@@ -50,12 +55,43 @@ polaris_buffer_create(struct radeon_winsys *base, uint64_t size, unsigned alignm
+    return VK_SUCCESS;
+ }
+ 
++static void *
++polaris_buffer_map(struct radeon_winsys *base, struct radeon_winsys_bo *buffer, bool fixed, void *address)
++{
++   struct polaris_winsys *ws = (struct polaris_winsys *)base;
++   struct polaris_winsys_bo *bo = (struct polaris_winsys_bo *)buffer;
++   if (fixed || address || ws->release_error)
++      return NULL;
++   if (!bo->cpu && polaris_drm_bo_cpu_map(ws->device, bo->handle, &bo->cpu))
++      return NULL;
++   return (void *)(uintptr_t)bo->cpu;
++}
++
++static void
++polaris_buffer_unmap(struct radeon_winsys *base, struct radeon_winsys_bo *buffer, bool replace)
++{
++   struct polaris_winsys *ws = (struct polaris_winsys *)base;
++   struct polaris_winsys_bo *bo = (struct polaris_winsys_bo *)buffer;
++   if (replace) {
++      ws->release_error = -ENOTSUP;
++      return;
++   }
++   if (bo->cpu) {
++      int rc = polaris_drm_bo_cpu_unmap(ws->device, bo->handle, bo->cpu);
++      if (rc)
++         ws->release_error = rc;
++      else
++         bo->cpu = 0;
++   }
++}
++
+ static void
+ polaris_buffer_destroy(struct radeon_winsys *base, struct radeon_winsys_bo *buffer)
+ {
+    struct polaris_winsys *ws = (struct polaris_winsys *)base;
+    struct polaris_winsys_bo *bo = (struct polaris_winsys_bo *)buffer;
+-   int rc = polaris_drm_bo_release(ws->device, bo->handle);
++   polaris_buffer_unmap(base, buffer, false);
++   int rc = bo->cpu ? ws->release_error : polaris_drm_bo_release(ws->device, bo->handle);
+    if (rc) {
+       /* Keep the range reserved in the connection; close reclaims it. */
+       ws->release_error = rc;
+@@ -64,6 +100,28 @@ polaris_buffer_destroy(struct radeon_winsys *base, struct radeon_winsys_bo *buff
+    free(bo);
+ }
+ 
++static const struct radeon_winsys polaris_callbacks = {
++   .buffer_create = polaris_buffer_create,
++   .buffer_destroy = polaris_buffer_destroy,
++   .buffer_map = polaris_buffer_map,
++   .buffer_unmap = polaris_buffer_unmap,
++};
++
++PUBLIC int polaris_radv_winsys_contract_probe(void);
++PUBLIC int
++polaris_radv_winsys_contract_probe(void)
++{
++   struct polaris_winsys ws = { .base = polaris_callbacks };
++   struct polaris_winsys_bo bo = {0};
++   if (ws.base.buffer_map(&ws.base, &bo.base, true, NULL))
++      return -EIO;
++   ws.base.buffer_unmap(&ws.base, &bo.base, false);
++   if (ws.release_error)
++      return -EIO;
++   ws.base.buffer_unmap(&ws.base, &bo.base, true);
++   return ws.release_error == -ENOTSUP ? 0 : -EIO;
++}
++
+ /* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+@@ -71,7 +129,7 @@ PUBLIC int
+ polaris_radv_winsys_probe(void)
+ {
+    struct polaris_winsys ws = {
+-      .base = { .buffer_create = polaris_buffer_create, .buffer_destroy = polaris_buffer_destroy },
++      .base = polaris_callbacks,
+    };
+    int rc = polaris_drm_open(&ws.device);
+    if (rc)
+@@ -87,6 +145,21 @@ polaris_radv_winsys_probe(void)
+    if (base->buffer_create(base, 4096, align, RADEON_DOMAIN_GTT, 0, 0, 0, &a) != VK_SUCCESS ||
+        base->buffer_create(base, 4096, align, RADEON_DOMAIN_GTT, 0, 0, 0, &b) != VK_SUCCESS)
+       goto done;
++   volatile uint32_t *words = base->buffer_map(base, a, false, NULL);
++   if (!words || base->buffer_map(base, a, false, NULL) != (const volatile void *)words)
++      goto done;
++   words[0] = 0x11223344;
++   words[1] = 0;
++   words[2] = 0;
++   words[3] = 0x55667788;
++   base->buffer_unmap(base, a, false);
++   if (ws.release_error || polaris_drm_bo_fill_probe(ws.device, ((struct polaris_winsys_bo *)a)->handle, 0xabcdef01))
++      goto done;
++   words = base->buffer_map(base, a, false, NULL);
++   if (!words || words[0] != 0x11223344 || words[1] != 0xabcdef01 ||
++       words[2] != 0xabcdef01 || words[3] != 0x55667788)
++      goto done;
++   base->buffer_unmap(base, a, false);
+    uint64_t first = a->va;
+    if (!first || first % align || b->va != first + align)
+       goto done;
+-- 
+2.50.1 (Apple Git-155)
+

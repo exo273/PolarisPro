@@ -13,9 +13,11 @@
   `/dev/dri`. Devuelve cero dispositivos Vulkan hasta disponer de un winsys
   funcional. La sonda se ejecuta al final de `scripts/build-mesa.sh` sin sudo.
 
-La sonda privada del winsys ejercita `buffer_create` y `buffer_destroy` del
-adaptador de Darwin. Comprueba que se rechace VRAM, que dos BO de GTT tengan
-VA alineadas y que el primer rango se pueda reutilizar después de destruirlo.
+La sonda privada del winsys ejercita `buffer_create`, `buffer_destroy`,
+`buffer_map` y `buffer_unmap`. Comprueba el rechazo de VRAM, la alineación y
+reutilización de VA, y la escritura por CPU seguida de un relleno por el kext.
+Verifica fence y timeline y vuelve a mapear el BO para comprobar los datos y
+que las palabras vecinas quedaron intactas. La sonda no envía PM4.
 Para ejecutar la ruta completa con `PolarisProUC` ya cargado:
 
 ```sh
