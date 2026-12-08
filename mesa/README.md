@@ -19,8 +19,13 @@ reutilización de VA, y la escritura por CPU seguida de un relleno por el kext.
 Verifica fence y timeline y vuelve a mapear el BO para comprobar los datos y
 que las palabras vecinas quedaron intactas. El relleno usa un contexto creado
 y destruido mediante los callbacks del winsys. El adaptador rechaza prioridades
-no soportadas y rellenos fuera del tamaño lógico del BO o desalineados. Esta
-ruta no pasa por `vkQueueSubmit` ni envía PM4.
+no soportadas y rellenos fuera del tamaño lógico del BO o desalineados.
+La sonda llama a `radv_CmdFillBuffer` y al runtime común de Mesa
+(`QueueSubmit` → `QueueSubmit2` → `driver_submit`), con una cola y un command
+buffer privados. Sin sudo comprueba argumentos y propagación de errores con
+un backend de prueba; con sudo el callback realiza el relleno del ABI 2 y la
+sonda verifica los datos. No es un dispositivo accesible a aplicaciones Vulkan,
+no implementa semáforos Vulkan y no envía PM4.
 Para ejecutar la ruta completa con `PolarisProUC` ya cargado:
 
 ```sh

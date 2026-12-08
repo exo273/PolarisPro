@@ -32,6 +32,9 @@ int main(int argc, char **argv) {
         REQUIRE(contract_probe && contract_probe() == 0);
         int (*submit_contract)(void) = dlsym(lib, "polaris_radv_submit_contract_probe");
         REQUIRE(submit_contract && submit_contract() == 0);
+        int (*queue_contract)(void) = dlsym(lib, "polaris_radv_queue_contract_probe");
+        REQUIRE(queue_contract && queue_contract() == 0);
+        puts("OK: contrato privado CmdFillBuffer → QueueSubmit → driver_submit");
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);
