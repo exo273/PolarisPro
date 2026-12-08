@@ -151,7 +151,7 @@ An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft r
 
 **Validated on the RX 580 (`20261207-222055`, `gfx-Z: OK`):** marker before `0x5a010001`; marker after and hung fence 0; after the soft reset, new fence `0x5a010004` through the BAR2 doorbell and the hung work did not continue. **28.5 ms**, no bus reset. Run it alone, without `--fase5-completa`, Y, or KCQ. A hung KCQ has its own stage, ZK.
 
-## Stage ZK: recovering a hung KCQ (pending hardware)
+## Stage ZK: recovering a hung KCQ (validated on hardware)
 
 `sudo bash polaris-linux.sh --recuperar-kcq` uses U's HWS KCQ (VMID8, PASID 1) with a `WAIT_REG_MEM` on a VRAM gate holding 0, following KFD's `reset_queues_cpsch`:
 
@@ -163,6 +163,8 @@ An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft r
 **First run (`20261207-232610`, FAILED):** the queue hung correctly (marker before, nothing after for 10 ms), `reset_queues` returned its fence in ~126 ms, yet after the gate opened the queue **resumed** (marker after `0x4b435103`, fence `0x4b435102`). The bus reset recovered the card in 284 ms. Cause: the eviction check read `0x1b8` of the KIQ MQD (`gds_cs_ctxsw_cnt2`); `queue_doorbell_id0` lives at `0x3c0` (dword 240 of `vi_mqd`), so it could never see the MEC abandon the request. Fixed, and ZK now follows KFD on gfx8: if the MEC abandons `reset_queues`, the gate stays closed, MEC1 stays halted, and recovery is the bus reset (`kfd_hws_hang`).
 
 **Second run (`20261207-235021`, FAILED):** with the offset fixed the MEC **accepted** `reset_queues` by PASID (`queue_doorbell_id0 = 0`, fence in ~120 ms), but the slot stayed active (`slots_active 1`) and the queue resumed when the gate opened. The bus again recovered the card (290 ms). The KIQ fence does not prove the queue left. ZK now finds the slot by `ACTIVE` + MQD + doorbell (like `detect_queue_hang`) and requires it to drain with MEC1 running after each step: `reset_queues` by PASID, by doorbell (`gfx_v8_0_kcq_disable`), and `DEQUEUE_REQUEST = RESET_WAVES` on that slot (`kgd_hqd_destroy`). If none drains it, gate closed and bus reset.
+
+**Validated on the RX 580 (`20261208-001053`, `gfx-ZK: OK`):** marker before `0x4b435101`, nothing past the gate. Slot found at `MEC1/pipe0/q0`. `reset_queues` by PASID: accepted, but the slot **stayed active**. `reset_queues` by doorbell: the slot drained. With MEC1 running and the gate open for 20 ms, no marker after and no fence. Whole ladder in 150 ms; bus reset and bring-up in 293 ms. On gfx8 KFD's PASID reset does not remove this queue; the doorbell one (`gfx_v8_0_kcq_disable`) does.
 
 `gfx-ZK: OK` requires the discard (or the MEC-reported abandonment) and the bus reset. An accepted reset after which the queue resumes is FAILED. If the discard fails it still escalates to the bus (like `kfd_hws_hang`) but stays FAILED. It runs alone. Simulation: controls for a reset that does not discard, a queue ignoring the gate, and a reset rejected by the MEC.
 
