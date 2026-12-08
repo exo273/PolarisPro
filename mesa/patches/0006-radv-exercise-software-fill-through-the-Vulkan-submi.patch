@@ -1,0 +1,203 @@
+From 90e8ff47a37508c09e9d8dcd31811717e4e433be Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:20:38 -0300
+Subject: [PATCH] radv: exercise software fill through the Vulkan submit
+ runtime
+
+---
+ src/amd/vulkan/meta/radv_meta_buffer.c |   6 ++
+ src/amd/vulkan/radv_cmd_buffer.h       |   6 ++
+ src/amd/vulkan/radv_polaris_winsys.c   | 122 ++++++++++++++++++++++++-
+ 3 files changed, 133 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
+index dda45d7..80ea9df 100644
+--- a/src/amd/vulkan/meta/radv_meta_buffer.c
++++ b/src/amd/vulkan/meta/radv_meta_buffer.c
+@@ -278,6 +278,12 @@ radv_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSi
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    VK_FROM_HANDLE(radv_buffer, dst_buffer, dstBuffer);
+    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++#ifdef __APPLE__
++   if (cmd_buffer->polaris_record_fill) {
++      cmd_buffer->polaris_record_fill(cmd_buffer, dst_buffer, dstOffset, fillSize, data);
++      return;
++   }
++#endif
+    const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, dstOffset);
+    const uint64_t fill_size = vk_buffer_range(&dst_buffer->vk, dstOffset, fillSize) & ~3ull;
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+index 1cc4430..99ae6c5 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -500,6 +500,8 @@ struct radv_cmd_buffer_queue_state {
+    bool uses_perf_counters;
+ };
+ 
++struct radv_buffer;
++
+ struct radv_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+@@ -508,6 +510,10 @@ struct radv_cmd_buffer {
+       uint32_t last_cdw;
+    } utrace;
+ 
++#ifdef __APPLE__
++   /* Private software-fill fixture; NULL for regular RADV command buffers. */
++   void (*polaris_record_fill)(struct radv_cmd_buffer *, struct radv_buffer *, uint64_t, uint64_t, uint32_t);
++#endif
+    VkCommandBufferUsageFlags usage_flags;
+    struct radv_cmd_stream *cs;
+    struct radv_cmd_state state;
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index e59577c..02c7f8f 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -3,6 +3,13 @@
+ #include <stdlib.h>
+ 
+ #include "radv_radeon_winsys.h"
++#include "radv_buffer.h"
++#include "radv_cmd_buffer.h"
++#include "radv_entrypoints.h"
++#include "vk_alloc.h"
++#include "vk_command_pool.h"
++#include "vk_common_entrypoints.h"
++#include "vk_queue.h"
+ #include "util/macros.h"
+ 
+ struct polaris_device;
+@@ -191,6 +198,119 @@ polaris_radv_submit_contract_probe(void)
+    return 0;
+ }
+ 
++struct polaris_fill_command {
++   struct radv_cmd_buffer base;
++   struct radeon_winsys_bo *bo;
++   uint64_t offset, bytes;
++   uint32_t value;
++};
++
++struct polaris_fill_queue {
++   struct vk_queue base;
++   struct radeon_winsys_ctx *ctx;
++   int (*fill)(struct radeon_winsys_ctx *, struct radeon_winsys_bo *, uint64_t, uint64_t, uint32_t);
++};
++
++static void
++polaris_record_fill(struct radv_cmd_buffer *base, struct radv_buffer *buffer,
++                    uint64_t offset, uint64_t bytes, uint32_t value)
++{
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)base;
++   if (cmd->bo || !buffer->bo || offset >= buffer->vk.size)
++      goto unsupported;
++   if (bytes == VK_WHOLE_SIZE)
++      bytes = (buffer->vk.size - offset) & ~3ull;
++   if (!bytes || (offset | bytes) % 4 || bytes > buffer->vk.size - offset)
++      goto unsupported;
++   cmd->bo = buffer->bo;
++   cmd->offset = offset;
++   cmd->bytes = bytes;
++   cmd->value = value;
++   return;
++unsupported:
++   base->vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++static VkResult
++polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
++{
++   struct polaris_fill_queue *queue = (struct polaris_fill_queue *)base;
++   if (submit->command_buffer_count != 1 || submit->wait_count || submit->signal_count ||
++       submit->buffer_bind_count || submit->image_bind_count || submit->image_opaque_bind_count ||
++       submit->is_protected)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct radv_cmd_buffer *radv_cmd = container_of(submit->command_buffers[0], struct radv_cmd_buffer, vk);
++   if (radv_cmd->polaris_record_fill != polaris_record_fill)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd;
++   if (!cmd->bo || radv_cmd->vk.record_result != VK_SUCCESS)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   return queue->fill(queue->ctx, cmd->bo, cmd->offset, cmd->bytes, cmd->value)
++             ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++}
++
++/* Exercise Mesa's Vulkan entry points privately; no physical device is exposed. */
++static VkResult
++polaris_probe_vulkan_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo *bo,
++                          uint64_t offset, uint64_t bytes, uint32_t value,
++                          int (*fill)(struct radeon_winsys_ctx *, struct radeon_winsys_bo *, uint64_t, uint64_t, uint32_t))
++{
++   struct vk_device device = { .alloc = *vk_default_allocator(), .submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE };
++   list_inithead(&device.queues);
++   device.dispatch_table.QueueSubmit2 = vk_common_QueueSubmit2;
++   struct polaris_fill_queue queue = { .ctx = ctx, .fill = fill };
++   const VkDeviceQueueCreateInfo qi = { .queueCount = 1 };
++   VkResult result = vk_queue_init(&queue.base, &device, &qi, 0);
++   if (result != VK_SUCCESS)
++      return result;
++   queue.base.driver_submit = polaris_fill_queue_submit;
++   struct polaris_fill_command *cmd = calloc(1, sizeof(*cmd));
++   if (!cmd) {
++      vk_queue_finish(&queue.base);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   struct vk_command_pool pool = { .queue_family_index = 0 };
++   vk_object_base_init(&device, &cmd->base.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
++   cmd->base.vk.pool = &pool;
++   cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
++   cmd->base.polaris_record_fill = polaris_record_fill;
++   struct radv_buffer buffer = { .bo = bo, .vk.size = bo->size };
++   vk_object_base_init(&device, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
++   VkCommandBuffer cb = radv_cmd_buffer_to_handle(&cmd->base);
++   radv_CmdFillBuffer(cb, radv_buffer_to_handle(&buffer), offset, bytes, value);
++   result = cmd->base.vk.record_result;
++   if (result == VK_SUCCESS) {
++      cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
++      const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                                    .commandBufferCount = 1, .pCommandBuffers = &cb };
++      result = vk_common_QueueSubmit(vk_queue_to_handle(&queue.base), 1, &submit, VK_NULL_HANDLE);
++   }
++   vk_object_base_finish(&buffer.vk.base);
++   vk_object_base_finish(&cmd->base.vk.base);
++   free(cmd);
++   vk_queue_finish(&queue.base);
++   return result;
++}
++
++static int
++polaris_check_recorded_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo *bo,
++                            uint64_t offset, uint64_t bytes, uint32_t value)
++{
++   return bo->size == 16 && offset == 4 && bytes == 8 && value == 0xabcdef01 ? 0 : -EINVAL;
++}
++
++PUBLIC int polaris_radv_queue_contract_probe(void);
++PUBLIC int
++polaris_radv_queue_contract_probe(void)
++{
++   struct radeon_winsys_bo bo = { .size = 16 };
++   if (polaris_probe_vulkan_fill(NULL, &bo, 4, 8, 0xabcdef01, polaris_check_recorded_fill) != VK_SUCCESS ||
++       polaris_probe_vulkan_fill(NULL, &bo, 12, 8, 0xabcdef01, polaris_check_recorded_fill) != VK_ERROR_FEATURE_NOT_PRESENT ||
++       polaris_probe_vulkan_fill(NULL, &bo, 4, 8, 0, polaris_check_recorded_fill) != VK_ERROR_DEVICE_LOST)
++      return -EIO;
++   return 0;
++}
++
+ /* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+@@ -225,7 +345,7 @@ polaris_radv_winsys_probe(void)
+    words[2] = 0;
+    words[3] = 0x55667788;
+    base->buffer_unmap(base, a, false);
+-   if (polaris_submit_fill(ctx, a, 4, 8, 0xabcdef01))
++   if (polaris_probe_vulkan_fill(ctx, a, 4, 8, 0xabcdef01, polaris_submit_fill) != VK_SUCCESS)
+       goto done;
+    words = base->buffer_map(base, a, false, NULL);
+    if (!words || words[0] != 0x11223344 || words[1] != 0xabcdef01 ||
+-- 
+2.50.1 (Apple Git-155)
+
