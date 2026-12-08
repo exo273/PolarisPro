@@ -1,0 +1,220 @@
+From 6e01778717c0b0d7226aa442fa887c660565cc92 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:38:23 -0300
+Subject: [PATCH] radv: signal software fill fences after successful submission
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 122 +++++++++++++++++++++++++--
+ 1 file changed, 115 insertions(+), 7 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index d6c2762..7a8b803 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -10,6 +10,9 @@
+ #include "vk_command_pool.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_queue.h"
++#include "vk_sync.h"
++#include "util/os_time.h"
++#include <stdatomic.h>
+ #include "vk_instance.h"
+ #include <string.h>
+ #include "util/macros.h"
+@@ -233,11 +236,72 @@ unsupported:
+    base->vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+ 
++struct polaris_fence_sync {
++   struct vk_sync base;
++   atomic_bool signaled;
++};
++
++static VkResult
++polaris_fence_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial)
++{
++   atomic_init(&((struct polaris_fence_sync *)sync)->signaled, initial != 0);
++   return VK_SUCCESS;
++}
++
++static void
++polaris_fence_finish(struct vk_device *device, struct vk_sync *sync)
++{
++}
++
++static VkResult
++polaris_fence_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   atomic_store_explicit(&((struct polaris_fence_sync *)sync)->signaled, true, memory_order_release);
++   return VK_SUCCESS;
++}
++
++static VkResult
++polaris_fence_reset(struct vk_device *device, struct vk_sync *sync)
++{
++   atomic_store_explicit(&((struct polaris_fence_sync *)sync)->signaled, false, memory_order_relaxed);
++   return VK_SUCCESS;
++}
++
++static VkResult
++polaris_fence_wait_many(struct vk_device *device, uint32_t count, const struct vk_sync_wait *waits,
++                        enum vk_sync_wait_flags flags, uint64_t deadline)
++{
++   for (;;) {
++      uint32_t ready = 0;
++      for (uint32_t i = 0; i < count; i++) {
++         struct polaris_fence_sync *f = (struct polaris_fence_sync *)waits[i].sync;
++         ready += atomic_load_explicit(&f->signaled, memory_order_acquire);
++      }
++      if (ready == count || (ready && (flags & VK_SYNC_WAIT_ANY)))
++         return VK_SUCCESS;
++      if ((uint64_t)os_time_get_nano() >= deadline)
++         return VK_TIMEOUT;
++      os_time_sleep(50);
++   }
++}
++
++static const struct vk_sync_type polaris_fence_type = {
++   .size = sizeof(struct polaris_fence_sync),
++   .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
++               VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_ANY,
++   .init = polaris_fence_init,
++   .finish = polaris_fence_finish,
++   .signal = polaris_fence_signal,
++   .reset = polaris_fence_reset,
++   .wait_many = polaris_fence_wait_many,
++};
++static const struct vk_sync_type *const polaris_sync_types[] = { &polaris_fence_type, NULL };
++
+ static VkResult
+ polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
+ {
+    struct polaris_fill_queue *queue = (struct polaris_fill_queue *)base;
+-   if (submit->command_buffer_count != 1 || submit->wait_count || submit->signal_count ||
++   if (submit->command_buffer_count != 1 || submit->wait_count || submit->signal_count > 1 ||
+        submit->buffer_bind_count || submit->image_bind_count || submit->image_opaque_bind_count ||
+        submit->is_protected)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -247,8 +311,11 @@ polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
+    struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd;
+    if (!cmd->bo || radv_cmd->vk.record_result != VK_SUCCESS)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   return queue->fill(queue->ctx, cmd->bo, cmd->offset, cmd->bytes, cmd->value)
+-             ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++   if (submit->signal_count && submit->signals[0].sync->type != &polaris_fence_type)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (queue->fill(queue->ctx, cmd->bo, cmd->offset, cmd->bytes, cmd->value))
++      return VK_ERROR_DEVICE_LOST;
++   return submit->signal_count ? vk_sync_signal(base->base.device, submit->signals[0].sync, 0) : VK_SUCCESS;
+ }
+ 
+ /* Exercise Mesa's Vulkan entry points privately; no physical device is exposed. */
+@@ -257,18 +324,24 @@ polaris_probe_vulkan_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo
+                           uint64_t offset, uint64_t bytes, uint32_t value,
+                           int (*fill)(struct radeon_winsys_ctx *, struct radeon_winsys_bo *, uint64_t, uint64_t, uint32_t))
+ {
+-   struct vk_device device = { .alloc = *vk_default_allocator(), .submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE };
++   struct vk_physical_device physical = { .supported_sync_types = polaris_sync_types };
++   struct vk_device device = { .alloc = *vk_default_allocator(), .submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE,
++                               .physical = &physical };
++   vk_object_base_init(&device, &device.base, VK_OBJECT_TYPE_DEVICE);
+    list_inithead(&device.queues);
+    device.dispatch_table.QueueSubmit2 = vk_common_QueueSubmit2;
+    struct polaris_fill_queue queue = { .ctx = ctx, .fill = fill };
+    const VkDeviceQueueCreateInfo qi = { .queueCount = 1 };
+    VkResult result = vk_queue_init(&queue.base, &device, &qi, 0);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vk_object_base_finish(&device.base);
+       return result;
++   }
+    queue.base.driver_submit = polaris_fill_queue_submit;
+    struct polaris_fill_command *cmd = calloc(1, sizeof(*cmd));
+    if (!cmd) {
+       vk_queue_finish(&queue.base);
++      vk_object_base_finish(&device.base);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    struct vk_command_pool pool = { .queue_family_index = 0 };
+@@ -285,12 +358,33 @@ polaris_probe_vulkan_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+       const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                     .commandBufferCount = 1, .pCommandBuffers = &cb };
+-      result = vk_common_QueueSubmit(vk_queue_to_handle(&queue.base), 1, &submit, VK_NULL_HANDLE);
++      VkDevice dev = vk_device_to_handle(&device);
++      VkFence fence;
++      const VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++      result = vk_common_CreateFence(dev, &fi, NULL, &fence);
++      if (result == VK_SUCCESS) {
++         if (vk_common_GetFenceStatus(dev, fence) != VK_NOT_READY ||
++             vk_common_WaitForFences(dev, 1, &fence, VK_TRUE, 0) != VK_TIMEOUT) {
++            result = VK_ERROR_UNKNOWN;
++         } else {
++            result = vk_common_QueueSubmit(vk_queue_to_handle(&queue.base), 1, &submit, fence);
++            const VkResult expected = result == VK_SUCCESS ? VK_SUCCESS : VK_NOT_READY;
++            if (vk_common_GetFenceStatus(dev, fence) != expected)
++               result = VK_ERROR_UNKNOWN;
++            else if (result == VK_SUCCESS &&
++                     (vk_common_WaitForFences(dev, 1, &fence, VK_TRUE, 0) != VK_SUCCESS ||
++                      vk_common_ResetFences(dev, 1, &fence) != VK_SUCCESS ||
++                      vk_common_GetFenceStatus(dev, fence) != VK_NOT_READY))
++               result = VK_ERROR_UNKNOWN;
++         }
++         vk_common_DestroyFence(dev, fence, NULL);
++      }
+    }
+    vk_object_base_finish(&buffer.vk.base);
+    vk_object_base_finish(&cmd->base.vk.base);
+    free(cmd);
+    vk_queue_finish(&queue.base);
++   vk_object_base_finish(&device.base);
+    return result;
+ }
+ 
+@@ -493,7 +587,7 @@ app_end(VkCommandBuffer h)
+ static VkResult VKAPI_CALL
+ app_submit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+ {
+-   if (fence || count != 1 || submits->pNext || submits->waitSemaphoreCount ||
++   if (count != 1 || submits->pNext || submits->waitSemaphoreCount ||
+        submits->signalSemaphoreCount || submits->commandBufferCount != 1)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(submits->pCommandBuffers[0]);
+@@ -537,6 +631,9 @@ app_create(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAl
+       .CreateCommandPool = app_pool_create, .DestroyCommandPool = app_pool_destroy, .AllocateCommandBuffers = app_commands,
+       .BeginCommandBuffer = app_begin, .EndCommandBuffer = app_end, .CmdFillBuffer = radv_CmdFillBuffer,
+       .QueueSubmit = app_submit, .QueueSubmit2 = vk_common_QueueSubmit2, .QueueWaitIdle = app_wait,
++      .CreateFence = vk_common_CreateFence, .DestroyFence = vk_common_DestroyFence,
++      .GetFenceStatus = vk_common_GetFenceStatus, .WaitForFences = vk_common_WaitForFences,
++      .ResetFences = vk_common_ResetFences,
+    };
+    r = vk_queue_init(&d->queue.base, &d->vk, info->pQueueCreateInfos, 0);
+    if (r != VK_SUCCESS) {
+@@ -588,6 +685,7 @@ polaris_fill_enumerate(struct vk_instance *vk)
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult r = vk_physical_device_init(p, vk, NULL, NULL, &props, &dispatch);
+    if (r != VK_SUCCESS) { free(p); return r; }
++   p->supported_sync_types = polaris_sync_types;
+    list_addtail(&p->link, &vk->physical_devices.list);
+    return VK_SUCCESS;
+ }
+@@ -600,6 +698,16 @@ polaris_fill_destroy_physical(struct vk_physical_device *physical)
+    free(physical);
+ }
+ 
++PUBLIC int polaris_radv_fence_contract_probe(void);
++PUBLIC int
++polaris_radv_fence_contract_probe(void)
++{
++   struct radeon_winsys_bo bo = { .size = 16 };
++   return polaris_probe_vulkan_fill(NULL, &bo, 4, 8, 0xabcdef01, polaris_check_recorded_fill) == VK_SUCCESS &&
++          polaris_probe_vulkan_fill(NULL, &bo, 4, 8, 0, polaris_check_recorded_fill) == VK_ERROR_DEVICE_LOST
++          ? 0 : -EIO;
++}
++
+ /* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+-- 
+2.50.1 (Apple Git-155)
+

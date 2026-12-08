@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
     if (result != VK_SUCCESS) { fprintf(stderr, "vkCreateDevice: %d\n", result); return 1; }
     DEV(GetDeviceQueue); DEV(CreateBuffer); DEV(AllocateMemory); DEV(BindBufferMemory); DEV(MapMemory); DEV(UnmapMemory);
     DEV(GetBufferMemoryRequirements); DEV(CreateCommandPool); DEV(AllocateCommandBuffers); DEV(BeginCommandBuffer); DEV(CmdFillBuffer);
-    DEV(EndCommandBuffer); DEV(QueueSubmit); DEV(QueueWaitIdle); DEV(DestroyCommandPool); DEV(DestroyBuffer); DEV(FreeMemory); DEV(DestroyDevice);
+    DEV(EndCommandBuffer); DEV(QueueSubmit); DEV(CreateFence); DEV(DestroyFence);
+    DEV(GetFenceStatus); DEV(WaitForFences); DEV(ResetFences); DEV(DestroyCommandPool); DEV(DestroyBuffer); DEV(FreeMemory); DEV(DestroyDevice);
     VkQueue q; GetDeviceQueue(device,0,0,&q); CHECK(q);
     VkBuffer b;
     CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=16,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&b)==VK_SUCCESS);
@@ -56,12 +57,20 @@ int main(int argc, char **argv) {
     CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
     CHECK(words[0]==7 && words[1]==0 && words[2]==0 && words[3]==9);
     UnmapMemory(device,mem);
-    CHECK(QueueSubmit(q,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb},VK_NULL_HANDLE)==VK_SUCCESS);
-    CHECK(QueueWaitIdle(q)==VK_SUCCESS);
+    VkFence fence;
+    CHECK(CreateFence(device,&(VkFenceCreateInfo){.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},NULL,&fence)==VK_SUCCESS);
+    CHECK(GetFenceStatus(device,fence)==VK_NOT_READY);
+    CHECK(WaitForFences(device,1,&fence,VK_TRUE,0)==VK_TIMEOUT);
+    CHECK(QueueSubmit(q,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb},fence)==VK_SUCCESS);
+    CHECK(WaitForFences(device,1,&fence,VK_TRUE,1000000000)==VK_SUCCESS);
+    CHECK(GetFenceStatus(device,fence)==VK_SUCCESS);
     CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
     CHECK(words[0]==7 && words[1]==0xabcdef01 && words[2]==0xabcdef01 && words[3]==9);
     UnmapMemory(device,mem); DestroyCommandPool(device,pool,NULL); DestroyBuffer(device,b,NULL); FreeMemory(device,mem,NULL);
+    CHECK(ResetFences(device,1,&fence)==VK_SUCCESS);
+    CHECK(GetFenceStatus(device,fence)==VK_NOT_READY);
+    DestroyFence(device,fence,NULL);
     DestroyDevice(device,NULL); DestroyInstance(instance,NULL); dlclose(lib);
-    puts("OK: app Vulkan → CmdFillBuffer → QueueSubmit → lectura exacta");
+    puts("OK: app Vulkan → CmdFillBuffer → QueueSubmit → VkFence → lectura exacta y reset");
     return 0;
 }
