@@ -98,6 +98,22 @@ pub fn indirect(s: &mut Stream, vmid: u32, ib_va: u64, len_dw: u32) -> Result<()
     ])
 }
 
+/// Máximo de bytes por CONSTANT_FILL en SDMA v3 (`fill_max_bytes`, 22 bits alineados a 4).
+pub const FILL_MAX_BYTES: u32 = 0x3f_fffc;
+
+/// Rellena `bytes` con `value` (`ac_emit_sdma_constant_fill` de Mesa para SDMA < 4.0:
+/// FILLSIZE 2 = dwords, la cuenta va en bytes y sin restar 1). `bytes` <= [`FILL_MAX_BYTES`].
+pub fn constant_fill(s: &mut Stream, dst: u64, value: u32, bytes: u32) -> Result<(), Full> {
+    debug_assert!(dst & 3 == 0 && bytes > 0 && bytes & 3 == 0 && bytes <= FILL_MAX_BYTES);
+    s.emit(&[
+        header(OP_CONST_FILL, 0) | (2 << 30),
+        lo(dst),
+        hi(dst),
+        value,
+        bytes,
+    ])
+}
+
 /// Escribe un registro (`sdma_v3_0_ring_emit_wreg`), con los cuatro bytes habilitados.
 pub fn srbm_write(s: &mut Stream, reg: u32, value: u32) -> Result<(), Full> {
     s.emit(&[header(OP_SRBM_WRITE, 0) | (0xf << 28), reg, value])
@@ -179,6 +195,18 @@ mod tests {
         assert_eq!(s.as_slice(), &[2, 0x2000, 1, 1, 0xdead_beef]);
         assert_eq!(write_linear(&mut s, 0, &[1]), Err(Full));
         assert_eq!(s.len(), 5);
+    }
+
+    #[test]
+    fn constant_fill_like_mesa_sdma_v3() {
+        let mut b = [0u32; 5];
+        let mut s = Stream::new(&mut b);
+        constant_fill(&mut s, 0xf4_0ff0_2000, 0x1234_5678, 0x1_0000).unwrap();
+        assert_eq!(
+            s.as_slice(),
+            &[0x8000_000b, 0x0ff0_2000, 0xf4, 0x1234_5678, 0x1_0000]
+        );
+        assert_eq!(constant_fill(&mut s, 0, 0, 4), Err(Full));
     }
 
     #[test]
