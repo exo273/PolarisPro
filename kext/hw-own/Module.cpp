@@ -1,0 +1,13 @@
+// Copyright (c) 2026 Raimundo Gonzalez.
+// SPDX-License-Identifier: GPL-3.0-only
+// Declaración de módulo, igual que en kext/user-client/Module.cpp.
+#include <mach/kmod.h>
+
+extern "C" kern_return_t PolarisProOwnModuleStart(kmod_info_t *, void *) { return KERN_SUCCESS; }
+extern "C" kern_return_t PolarisProOwnModuleStop(kmod_info_t *, void *) { return KERN_SUCCESS; }
+
+extern "C" {
+KMOD_EXPLICIT_DECL(cl.polarispro.hwown, "0.1.0", PolarisProOwnModuleStart, PolarisProOwnModuleStop)
+kmod_start_func_t *_realmain = PolarisProOwnModuleStart;
+kmod_stop_func_t *_antimain = PolarisProOwnModuleStop;
+}
