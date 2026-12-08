@@ -81,3 +81,6 @@ if nm -m -u "$lib" | awk '/dynamically looked up/ && !/weak external/ {print; fa
 fi
 cc -Wall -Werror -I "$work/mesa/include" "$repo/mesa/radv-probe.c" -o "$build/radv-probe"
 RADV_DEBUG=startup "$build/radv-probe" "$lib"
+if [ "$(id -u)" -ne 0 ] && ioreg -r -c PolarisProUC -d 1 | grep PolarisProUC >/dev/null; then
+  "$build/radv-probe" "$lib" denied
+fi

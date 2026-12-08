@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #define REQUIRE(expr) do { if (!(expr)) { fprintf(stderr, "FALLA: %s\n", #expr); return 1; } } while (0)
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 1; }
     PFN_vkGetInstanceProcAddr get = dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -23,5 +25,21 @@ int main(int argc, char **argv) {
     destroy(instance, NULL);
     REQUIRE(result == VK_SUCCESS && count == 0);
     puts("OK: RADV cargado, instancia Vulkan creada, ningún dispositivo GPU anunciado");
+    if (argc == 3) {
+        int (*winsys_probe)(void) = dlsym(lib, "polaris_radv_winsys_probe");
+        REQUIRE(winsys_probe);
+        int rc = winsys_probe();
+        if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
+            fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);
+            return 1;
+        }
+        if (!strcmp(argv[2], "denied")) {
+            REQUIRE(rc == -EACCES);
+            puts("OK: winsys Darwin presente; apertura sin privilegios rechazada");
+        } else {
+            REQUIRE(!strcmp(argv[2], "winsys") && rc == 0);
+            puts("OK: callbacks RADV BO/VA vía IOKit: alineación, rechazo y reutilización");
+        }
+    }
     return 0;
 }
