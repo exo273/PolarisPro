@@ -246,7 +246,11 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 - **Herramientas previstas:** aplicación SwiftUI de instalación, diagnóstico y recuperación; supresión de ruido básica, reducción adaptativa de ruido para estudio y corrección de contacto visual con GPU local. Son propuestas, no funciones implementadas ni medidas.
 
 ### Fase 6 — RADV en macOS
-- **Alcance:** RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos. No iniciado.
+- **Alcance:** RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos.
+- **Estado (2026-12-08):**
+  1. ✅ RADV compila para Darwin x86_64: Mesa `dba445e` + un parche de 16 líneas, `scripts/build-mesa.sh`, 3 min desde cero.
+  2. ⏳ `polaris-drm`: los 39 símbolos de `libdrm`/`libdrm_amdgpu` que usa RADV (15 `amdgpu_*`, 13 `drmSyncobj*`, 11 `drm*`) más las ioctl `DRM_AMDGPU_*` (INFO, GEM, VA, CTX, CS, WAIT_CS) sobre el `IOUserClient`.
+  3. ⏳ Backend software primero: `vulkaninfo` lista la RX 580 (Polaris10) sin GPU real.
 - **Criterio:** `vulkaninfo` muestra la RX 580 con `VK_KHR_ray_query`, `descriptorBuffer` y `sparseBinding`, y pasan los dEQP-VK de compute, copias, descriptor buffer y ray query.
 
 ### Fase 7 — Plugin real hasta Metal 3
