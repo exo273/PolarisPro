@@ -21,7 +21,7 @@ use polaris_regs::{
     oss_3_0::{fields as of, mm as o},
 };
 
-use crate::compute::DoorbellBar;
+use crate::compute::{DoorbellBar, ResetTarget};
 use crate::gart::GART_START;
 use crate::rings::HostMem;
 use crate::runlist::QueueMap;
@@ -139,8 +139,25 @@ pub enum ResetOutcome {
     Abandoned(u32),
 }
 
-pub type ResetQueueFn<'a> =
-    dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, [u32; 4]) -> Result<ResetOutcome, String> + 'a;
+pub type ResetQueueFn<'a> = dyn FnMut(&mut dyn Card, &mut dyn DoorbellBar, ResetTarget) -> Result<ResetOutcome, String>
+    + 'a;
+
+/// PASID del proceso de U/ZK en MAP_PROCESS.
+pub const KCQ_PASID: u32 = 1;
+/// Tope para que una ranura baje CP_HQD_ACTIVE con MEC1 corriendo.
+pub const SLOT_US: u32 = 10_000;
+
+/// Escalón de la recuperación que sacó la cola de su ranura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// `reset_queues` por PASID (`reset_queues_cpsch`).
+    Pasid,
+    /// `reset_queues` por doorbell (`gfx_v8_0_kcq_disable`).
+    Doorbell,
+    /// `CP_HQD_DEQUEUE_REQUEST = RESET_WAVES` en la ranura identificada
+    /// (`kgd_hqd_destroy`).
+    Dequeue,
+}
 
 /// W: mapa único de las dos colas concurrentes. Igual que `pm_send_runlist`
 /// de KFD con dos procesos: UNA submission KIQ (SET_RESOURCES + un RUN_LIST
@@ -249,6 +266,63 @@ pub struct KcqHang {
     /// Doorbell que el MEC anotó al abandonar el reset. Con `Some`, la puerta
     /// no se abre y la cola solo se recupera con el reset del bus.
     pub abandoned: Option<u32>,
+    /// Ranura MEC1/pipe0 donde el HWS cargó la cola (por MQD y doorbell).
+    pub slot: Option<u32>,
+    /// Por escalón (PASID, doorbell, dequeue): `Some(true)` si la ranura
+    /// seguía activa después, `None` si no se intentó.
+    pub still_active: [Option<bool>; 3],
+    /// El escalón que la sacó; `None` si ninguno (puerta cerrada, bus).
+    pub removed_by: Option<Removal>,
+}
+
+/// Ranura de MEC1/pipe0 con esta cola cargada: ACTIVE, el MQD de la cola y su
+/// doorbell (`detect_queue_hang` + `queue_address` de KFD). No se adivina:
+/// una ranura con otro MQD u otro doorbell no es esta cola. Restaura SRBM.
+fn find_slot(c: &mut dyn Card, srbm: u32) -> Option<u32> {
+    let mut found = None;
+    for queue in 0..8u32 {
+        c.reg_write(
+            o::SRBM_GFX_CNTL,
+            of::SRBM_GFX_CNTL::QUEUEID.set(of::SRBM_GFX_CNTL::MEID.set(0, 1), queue),
+        );
+        let active = c.reg_read(g::CP_HQD_ACTIVE) & 1 != 0;
+        let mqd = u64::from(c.reg_read(g::CP_MQD_BASE_ADDR))
+            | u64::from(c.reg_read(g::CP_MQD_BASE_ADDR_HI)) << 32;
+        let bell = f::CP_HQD_PQ_DOORBELL_CONTROL::DOORBELL_OFFSET
+            .get(c.reg_read(g::CP_HQD_PQ_DOORBELL_CONTROL));
+        if active && mqd == HWS_MQD_GTT && bell == DOORBELL_INDEX {
+            found = Some(queue);
+            break;
+        }
+    }
+    c.reg_write(o::SRBM_GFX_CNTL, srbm);
+    found
+}
+
+/// Con MEC1 corriendo, espera a que la cola deje su ranura. `true` si sigue.
+fn slot_stays(c: &mut dyn Card, state: &QueueState) -> bool {
+    c.reg_write(
+        g::CP_MEC_CNTL,
+        f::CP_MEC_CNTL::MEC_ME1_HALT.set(state.mec, 0),
+    );
+    wait_for(c, SLOT_US, |c| find_slot(c, state.srbm).is_none()).is_none()
+}
+
+/// `kgd_hqd_destroy` con RESET_WAVES sobre la ranura ya identificada.
+fn dequeue_slot(c: &mut dyn Card, state: &QueueState, queue: u32) -> bool {
+    c.reg_write(
+        o::SRBM_GFX_CNTL,
+        of::SRBM_GFX_CNTL::QUEUEID.set(of::SRBM_GFX_CNTL::MEID.set(0, 1), queue),
+    );
+    // El IQ no puede tener una petición pendiente (hasta 500 us, como amdgpu).
+    let _ = wait_for(c, 500, |c| {
+        f::CP_HQD_DEQUEUE_REQUEST::IQ_REQ_PEND.get(c.reg_read(g::CP_HQD_DEQUEUE_REQUEST)) == 0
+    });
+    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 2); // RESET_WAVES
+    let done = wait_for(c, SLOT_US, |c| c.reg_read(g::CP_HQD_ACTIVE) & 1 == 0).is_some();
+    c.reg_write(g::CP_HQD_DEQUEUE_REQUEST, 0);
+    c.reg_write(o::SRBM_GFX_CNTL, state.srbm);
+    done
 }
 
 /// Informe de la etapa W (dos colas KCQ concurrentes, VMID8 + VMID9).
@@ -873,17 +947,57 @@ fn hang_and_reset(
             "la cola pasó la puerta cerrada (después {after_hung:#x}, fence {release_hung:#x}): no hubo cuelgue"
         )));
     }
-    step("KCQ: UNMAP_QUEUES reset_queues por la KIQ");
     let t = std::time::Instant::now();
-    let outcome = reset_queue(c, bar, state.sh_mem)
-        .map_err(|e| Error::Check(format!("reset_queues: {e}")))?;
+    let slot = find_slot(c, state.srbm);
+    step(&format!(
+        "KCQ: ranura identificada {slot:?} (MQD {HWS_MQD_GTT:#x}, doorbell {DOORBELL_INDEX})"
+    ));
+    let mut still_active = [None; 3];
+    let mut removed_by = None;
+    let mut abandoned = None;
+    // Escalones 1 y 2 por la KIQ; el 3 escribe solo la ranura identificada.
+    for (i, (target, removal)) in [
+        (ResetTarget::Pasid(KCQ_PASID), Removal::Pasid),
+        (ResetTarget::Doorbell(DOORBELL_INDEX), Removal::Doorbell),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        step(&format!("KCQ: UNMAP_QUEUES reset_queues {target:?}"));
+        let outcome = reset_queue(c, bar, target)
+            .map_err(|e| Error::Check(format!("reset_queues {target:?}: {e}")))?;
+        if let ResetOutcome::Abandoned(doorbell) = outcome {
+            abandoned = Some(doorbell);
+            break;
+        }
+        let stays = slot.is_some() && slot_stays(c, state);
+        still_active[i] = Some(stays);
+        if !stays {
+            removed_by = Some(removal);
+            break;
+        }
+    }
+    if removed_by.is_none() && abandoned.is_none() {
+        if let Some(queue) = slot {
+            step(&format!("KCQ: DEQUEUE RESET_WAVES en MEC1/pipe0/q{queue}"));
+            let gone = dequeue_slot(c, state, queue) && !slot_stays(c, state);
+            still_active[2] = Some(!gone);
+            if gone {
+                removed_by = Some(Removal::Dequeue);
+            }
+        }
+    }
     let reset_us = t.elapsed().as_micros() as u64;
-    if let ResetOutcome::Abandoned(doorbell) = outcome {
-        // La cola sigue viva en su ranura: abrir la puerta o soltar el MEC la
-        // dejaría correr. MEC1 queda en HALT (teardown de la KIQ) y el
-        // llamador escala al reset del bus con las páginas aún mapeadas.
+    if removed_by.is_none() {
+        // La cola sigue en su ranura (o el MEC la abandonó): abrir la puerta la
+        // dejaría correr. MEC1 a HALT y el llamador escala al reset del bus con
+        // las páginas aún mapeadas.
+        c.reg_write(
+            g::CP_MEC_CNTL,
+            f::CP_MEC_CNTL::MEC_ME1_HALT.set(state.mec, 1),
+        );
         step(&format!(
-            "KCQ: el MEC abandonó reset_queues (queue_doorbell_id0 {doorbell:#x}); puerta cerrada, escalar al bus"
+            "KCQ: la cola sigue (abandono {abandoned:?}, ranura {slot:?}, {still_active:?}); puerta cerrada, escalar al bus"
         ));
         return Ok(KcqReport {
             proof,
@@ -897,18 +1011,14 @@ fn hang_and_reset(
                 after_open: after_hung,
                 release_open: release_hung,
                 reset_us,
-                abandoned: Some(doorbell),
+                abandoned,
+                slot,
+                still_active,
+                removed_by,
             }),
         });
     }
-    // kiq_submit deja MEC1 en HALT al salir. Con el MEC detenido nadie sondea
-    // la puerta y "no continuó" sería vacío: se reanuda antes de abrirla.
-    step("KCQ: MEC1 corriendo para que una cola viva pudiera seguir");
-    c.reg_write(
-        g::CP_MEC_CNTL,
-        f::CP_MEC_CNTL::MEC_ME1_HALT.set(state.mec, 0),
-    );
-    c.delay_us(50);
+    // MEC1 ya corre (slot_stays lo soltó): una cola viva podría seguir.
     step("KCQ: abrir la puerta; la cola descartada no puede seguir");
     vram.write32(c, tables_vram + WB_OFF + GATE_OFF, 1);
     flush_hdp(c);
@@ -921,6 +1031,9 @@ fn hang_and_reset(
         release_open,
         reset_us,
         abandoned: None,
+        slot,
+        still_active,
+        removed_by,
     };
     if resumed.is_some() {
         return Err(Error::Check(format!(
@@ -1435,7 +1548,10 @@ mod tests {
         reset_ignored: bool,
         // El MEC abandona el reset: fence escrita y queue_doorbell_id0 = 4.
         reset_abandoned: bool,
+        // Control: el reset baja ACTIVE pero la cola sigue (no basta mirar ACTIVE).
+        reset_clears_slot_only: bool,
         reset_calls: u32,
+        reset_targets: Vec<ResetTarget>,
     }
 
     impl Inner {
@@ -1468,7 +1584,9 @@ mod tests {
                 wait_ignored: false,
                 reset_ignored: false,
                 reset_abandoned: false,
+                reset_clears_slot_only: false,
                 reset_calls: 0,
+                reset_targets: Vec::new(),
             }
         }
 
@@ -1679,7 +1797,10 @@ mod tests {
                     }
                 }
                 gmc::CP_HQD_DEQUEUE_REQUEST if v != 0 && g.dequeue_completes => {
+                    // kgd_hqd_destroy: la ranura se vacía y la cola deja de existir.
                     g.regs.insert(gmc::CP_HQD_ACTIVE, 0);
+                    g.waiting = None;
+                    g.doorbells.clear();
                 }
                 _ => {}
             }
@@ -1848,13 +1969,19 @@ mod tests {
             Ok(())
         };
         let unmap_queue: Option<&mut RunlistFn<'_>> = if hws { Some(&mut unmap) } else { None };
-        let mut reset = |c: &mut dyn Card, _b: &mut dyn DoorbellBar, _sh: [u32; 4]| {
+        let mut reset = |c: &mut dyn Card, _b: &mut dyn DoorbellBar, target: ResetTarget| {
             // kiq_submit termina con su teardown: MEC1 en HALT.
             let mec = c.reg_read(g::CP_MEC_CNTL);
             c.reg_write(g::CP_MEC_CNTL, f::CP_MEC_CNTL::MEC_ME1_HALT.set(mec, 1));
             let mut g = inner.borrow_mut();
-            assert!(g.mapped, "reset_queues sin runlist previa");
+            // El primer reset necesita la runlist; los siguientes escalones
+            // van sobre la ranura que quedó aunque la runlist ya no la liste.
+            assert!(
+                g.mapped || g.reset_calls > 0,
+                "reset_queues sin runlist previa"
+            );
             g.reset_calls += 1;
+            g.reset_targets.push(target);
             if !g.unmap_completes {
                 return Err("reset_queues simulado incompleto".into());
             }
@@ -1863,10 +1990,13 @@ mod tests {
                 return Ok(ResetOutcome::Abandoned(DOORBELL_INDEX));
             }
             g.mapped = false;
-            if !g.reset_ignored {
-                // El MEC descarta la cola: ya no sondea la puerta ni sigue.
+            if g.reset_clears_slot_only {
+                g.regs.insert(g::CP_HQD_ACTIVE, 0);
+            } else if !g.reset_ignored {
+                // El MEC descarta la cola: deja la ranura y no sondea la puerta.
                 g.waiting = None;
                 g.doorbells.clear();
+                g.regs.insert(g::CP_HQD_ACTIVE, 0);
             }
             Ok(ResetOutcome::Discarded)
         };
@@ -1908,6 +2038,9 @@ mod tests {
         let inner = Rc::new(RefCell::new(Inner::new()));
         let report = run_recover(&inner).unwrap();
         let hang = report.hang.expect("informe de cuelgue");
+        assert_eq!(hang.slot, Some(0), "ranura por MQD y doorbell");
+        assert_eq!(hang.removed_by, Some(Removal::Pasid));
+        assert_eq!(hang.still_active, [Some(false), None, None]);
         assert_eq!(report.proof, PROOF);
         assert_eq!((hang.after_hung, hang.release_hung), (0, 0));
         assert_eq!((hang.after_open, hang.release_open), (0, 0));
@@ -1928,9 +2061,52 @@ mod tests {
     }
 
     #[test]
-    fn reset_that_does_not_discard_the_queue_fails_when_the_gate_opens() {
+    fn ignored_resets_escalate_to_doorbell_then_dequeue_of_the_found_slot() {
+        // 20261207-235021: reset_queues por PASID devolvió la fence, la
+        // ranura siguió activa (slots_active 1) y la cola continuó.
         let inner = Rc::new(RefCell::new(Inner::new()));
         inner.borrow_mut().reset_ignored = true;
+        let report = run_recover(&inner).unwrap();
+        let hang = report.hang.unwrap();
+        assert_eq!(hang.removed_by, Some(Removal::Dequeue));
+        assert_eq!(hang.still_active, [Some(true), Some(true), Some(false)]);
+        assert_eq!((hang.after_open, hang.release_open), (0, 0));
+        let g = inner.borrow();
+        assert_eq!(
+            g.reset_targets,
+            vec![
+                ResetTarget::Pasid(KCQ_PASID),
+                ResetTarget::Doorbell(DOORBELL_INDEX)
+            ]
+        );
+        // RESET_WAVES (2) en la ranura identificada, como kgd_hqd_destroy.
+        assert!(g
+            .writes
+            .iter()
+            .any(|&(r, v)| r == gmc::CP_HQD_DEQUEUE_REQUEST && v == 2));
+        assert_eq!(g.vram.get(&(TABLES + WB_OFF + GATE_OFF)), Some(&1));
+    }
+
+    #[test]
+    fn slot_that_never_drains_keeps_the_gate_closed_for_the_bus() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().reset_ignored = true;
+        inner.borrow_mut().dequeue_completes = false;
+        let report = run_recover(&inner).unwrap();
+        let hang = report.hang.unwrap();
+        assert_eq!(hang.removed_by, None);
+        assert_eq!(hang.still_active, [Some(true), Some(true), Some(true)]);
+        let g = inner.borrow();
+        assert!(g.waiting.is_some(), "la cola sigue hasta el reset del bus");
+        assert_eq!(g.vram.get(&(TABLES + WB_OFF + GATE_OFF)), Some(&0));
+        let mec = *g.regs.get(&g::CP_MEC_CNTL).unwrap();
+        assert_eq!(f::CP_MEC_CNTL::MEC_ME1_HALT.get(mec), 1);
+    }
+
+    #[test]
+    fn inactive_slot_is_not_enough_if_the_queue_still_runs() {
+        let inner = Rc::new(RefCell::new(Inner::new()));
+        inner.borrow_mut().reset_clears_slot_only = true;
         let error = run_recover(&inner).unwrap_err();
         assert!(
             matches!(&error, Error::Check(m) if m.contains("siguió tras reset_queues")),
