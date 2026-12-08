@@ -44,6 +44,9 @@ int main(int argc, char **argv) {
         int (*copy_contract)(void) = dlsym(lib, "polaris_radv_copy_contract_probe");
         REQUIRE(copy_contract && copy_contract() == 0);
         puts("OK: copia CPU multirregión y rechazo sin escrituras");
+        int (*image_contract)(void) = dlsym(lib, "polaris_radv_image_contract_probe");
+        REQUIRE(image_contract && image_contract() == 0);
+        puts("OK: imagen lineal: buffer ↔ imagen, padding y layouts");
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);

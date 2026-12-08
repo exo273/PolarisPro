@@ -225,7 +225,7 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 
 - **Validated baseline:** RADV builds and loads on Darwin x86_64. ABI 2 and `fill-app` passed live with CPU fills, exact readback and `VkFence`. The opt-in test device identifies as a CPU.
 - **Software milestone: transfers and synchronization.** Multiple fills and command buffers, reset and reuse, a binary semaphore and a fence. The local probe checks ordering, consumption and rejection of unsatisfied dependencies. Completion requires one [`fill-app`](../../mesa/README.md#aplicación-vulkan-de-relleno) run with the kext loaded: 16 iterations with exact readback and untouched sentinels.
-- **Out of scope for this milestone:** system loader, Vulkan timeline semaphores, `vkCmdCopyBuffer` and acceleration. The actual RX 580 first requires DMA isolation and safe recovery on macOS. Only then evaluate compute, sparse and ray query with dEQP-VK before advertising those capabilities.
+- **Out of scope for this milestone:** system loader, Vulkan timeline semaphores, optimal-tiling images, rendering and acceleration. `vkCmdCopyBuffer` and buffer ↔ linear-image copies are now covered by `fill-app`. The actual RX 580 first requires DMA isolation and safe recovery on macOS. Only then evaluate compute, sparse and ray query with dEQP-VK before advertising those capabilities.
 
 ### Phase 7 — Real plugin through Metal 3
 1. Render, compute, blit, IOSurface, translator.

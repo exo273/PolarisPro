@@ -1,0 +1,453 @@
+From 2d808ef002b1134cc5cc228c5a5fe1602fa26bd2 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Tue, 8 Dec 2026 00:20:56 -0300
+Subject: [PATCH] radv: copy between buffers and linear images on Darwin
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 357 ++++++++++++++++++++++++++-
+ 1 file changed, 351 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index df9f2d8..fbe38ae 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -10,6 +10,7 @@
+ #include "vk_command_pool.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_queue.h"
++#include "vk_image.h"
+ #include "vk_sync.h"
+ #include "util/os_time.h"
+ #include <stdatomic.h>
+@@ -203,13 +204,29 @@ polaris_radv_submit_contract_probe(void)
+    return 0;
+ }
+ 
+-enum { POLARIS_MAX_FILLS = 64, POLARIS_MAX_COMMANDS = 8 };
++enum { POLARIS_MAX_FILLS = 64, POLARIS_MAX_COMMANDS = 8, POLARIS_MAX_IMAGES = 16 };
++enum polaris_op { POLARIS_OP_FILL, POLARIS_OP_COPY, POLARIS_OP_LAYOUT, POLARIS_OP_TO_IMAGE, POLARIS_OP_FROM_IMAGE };
++
++/* Experimental CPU image: 2D RGBA8, linear, one mip and layer, bound at offset 0. */
++struct polaris_image {
++   struct vk_image vk;
++   struct radeon_winsys_bo *bo;
++   uint64_t pitch, size;
++   VkImageLayout layout;
++};
++#define POLARIS_IMAGE(h) container_of(vk_image_from_handle(h), struct polaris_image, vk)
++
+ struct polaris_fill {
++   enum polaris_op kind;
+    struct radeon_winsys_bo *bo;
+    uint64_t offset, bytes;
+    uint32_t value;
+    struct radeon_winsys_bo *src;
+    uint64_t src_offset;
++   /* Image operations: bo/offset describe the buffer side. */
++   struct polaris_image *image;
++   VkImageLayout layout, new_layout;
++   uint32_t x, y, width, height, row_length;
+ };
+ struct polaris_fill_command {
+    struct radv_cmd_buffer base;
+@@ -259,7 +276,7 @@ polaris_record_copy(VkCommandBuffer handle, VkBuffer source, VkBuffer destinatio
+    }
+    for (unsigned i = 0; i < count; i++) {
+       const VkBufferCopy *r = &regions[i];
+-      cmd->fills[cmd->count++] = (struct polaris_fill){ .bo = dst->bo, .offset = r->dstOffset,
++      cmd->fills[cmd->count++] = (struct polaris_fill){ .kind = POLARIS_OP_COPY, .bo = dst->bo, .offset = r->dstOffset,
+             .bytes = r->size, .src = src->bo, .src_offset = r->srcOffset };
+    }
+    return;
+@@ -267,6 +284,168 @@ unsupported:
+    cmd->base.vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+ 
++static bool
++polaris_transfer_layout(VkImageLayout layout, bool destination)
++{
++   return layout == VK_IMAGE_LAYOUT_GENERAL ||
++          layout == (destination ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++}
++
++static bool
++polaris_color_range(VkImageAspectFlags aspect, uint32_t mip, uint32_t mip_count, uint32_t layer, uint32_t layer_count)
++{
++   return aspect == VK_IMAGE_ASPECT_COLOR_BIT && !mip && !layer &&
++          (mip_count == 1 || mip_count == VK_REMAINING_MIP_LEVELS) &&
++          (layer_count == 1 || layer_count == VK_REMAINING_ARRAY_LAYERS);
++}
++
++static void VKAPI_CALL
++polaris_record_barrier(VkCommandBuffer handle, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
++                       VkDependencyFlags flags, uint32_t memory_count, const VkMemoryBarrier *memory,
++                       uint32_t buffer_count, const VkBufferMemoryBarrier *buffers,
++                       uint32_t image_count, const VkImageMemoryBarrier *images)
++{
++   /* Execution is synchronous on the CPU; only image layouts carry state. */
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd_buffer_from_handle(handle);
++   if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING || flags ||
++       image_count > POLARIS_MAX_FILLS - cmd->count)
++      goto unsupported;
++   for (unsigned i = 0; i < image_count; i++) {
++      const VkImageMemoryBarrier *b = &images[i];
++      const VkImageSubresourceRange *r = &b->subresourceRange;
++      if (b->pNext || !b->image || b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
++          !polaris_color_range(r->aspectMask, r->baseMipLevel, r->levelCount, r->baseArrayLayer, r->layerCount) ||
++          !(b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED || b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
++            polaris_transfer_layout(b->oldLayout, true) || polaris_transfer_layout(b->oldLayout, false)) ||
++          !(polaris_transfer_layout(b->newLayout, true) || polaris_transfer_layout(b->newLayout, false)))
++         goto unsupported;
++   }
++   for (unsigned i = 0; i < image_count; i++)
++      cmd->fills[cmd->count++] = (struct polaris_fill){ .kind = POLARIS_OP_LAYOUT, .image = POLARIS_IMAGE(images[i].image),
++            .layout = images[i].oldLayout, .new_layout = images[i].newLayout };
++   return;
++unsupported:
++   cmd->base.vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++static void
++polaris_record_image_copy(VkCommandBuffer handle, VkBuffer buffer_handle, VkImage image_handle,
++                          VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions, bool to_image)
++{
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd_buffer_from_handle(handle);
++   struct radv_buffer *buffer = radv_buffer_from_handle(buffer_handle);
++   struct polaris_image *image = POLARIS_IMAGE(image_handle);
++   const VkBufferUsageFlags buffer_usage = to_image ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++   const VkImageUsageFlags image_usage = to_image ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++   if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING || !buffer->bo || !image->bo ||
++       buffer->bo == image->bo || !(buffer->vk.usage & buffer_usage) || !(image->vk.usage & image_usage) ||
++       !polaris_transfer_layout(layout, to_image) || !count || count > POLARIS_MAX_FILLS - cmd->count)
++      goto unsupported;
++   for (unsigned i = 0; i < count; i++) {
++      const VkBufferImageCopy *r = &regions[i];
++      const VkImageSubresourceLayers *s = &r->imageSubresource;
++      const uint64_t row = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width;
++      const uint64_t rows = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
++      if (!polaris_color_range(s->aspectMask, s->mipLevel, 1, s->baseArrayLayer, s->layerCount) ||
++          r->bufferOffset % 4 || !r->imageExtent.width || !r->imageExtent.height ||
++          r->imageExtent.depth != 1 || r->imageOffset.z || r->imageOffset.x < 0 || r->imageOffset.y < 0 ||
++          row < r->imageExtent.width || rows < r->imageExtent.height ||
++          r->imageExtent.width > image->vk.extent.width - MIN2((uint32_t)r->imageOffset.x, image->vk.extent.width) ||
++          r->imageExtent.height > image->vk.extent.height - MIN2((uint32_t)r->imageOffset.y, image->vk.extent.height) ||
++          (uint32_t)r->imageOffset.x >= image->vk.extent.width || (uint32_t)r->imageOffset.y >= image->vk.extent.height)
++         goto unsupported;
++      const uint64_t bytes = ((r->imageExtent.height - 1) * row + r->imageExtent.width) * 4;
++      if (r->bufferOffset > buffer->vk.size || bytes > buffer->vk.size - r->bufferOffset)
++         goto unsupported;
++   }
++   for (unsigned i = 0; i < count; i++) {
++      const VkBufferImageCopy *r = &regions[i];
++      cmd->fills[cmd->count++] = (struct polaris_fill){
++         .kind = to_image ? POLARIS_OP_TO_IMAGE : POLARIS_OP_FROM_IMAGE, .bo = buffer->bo,
++         .offset = r->bufferOffset, .image = image, .layout = layout,
++         .x = r->imageOffset.x, .y = r->imageOffset.y, .width = r->imageExtent.width, .height = r->imageExtent.height,
++         .row_length = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width };
++   }
++   return;
++unsupported:
++   cmd->base.vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++static void VKAPI_CALL
++polaris_record_to_image(VkCommandBuffer cmd, VkBuffer buffer, VkImage image, VkImageLayout layout,
++                        uint32_t count, const VkBufferImageCopy *regions)
++{
++   polaris_record_image_copy(cmd, buffer, image, layout, count, regions, true);
++}
++
++static void VKAPI_CALL
++polaris_record_from_image(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer buffer,
++                          uint32_t count, const VkBufferImageCopy *regions)
++{
++   polaris_record_image_copy(cmd, buffer, image, layout, count, regions, false);
++}
++
++/* Map for one operation; leave mappings owned by the application in place. */
++static char *
++polaris_cpu_access(struct polaris_winsys *ws, struct radeon_winsys_bo *bo, bool *unmap)
++{
++   *unmap = !((struct polaris_winsys_bo *)bo)->cpu;
++   return ws->base.buffer_map(&ws->base, bo, false, NULL);
++}
++
++static int
++polaris_image_copy(struct polaris_winsys *ws, const struct polaris_fill *op)
++{
++   bool unmap_buffer, unmap_image;
++   char *buffer = polaris_cpu_access(ws, op->bo, &unmap_buffer);
++   if (!buffer)
++      return -EIO;
++   char *image = polaris_cpu_access(ws, op->image->bo, &unmap_image);
++   if (image) {
++      for (uint32_t r = 0; r < op->height; r++) {
++         char *texel = image + (uint64_t)(op->y + r) * op->image->pitch + (uint64_t)op->x * 4;
++         char *linear = buffer + op->offset + (uint64_t)r * op->row_length * 4;
++         if (op->kind == POLARIS_OP_TO_IMAGE)
++            memcpy(texel, linear, op->width * 4);
++         else
++            memcpy(linear, texel, op->width * 4);
++      }
++      if (unmap_image) ws->base.buffer_unmap(&ws->base, op->image->bo, false);
++   }
++   if (unmap_buffer) ws->base.buffer_unmap(&ws->base, op->bo, false);
++   return image && !ws->release_error ? 0 : -EIO;
++}
++
++/* Reject the whole submission before any write if a layout would not match. */
++static bool
++polaris_layouts_valid(struct vk_queue_submit *submit)
++{
++   struct polaris_layout_state { struct polaris_image *image; VkImageLayout layout; } seen[POLARIS_MAX_IMAGES];
++   unsigned count = 0;
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct polaris_fill_command *cmd = (struct polaris_fill_command *)submit->command_buffers[i];
++      for (unsigned j = 0; j < cmd->count; j++) {
++         const struct polaris_fill *op = &cmd->fills[j];
++         if (!op->image)
++            continue;
++         unsigned k = 0;
++         while (k < count && seen[k].image != op->image) k++;
++         if (k == count) {
++            if (count == POLARIS_MAX_IMAGES) return false;
++            seen[count++] = (struct polaris_layout_state){ op->image, op->image->layout };
++         }
++         if (op->kind == POLARIS_OP_LAYOUT) {
++            if (op->layout != VK_IMAGE_LAYOUT_UNDEFINED && op->layout != seen[k].layout)
++               return false;
++            seen[k].layout = op->new_layout;
++         } else if (seen[k].layout != op->layout) {
++            return false;
++         }
++      }
++   }
++   return true;
++}
++
+ static int
+ polaris_copy(struct polaris_winsys *ws, const struct polaris_fill *op)
+ {
+@@ -370,12 +549,28 @@ polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
+    if (wait && (wait->type != &polaris_fence_type ||
+                 vk_sync_wait(device, wait, 0, VK_SYNC_WAIT_COMPLETE, 0) != VK_SUCCESS))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (!polaris_layouts_valid(submit))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+       struct polaris_fill_command *cmd = (struct polaris_fill_command *)submit->command_buffers[i];
+       for (unsigned j = 0; j < cmd->count; j++) {
+          const struct polaris_fill *fill = &cmd->fills[j];
+-         int rc = fill->src ? polaris_copy(queue->ctx->ws, fill) :
+-            queue->fill(queue->ctx, fill->bo, fill->offset, fill->bytes, fill->value);
++         int rc = 0;
++         switch (fill->kind) {
++         case POLARIS_OP_FILL:
++            rc = queue->fill(queue->ctx, fill->bo, fill->offset, fill->bytes, fill->value);
++            break;
++         case POLARIS_OP_COPY:
++            rc = polaris_copy(queue->ctx->ws, fill);
++            break;
++         case POLARIS_OP_LAYOUT:
++            fill->image->layout = fill->new_layout;
++            break;
++         case POLARIS_OP_TO_IMAGE:
++         case POLARIS_OP_FROM_IMAGE:
++            rc = polaris_image_copy(queue->ctx->ws, fill);
++            break;
++         }
+          if (rc)
+             return VK_ERROR_DEVICE_LOST;
+       }
+@@ -688,6 +883,64 @@ app_reset(VkCommandBuffer h, VkCommandBufferResetFlags flags)
+    return VK_SUCCESS;
+ }
+ 
++static VkResult VKAPI_CALL
++app_create_image(VkDevice h, const VkImageCreateInfo *info, const VkAllocationCallbacks *alloc, VkImage *out)
++{
++   const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++   if (alloc || info->pNext || info->flags || info->imageType != VK_IMAGE_TYPE_2D ||
++       info->format != VK_FORMAT_R8G8B8A8_UINT || !info->extent.width || !info->extent.height ||
++       info->extent.width > 4096 || info->extent.height > 4096 || info->extent.depth != 1 ||
++       info->mipLevels != 1 || info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
++       info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage || (info->usage & ~usage) ||
++       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
++       (info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && info->initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_image *image = calloc(1, sizeof(*image));
++   if (!image) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   vk_image_init(&APP_DEVICE(h)->vk, &image->vk, info);
++   image->pitch = ((uint64_t)info->extent.width * 4 + 255) & ~255ull;
++   image->size = image->pitch * info->extent.height;
++   image->layout = info->initialLayout;
++   *out = vk_image_to_handle(&image->vk);
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_destroy_image(VkDevice h, VkImage handle, const VkAllocationCallbacks *alloc)
++{
++   if (!handle) return;
++   struct polaris_image *image = POLARIS_IMAGE(handle);
++   vk_image_finish(&image->vk);
++   free(image);
++}
++
++static void VKAPI_CALL
++app_image_requirements(VkDevice h, VkImage image, VkMemoryRequirements *out)
++{
++   *out = (VkMemoryRequirements){ .size = POLARIS_IMAGE(image)->size, .alignment = 256, .memoryTypeBits = 1 };
++}
++
++static VkResult VKAPI_CALL
++app_bind_image(VkDevice h, VkImage handle, VkDeviceMemory memory, VkDeviceSize offset)
++{
++   struct polaris_image *image = POLARIS_IMAGE(handle);
++   struct radeon_winsys_bo *bo = polaris_app_memory_from_handle(memory)->bo;
++   if (offset || image->bo || image->size > bo->size) return VK_ERROR_FEATURE_NOT_PRESENT;
++   image->bo = bo;
++   return VK_SUCCESS;
++}
++
++static void VKAPI_CALL
++app_image_layout(VkDevice h, VkImage handle, const VkImageSubresource *subresource, VkSubresourceLayout *out)
++{
++   struct polaris_image *image = POLARIS_IMAGE(handle);
++   const bool color = subresource->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && !subresource->mipLevel &&
++                      !subresource->arrayLayer;
++   *out = color ? (VkSubresourceLayout){ .size = image->size, .rowPitch = image->pitch,
++                                          .arrayPitch = image->size, .depthPitch = image->size }
++                : (VkSubresourceLayout){0};
++}
++
+ static VkResult VKAPI_CALL
+ app_create_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+                      const VkAllocationCallbacks *alloc, VkSemaphore *out)
+@@ -748,7 +1001,11 @@ app_create(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAl
+       .AllocateMemory = app_alloc, .FreeMemory = app_free, .BindBufferMemory = app_bind, .MapMemory = app_map, .UnmapMemory = app_unmap,
+       .CreateCommandPool = app_pool_create, .DestroyCommandPool = app_pool_destroy, .AllocateCommandBuffers = app_commands,
+       .BeginCommandBuffer = app_begin, .EndCommandBuffer = app_end, .CmdFillBuffer = radv_CmdFillBuffer,
+-      .CmdCopyBuffer = polaris_record_copy,
++      .CmdCopyBuffer = polaris_record_copy, .CmdPipelineBarrier = polaris_record_barrier,
++      .CmdCopyBufferToImage = polaris_record_to_image, .CmdCopyImageToBuffer = polaris_record_from_image,
++      .CreateImage = app_create_image, .DestroyImage = app_destroy_image,
++      .GetImageMemoryRequirements = app_image_requirements, .BindImageMemory = app_bind_image,
++      .GetImageSubresourceLayout = app_image_layout,
+       .QueueSubmit = app_submit, .QueueSubmit2 = vk_common_QueueSubmit2, .QueueWaitIdle = app_wait,
+       .CreateFence = vk_common_CreateFence, .DestroyFence = vk_common_DestroyFence,
+       .GetFenceStatus = vk_common_GetFenceStatus, .WaitForFences = vk_common_WaitForFences,
+@@ -780,6 +1037,13 @@ app_queues(VkPhysicalDevice h, uint32_t *count, VkQueueFamilyProperties *out)
+    *out = (VkQueueFamilyProperties){ .queueFlags = VK_QUEUE_TRANSFER_BIT, .queueCount = 1 };
+ }
+ 
++static void VKAPI_CALL
++app_format(VkPhysicalDevice h, VkFormat format, VkFormatProperties *out)
++{
++   const VkFormatFeatureFlags transfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++   *out = (VkFormatProperties){ .linearTilingFeatures = format == VK_FORMAT_R8G8B8A8_UINT ? transfer : 0 };
++}
++
+ static void VKAPI_CALL
+ app_memory(VkPhysicalDevice h, VkPhysicalDeviceMemoryProperties *out)
+ {
+@@ -799,7 +1063,7 @@ polaris_fill_enumerate(struct vk_instance *vk)
+    };
+    const struct vk_physical_device_dispatch_table dispatch = {
+       .CreateDevice = app_create, .GetPhysicalDeviceQueueFamilyProperties = app_queues,
+-      .GetPhysicalDeviceMemoryProperties = app_memory,
++      .GetPhysicalDeviceMemoryProperties = app_memory, .GetPhysicalDeviceFormatProperties = app_format,
+    };
+    struct vk_physical_device *p = calloc(1, sizeof(*p));
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -923,6 +1187,87 @@ done:
+    return rc;
+ }
+ 
++PUBLIC int polaris_radv_image_contract_probe(void);
++PUBLIC int
++polaris_radv_image_contract_probe(void)
++{
++   /* 3x2 image with a 256-byte pitch; the buffer uses a 4-texel row length. */
++   uint32_t *linear = calloc(16, 4), *texels = calloc(128, 4), *readback = calloc(16, 4);
++   struct polaris_fill_command *cmd = calloc(1, sizeof(*cmd));
++   int rc = -ENOMEM;
++   if (!linear || !texels || !readback || !cmd) goto out;
++   for (unsigned i = 0; i < 16; i++) linear[i] = 0x100 + i;
++   for (unsigned i = 0; i < 128; i++) texels[i] = 0xeeee0000 + i;
++   for (unsigned i = 0; i < 16; i++) readback[i] = 0xdddd0000 + i;
++   struct polaris_winsys_bo source = {.base.size = 64, .cpu = (uintptr_t)linear};
++   struct polaris_winsys_bo storage = {.base.size = 512, .cpu = (uintptr_t)texels};
++   struct polaris_winsys_bo target = {.base.size = 64, .cpu = (uintptr_t)readback};
++   struct radv_buffer from = {.bo = &source.base, .vk.size = 64, .vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
++   struct radv_buffer to = {.bo = &target.base, .vk.size = 64, .vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++   struct polaris_image image = {.bo = &storage.base, .pitch = 256, .size = 512, .layout = VK_IMAGE_LAYOUT_UNDEFINED,
++      .vk = {.extent = {3, 2, 1}, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT}};
++   from.vk.base.type = to.vk.base.type = VK_OBJECT_TYPE_BUFFER;
++   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
++   cmd->base.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
++   cmd->base.polaris_record_fill = polaris_record_fill;
++   cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
++   VkCommandBuffer cb = radv_cmd_buffer_to_handle(&cmd->base);
++   VkImage ih = vk_image_to_handle(&image.vk);
++   const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++   VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .image = ih,
++      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .subresourceRange = range};
++   const VkBufferImageCopy region = {.bufferOffset = 4, .bufferRowLength = 4,
++      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {1, 0, 0}, .imageExtent = {2, 2, 1}};
++   polaris_record_barrier(cb, 0, 0, 0, 0, NULL, 0, NULL, 1, &barrier);
++   polaris_record_to_image(cb, radv_buffer_to_handle(&from), ih, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++   barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++   barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++   polaris_record_barrier(cb, 0, 0, 0, 0, NULL, 0, NULL, 1, &barrier);
++   polaris_record_from_image(cb, ih, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, radv_buffer_to_handle(&to), 1, &region);
++   rc = -EIO;
++   if (cmd->count != 4 || cmd->base.vk.record_result != VK_SUCCESS || texels[1] != 0xeeee0001 ||
++       readback[1] != 0xdddd0001)
++      goto out;
++   struct polaris_winsys ws = {.base = polaris_callbacks};
++   struct radeon_winsys_ctx ctx = {.ws = &ws};
++   struct polaris_fill_queue queue = {.ctx = &ctx};
++   struct vk_command_buffer *base = &cmd->base.vk;
++   struct vk_queue_submit submit = {.command_buffer_count = 1, .command_buffers = &base};
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_SUCCESS ||
++       image.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
++      goto out;
++   /* Texels (1,0),(2,0),(1,1),(2,1) receive buffer words 1,2,5,6; all else is preserved. */
++   for (unsigned i = 0; i < 128; i++) {
++      uint32_t expected = 0xeeee0000 + i;
++      if (i == 1 || i == 2) expected = 0x100 + i;
++      if (i == 65 || i == 66) expected = 0x100 + i - 60;
++      if (texels[i] != expected) goto out;
++   }
++   for (unsigned i = 0; i < 16; i++) {
++      uint32_t expected = i == 1 || i == 2 || i == 5 || i == 6 ? 0x100 + i : 0xdddd0000 + i;
++      if (readback[i] != expected) goto out;
++   }
++   /* Replaying now starts from TRANSFER_SRC; the first non-UNDEFINED barrier must not match. */
++   cmd->count = 0;
++   barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++   polaris_record_barrier(cb, 0, 0, 0, 0, NULL, 0, NULL, 1, &barrier);
++   polaris_record_to_image(cb, radv_buffer_to_handle(&from), ih, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, &region);
++   if (cmd->base.vk.record_result != VK_ERROR_FEATURE_NOT_PRESENT) goto out;
++   cmd->base.vk.record_result = VK_SUCCESS;
++   cmd->count = 0;
++   polaris_record_from_image(cb, ih, VK_IMAGE_LAYOUT_GENERAL, radv_buffer_to_handle(&to), 1, &region);
++   const uint32_t before = readback[1];
++   if (cmd->count != 1 || polaris_fill_queue_submit(&queue.base, &submit) != VK_ERROR_FEATURE_NOT_PRESENT ||
++       readback[1] != before || image.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
++      goto out;
++   rc = 0;
++out:
++   free(cmd); free(readback); free(texels); free(linear);
++   return rc;
++}
++
+ /* Existing private diagnostic, independent of the app device. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+-- 
+2.50.1 (Apple Git-155)
+
