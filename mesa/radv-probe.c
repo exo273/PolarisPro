@@ -38,6 +38,9 @@ int main(int argc, char **argv) {
         int (*fence_contract)(void) = dlsym(lib, "polaris_radv_fence_contract_probe");
         REQUIRE(fence_contract && fence_contract() == 0);
         puts("OK: contrato VkFence: espera, señal y reset");
+        int (*batch)(void) = dlsym(lib, "polaris_radv_batch_contract_probe");
+        REQUIRE(batch && batch() == 0);
+        puts("OK: lote de rellenos y dependencias binarias");
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);

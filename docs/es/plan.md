@@ -246,13 +246,10 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 - **Herramientas previstas:** aplicación SwiftUI de instalación, diagnóstico y recuperación; supresión de ruido básica, reducción adaptativa de ruido para estudio y corrección de contacto visual con GPU local. Son propuestas, no funciones implementadas ni medidas.
 
 ### Fase 6 — RADV en macOS
-- **Alcance:** RADV + ACO para Darwin x86_64 con `-march=ivybridge`, winsys sobre nuestro `IOUserClient`, con `emulate_rt` y sparse activos.
-- **Estado (2026-12-08):**
-  1. ✅ RADV compila para Darwin x86_64: Mesa `dba445e` + un parche de 16 líneas, `scripts/build-mesa.sh`, 3 min desde cero.
-  2. [ABI 2 del `IOUserClient`](../../kext/user-client/ABI.md): contextos, timelines y envío de relleno por CPU. Compilado; pendiente de prueba con la extensión cargada.
-  3. ⏳ `polaris-drm`: los 39 símbolos de `libdrm`/`libdrm_amdgpu` que usa RADV (15 `amdgpu_*`, 13 `drmSyncobj*`, 11 `drm*`) más las ioctl `DRM_AMDGPU_*` (INFO, GEM, VA, CTX, CS, WAIT_CS) sobre el `IOUserClient`.
-  4. ⏳ Backend software primero: `vulkaninfo` lista la RX 580 (Polaris10) sin GPU real.
-- **Criterio:** `vulkaninfo` muestra la RX 580 con `VK_KHR_ray_query`, `descriptorBuffer` y `sparseBinding`, y pasan los dEQP-VK de compute, copias, descriptor buffer y ray query.
+
+- **Base validada:** RADV compila y carga en Darwin x86_64. El ABI 2 y `fill-app` pasaron en vivo con relleno por CPU, lectura exacta y `VkFence`. El dispositivo de prueba se identifica como CPU y requiere activación explícita.
+- **Hito software: transferencias y sincronización.** Varios rellenos y command buffers, reset y reutilización, semáforo binario y fence. La sonda local verifica orden, consumo y rechazo de dependencias insatisfechas. El cierre requiere una corrida de [`fill-app`](../../mesa/README.md#aplicación-vulkan-de-relleno) con el kext cargado: 16 iteraciones con lectura exacta y centinelas intactos.
+- **Fuera de este hito:** loader del sistema, semáforos timeline Vulkan, `vkCmdCopyBuffer` y aceleración. La RX 580 real requiere primero aislamiento DMA y recuperación segura en macOS. Solo entonces se evaluarán compute, sparse y ray query con dEQP-VK, sin anunciar capacidades no validadas.
 
 ### Fase 7 — Plugin real hasta Metal 3
 1. Render, compute, blit, IOSurface y traductor.
