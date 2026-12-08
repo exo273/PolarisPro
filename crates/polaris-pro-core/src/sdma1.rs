@@ -122,8 +122,45 @@ pub trait Delay {
     fn delay_us(&self, us: u32);
 }
 
+/// Admisión de un solo uso por dispositivo durante el arranque de laboratorio.
+/// No hay API de reset: salir del cliente no demuestra que haya cesado el DMA.
+///
+/// ```compile_fail
+/// use polaris_pro_core::sdma1::Admission;
+/// use core::sync::atomic::Ordering;
+/// let gate = Admission::default();
+/// gate.taken.store(false, Ordering::Release);
+/// ```
+#[derive(Default)]
+pub struct Admission {
+    taken: core::sync::atomic::AtomicBool,
+}
+
+impl Admission {
+    fn take(&self) -> bool {
+        !self.taken.swap(true, core::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Garantías del adaptador, no deducibles leyendo registros ni desde el ABI de usuario.
+///
+/// # Safety
+/// Una respuesta positiva garantiza propiedad exclusiva de SDMA1 o una reserva real
+/// del rango MC solicitado, respectivamente. Registros y ventana deben pertenecer
+/// a ese mismo dispositivo. Todos sus alias deben devolver la misma admisión,
+/// persistente durante el arranque: no se puede sustituir al cerrar un cliente.
+/// Ambas garantías deben durar mientras pueda operar un `Engine`; la reserva
+/// debe mantenerse además hasta confirmar el cese de DMA.
+pub unsafe trait HardwareClaim: Regs + Window {
+    fn admission(&self) -> &Admission;
+    fn owns_sdma1(&self) -> bool;
+    fn reserves_vram(&self, mc_base: u64, bytes: u64) -> bool;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EngineError {
+    OwnershipRequired,
+    ReservationRequired,
     /// BAR0 no empieza en la base de la VRAM (`HDP_NONSURFACE_BASE`).
     Bar0NotAtVram,
     /// BAR0 o la VRAM no alcanzan para la ventana.
@@ -224,9 +261,12 @@ impl Guarded<'_> {
 }
 
 /// Estado del motor. Vive en el kext mientras el servicio esté activo.
-pub struct Engine {
+pub struct Engine<'a> {
+    device: &'a dyn HardwareClaim,
     topo: Topology,
     running: bool,
+    timed_out: bool,
+    started: bool,
     /// Próxima posición de escritura en el anillo (dwords).
     wptr: u32,
     seq: u32,
@@ -234,15 +274,39 @@ pub struct Engine {
     pub rejected: u32,
 }
 
-impl Engine {
-    pub const fn new(topo: Topology) -> Self {
-        Self {
+impl<'a> Engine<'a> {
+    /// Admite el motor sin realizar escrituras en MMIO ni VRAM.
+    /// `start` y `fill` no aceptan un segundo adaptador.
+    ///
+    /// ```compile_fail
+    /// use polaris_pro_core::sdma1::{Engine, HardwareClaim};
+    /// fn swap_device(engine: &mut Engine<'_>, other: &dyn HardwareClaim) {
+    ///     let _ = engine.start(other, other, &[1, 0, 0, 0], 0x3a);
+    /// }
+    /// ```
+    pub fn attach(claim: &'a dyn HardwareClaim, bar0_bytes: u64) -> Result<Self, EngineError> {
+        if !claim.owns_sdma1() {
+            return Err(EngineError::OwnershipRequired);
+        }
+        // Serializa antes de leer MMIO. Un preflight fallido consume igualmente
+        // el intento de laboratorio: no hay reapertura ni reset desde el cliente.
+        if !claim.admission().take() {
+            return Err(EngineError::InUse);
+        }
+        let topo = check(claim, bar0_bytes)?;
+        if !claim.reserves_vram(topo.window_mc, WINDOW_BYTES) {
+            return Err(EngineError::ReservationRequired);
+        }
+        Ok(Self {
+            device: claim,
             topo,
             running: false,
+            timed_out: false,
+            started: false,
             wptr: 0,
             seq: 0,
             rejected: 0,
-        }
+        })
     }
 
     pub fn topology(&self) -> Topology {
@@ -277,22 +341,27 @@ impl Engine {
     /// Carga el microcódigo (`ucode` en dwords little-endian) y deja el anillo listo.
     /// El adaptador debe poseer SDMA1 en exclusiva y reservar la ventana antes de llamar.
     /// Un timeout no autoriza liberar la ventana: primero debe confirmar el cese de DMA.
-    pub fn start(
-        &mut self,
-        r: &dyn Regs,
-        w: &dyn Window,
-        ucode: &[u8],
-        version: u32,
-    ) -> Result<(), EngineError> {
+    pub fn start(&mut self, ucode: &[u8], version: u32) -> Result<(), EngineError> {
+        if self.timed_out {
+            return Err(EngineError::Timeout);
+        }
+        if self.running {
+            return Err(EngineError::InUse);
+        }
+        if self.started {
+            return Err(EngineError::Stopped);
+        }
         // No aceptar una carga mayor que el microcódigo validado de Polaris10.
         if ucode.is_empty() || !ucode.len().is_multiple_of(4) || ucode.len() > 12_436 {
             return Err(EngineError::BadFirmware);
         }
         let g = Guarded {
-            r,
+            r: self.device,
             rejected: core::cell::Cell::new(0),
         };
         let t = self.topo;
+        let w = self.device;
+        self.started = true;
         // sdma_v3_0_hw_init: golden; start: sin cambio de contexto, motor detenido.
         Self::halt(&g);
         g.rmw(reg::CHICKEN_BITS, 0xfc91_0007, 0x0081_0007);
@@ -348,10 +417,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Detiene SDMA1 (anillo e IB apagados, F32 en HALT). Idempotente.
-    pub fn stop(&mut self, r: &dyn Regs) {
+    /// Solicita detener SDMA1 sin permitir rearmarlo. No confirma el cese de DMA.
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
         let g = Guarded {
-            r,
+            r: self.device,
             rejected: core::cell::Cell::new(0),
         };
         Self::halt(&g);
@@ -361,11 +433,8 @@ impl Engine {
 
     /// Rellena `bytes` en la dirección MC `dst` y espera la fence. `dst` debe estar
     /// dentro del área de buffers de la ventana.
-    #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &mut self,
-        r: &dyn Regs,
-        w: &dyn Window,
         d: &dyn Delay,
         dst: u64,
         value: u32,
@@ -375,6 +444,7 @@ impl Engine {
         if !self.running {
             return Err(EngineError::Stopped);
         }
+        let w = self.device;
         let pool = self.pool_mc(0);
         if bytes == 0
             || !dst.is_multiple_of(4)
@@ -410,7 +480,7 @@ impl Engine {
         };
         let len = len.div_ceil(ALIGN_DW) * ALIGN_DW;
         let g = Guarded {
-            r,
+            r: self.device,
             rejected: core::cell::Cell::new(0),
         };
         // Si no cabe hasta el final del anillo, se rellena con NOP y se vuelve a 0.
@@ -447,6 +517,7 @@ impl Engine {
                     g.write(reg, value);
                 }
                 self.running = false;
+                self.timed_out = true;
                 self.rejected += g.rejected.get();
                 return Err(EngineError::Timeout);
             }
@@ -485,6 +556,8 @@ mod tests {
         writes: RefCell<Vec<u32>>,
         ucode: RefCell<Vec<u32>>,
         hang: Cell<bool>,
+        admission: Admission,
+        claim: TestClaim,
         skip_rptr_wb: Cell<bool>,
     }
 
@@ -496,6 +569,8 @@ mod tests {
                 writes: RefCell::new(Vec::new()),
                 ucode: RefCell::new(Vec::new()),
                 hang: Cell::new(false),
+                admission: Default::default(),
+                claim: CLAIM,
                 skip_rptr_wb: Cell::new(false),
             };
             let mut r = g.regs.borrow_mut();
@@ -596,12 +671,88 @@ mod tests {
         fn delay_us(&self, _: u32) {}
     }
 
-    fn started() -> (Gpu, Engine) {
+    struct TestClaim {
+        exclusive: bool,
+        reserved: u64,
+        base: u64,
+    }
+
+    // The fake GPU has no external register or VRAM users.
+    unsafe impl HardwareClaim for Gpu {
+        fn admission(&self) -> &Admission {
+            &self.admission
+        }
+        fn owns_sdma1(&self) -> bool {
+            self.claim.exclusive
+        }
+        fn reserves_vram(&self, mc_base: u64, bytes: u64) -> bool {
+            self.claim.base == mc_base && self.claim.reserved >= bytes
+        }
+    }
+
+    const CLAIM: TestClaim = TestClaim {
+        exclusive: true,
+        reserved: WINDOW_BYTES,
+        base: FB + WINDOW_OFFSET,
+    };
+
+    fn started(g: &Gpu) -> Engine<'_> {
+        let mut e = Engine::attach(g, 256 << 20).unwrap();
+        e.start(&[1, 0, 0, 0, 2, 0, 0, 0], 0x3a).unwrap();
+        e
+    }
+
+    #[test]
+    fn admission_requires_both_engine_ownership_and_the_entire_window() {
         let g = Gpu::new();
         let t = check(&g, 256 << 20).unwrap();
-        let mut e = Engine::new(t);
-        e.start(&g, &g, &[1, 0, 0, 0, 2, 0, 0, 0], 0x3a).unwrap();
-        (g, e)
+        for (exclusive, reserved, base, expected) in [
+            (
+                false,
+                WINDOW_BYTES,
+                t.window_mc,
+                EngineError::OwnershipRequired,
+            ),
+            (
+                true,
+                WINDOW_BYTES - 4,
+                t.window_mc,
+                EngineError::ReservationRequired,
+            ),
+            (
+                true,
+                WINDOW_BYTES,
+                t.window_mc + 4,
+                EngineError::ReservationRequired,
+            ),
+        ] {
+            let mut g = Gpu::new();
+            g.claim = TestClaim {
+                exclusive,
+                reserved,
+                base,
+            };
+            assert!(matches!(Engine::attach(&g, 256 << 20), Err(e) if e == expected));
+            assert!(g.writes.borrow().is_empty());
+            assert!(g.vram.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn admission_cannot_be_reused_even_before_start_or_after_drop() {
+        let g = Gpu::new();
+        {
+            let _first = Engine::attach(&g, 256 << 20).unwrap();
+            assert!(matches!(
+                Engine::attach(&g, 256 << 20),
+                Err(EngineError::InUse)
+            ));
+        }
+        assert!(matches!(
+            Engine::attach(&g, 256 << 20),
+            Err(EngineError::InUse)
+        ));
+        assert!(g.writes.borrow().is_empty());
     }
 
     #[test]
@@ -641,7 +792,8 @@ mod tests {
 
     #[test]
     fn start_loads_ucode_and_writes_only_whitelisted_registers() {
-        let (g, e) = started();
+        let g = Gpu::new();
+        let e = started(&g);
         assert!(e.running());
         assert_eq!(e.rejected, 0);
         assert_eq!(*g.ucode.borrow(), [1, 2]);
@@ -653,20 +805,26 @@ mod tests {
             assert!(WRITABLE.contains(r), "escritura fuera de la lista: {r:#x}");
         }
         assert_eq!(
-            Engine::new(e.topology()).start(&g, &g, &[1, 2, 3], 0),
+            {
+                let idle = Gpu::new();
+                Engine::attach(&idle, 256 << 20)
+                    .unwrap()
+                    .start(&[1, 2, 3], 0)
+            },
             Err(EngineError::BadFirmware)
         );
     }
 
     #[test]
     fn fills_wait_for_the_fence_and_wrap_the_ring() {
-        let (g, mut e) = started();
+        let g = Gpu::new();
+        let mut e = started(&g);
         let dst = e.pool_mc(0x100);
         // Vecinos para comprobar que el relleno no se sale de su rango.
         g.vram.borrow_mut().insert(dst - FB - 4, 0x5555_5555);
         g.vram.borrow_mut().insert(dst - FB + 64, 0xaaaa_aaaa);
         for i in 0..200u32 {
-            e.fill(&g, &g, &NoDelay, dst, i, 64, 1000).unwrap();
+            e.fill(&NoDelay, dst, i, 64, 1000).unwrap();
             assert_eq!(g.mc(dst), i);
             assert_eq!(g.mc(dst + 60), i);
         }
@@ -679,7 +837,8 @@ mod tests {
 
     #[test]
     fn fill_rejects_addresses_outside_the_pool_and_halts_on_timeout() {
-        let (g, mut e) = started();
+        let g = Gpu::new();
+        let mut e = started(&g);
         let pool = e.pool_mc(0);
         for (dst, n) in [
             (pool - 4, 4),
@@ -689,32 +848,27 @@ mod tests {
             (pool + POOL_BYTES - 4, 8),
         ] {
             assert_eq!(
-                e.fill(&g, &g, &NoDelay, dst, 1, n, 1000),
+                e.fill(&NoDelay, dst, 1, n, 1000),
                 Err(EngineError::BadArgument)
             );
         }
         g.hang.set(true);
-        assert_eq!(
-            e.fill(&g, &g, &NoDelay, pool, 1, 4, 100),
-            Err(EngineError::Timeout)
-        );
+        assert_eq!(e.fill(&NoDelay, pool, 1, 4, 100), Err(EngineError::Timeout));
         assert!(!e.running());
         assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
-        assert_eq!(
-            e.fill(&g, &g, &NoDelay, pool, 1, 4, 100),
-            Err(EngineError::Stopped)
-        );
+        let writes = g.writes.borrow().len();
+        assert_eq!(e.start(&[1, 0, 0, 0], 0x3a), Err(EngineError::Timeout));
+        assert_eq!(g.writes.borrow().len(), writes);
+        assert_eq!(e.fill(&NoDelay, pool, 1, 4, 100), Err(EngineError::Stopped));
     }
 
     #[test]
     fn fence_without_rptr_writeback_does_not_complete_submission() {
-        let (g, mut e) = started();
+        let g = Gpu::new();
+        let mut e = started(&g);
         let dst = e.pool_mc(0);
         g.skip_rptr_wb.set(true);
-        assert_eq!(
-            e.fill(&g, &g, &NoDelay, dst, 7, 4, 15),
-            Err(EngineError::Timeout)
-        );
+        assert_eq!(e.fill(&NoDelay, dst, 7, 4, 15), Err(EngineError::Timeout));
         assert_eq!(g.mc(dst), 7);
         assert_eq!(g.read32(WB_FENCE), 1);
         assert!(!e.running());
@@ -722,12 +876,16 @@ mod tests {
 
     #[test]
     fn fill_covers_entire_pool() {
-        let (g, mut e) = started();
+        let g = Gpu::new();
+        let mut e = started(&g);
         let dst = e.pool_mc(0);
-        e.fill(&g, &g, &NoDelay, dst, 7, POOL_BYTES, 1000).unwrap();
+        e.fill(&NoDelay, dst, 7, POOL_BYTES, 1000).unwrap();
         assert_eq!(g.mc(dst), 7);
         assert_eq!(g.mc(dst + POOL_BYTES - 4), 7);
-        e.stop(&g);
+        e.stop();
+        let writes = g.writes.borrow().len();
+        assert_eq!(e.start(&[1, 0, 0, 0], 0x3a), Err(EngineError::Stopped));
+        assert_eq!(g.writes.borrow().len(), writes);
         assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
         assert_eq!(g.reg(reg::GFX_RB_CNTL) & 1, 0);
     }
