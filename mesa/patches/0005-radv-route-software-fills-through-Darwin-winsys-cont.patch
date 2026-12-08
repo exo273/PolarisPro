@@ -1,0 +1,138 @@
+From 1ba30f5fbab23fcc77323ec92b2a60d15f886ff2 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:09:49 -0300
+Subject: [PATCH] radv: route software fills through Darwin winsys contexts
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 77 +++++++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index 60b4a6a..e59577c 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -16,7 +16,10 @@ extern void polaris_drm_bo_drop_handle(struct polaris_bo *bo);
+ 
+ extern int polaris_drm_bo_cpu_map(struct polaris_device *, const struct polaris_bo *, uint64_t *);
+ extern int polaris_drm_bo_cpu_unmap(struct polaris_device *, const struct polaris_bo *, uint64_t);
+-extern int polaris_drm_bo_fill_probe(struct polaris_device *, const struct polaris_bo *, uint32_t);
++extern int polaris_drm_ctx_create(struct polaris_device *, uint64_t *);
++extern int polaris_drm_ctx_destroy(struct polaris_device *, uint64_t);
++extern int polaris_drm_bo_fill_probe(struct polaris_device *, const struct polaris_bo *,
++                                     uint64_t, uint64_t, uint64_t, uint32_t);
+ 
+ struct polaris_winsys {
+    struct radeon_winsys base;
+@@ -100,7 +103,58 @@ polaris_buffer_destroy(struct radeon_winsys *base, struct radeon_winsys_bo *buff
+    free(bo);
+ }
+ 
++struct radeon_winsys_ctx {
++   struct polaris_winsys *ws;
++   uint64_t handle;
++};
++
++static VkResult
++polaris_ctx_create(struct radeon_winsys *base, enum radeon_ctx_priority priority,
++                   struct radeon_winsys_ctx **out)
++{
++   *out = NULL;
++   if (priority != RADEON_CTX_PRIORITY_MEDIUM)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   struct polaris_winsys *ws = (struct polaris_winsys *)base;
++   if (ws->release_error)
++      return VK_ERROR_DEVICE_LOST;
++   struct radeon_winsys_ctx *ctx = calloc(1, sizeof(*ctx));
++   if (!ctx)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   ctx->ws = ws;
++   int rc = polaris_drm_ctx_create(ws->device, &ctx->handle);
++   if (rc) {
++      free(ctx);
++      return rc == -ENOSPC ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_DEVICE_LOST;
++   }
++   *out = ctx;
++   return VK_SUCCESS;
++}
++
++static void
++polaris_ctx_destroy(struct radeon_winsys_ctx *ctx)
++{
++   int rc = polaris_drm_ctx_destroy(ctx->ws->device, ctx->handle);
++   if (rc)
++      ctx->ws->release_error = rc;
++   free(ctx);
++}
++
++static int
++polaris_submit_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo *buffer,
++                     uint64_t offset, uint64_t bytes, uint32_t value)
++{
++   if (offset > buffer->size || bytes > buffer->size - offset || !bytes || (offset | bytes) % 4)
++      return -EINVAL;
++   if (ctx->ws->release_error)
++      return ctx->ws->release_error;
++   struct polaris_winsys_bo *bo = (struct polaris_winsys_bo *)buffer;
++   return polaris_drm_bo_fill_probe(ctx->ws->device, bo->handle, ctx->handle, offset, bytes, value);
++}
++
+ static const struct radeon_winsys polaris_callbacks = {
++   .ctx_create = polaris_ctx_create,
++   .ctx_destroy = polaris_ctx_destroy,
+    .buffer_create = polaris_buffer_create,
+    .buffer_destroy = polaris_buffer_destroy,
+    .buffer_map = polaris_buffer_map,
+@@ -122,6 +176,21 @@ polaris_radv_winsys_contract_probe(void)
+    return ws.release_error == -ENOTSUP ? 0 : -EIO;
+ }
+ 
++PUBLIC int polaris_radv_submit_contract_probe(void);
++PUBLIC int
++polaris_radv_submit_contract_probe(void)
++{
++   struct polaris_winsys ws = { .base = polaris_callbacks };
++   struct radeon_winsys_ctx *ctx = NULL;
++   struct radeon_winsys_bo bo = { .size = 4096 };
++   if (ws.base.ctx_create(&ws.base, RADEON_CTX_PRIORITY_HIGH, &ctx) != VK_ERROR_FEATURE_NOT_PRESENT || ctx)
++      return -EIO;
++   if (polaris_submit_fill(NULL, &bo, 4092, 8, 0) != -EINVAL ||
++       polaris_submit_fill(NULL, &bo, 1, 4, 0) != -EINVAL)
++      return -EIO;
++   return 0;
++}
++
+ /* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+@@ -137,8 +206,11 @@ polaris_radv_winsys_probe(void)
+ 
+    struct radeon_winsys *base = &ws.base;
+    struct radeon_winsys_bo *a = NULL, *b = NULL, *c = NULL;
++   struct radeon_winsys_ctx *ctx = NULL;
+    const unsigned align = 1u << 20;
+    rc = -EIO;
++   if (base->ctx_create(base, RADEON_CTX_PRIORITY_MEDIUM, &ctx) != VK_SUCCESS)
++      goto done;
+    if (base->buffer_create(base, 4096, align, RADEON_DOMAIN_VRAM, 0, 0, 0, &a) !=
+        VK_ERROR_FEATURE_NOT_PRESENT || a)
+       goto done;
+@@ -153,7 +225,7 @@ polaris_radv_winsys_probe(void)
+    words[2] = 0;
+    words[3] = 0x55667788;
+    base->buffer_unmap(base, a, false);
+-   if (ws.release_error || polaris_drm_bo_fill_probe(ws.device, ((struct polaris_winsys_bo *)a)->handle, 0xabcdef01))
++   if (polaris_submit_fill(ctx, a, 4, 8, 0xabcdef01))
+       goto done;
+    words = base->buffer_map(base, a, false, NULL);
+    if (!words || words[0] != 0x11223344 || words[1] != 0xabcdef01 ||
+@@ -169,6 +241,7 @@ polaris_radv_winsys_probe(void)
+       rc = 0;
+ 
+ done:
++   if (ctx) base->ctx_destroy(ctx);
+    if (a) base->buffer_destroy(base, a);
+    if (b) base->buffer_destroy(base, b);
+    if (c) base->buffer_destroy(base, c);
+-- 
+2.50.1 (Apple Git-155)
+

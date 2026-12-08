@@ -30,6 +30,8 @@ int main(int argc, char **argv) {
         REQUIRE(winsys_probe);
         int (*contract_probe)(void) = dlsym(lib, "polaris_radv_winsys_contract_probe");
         REQUIRE(contract_probe && contract_probe() == 0);
+        int (*submit_contract)(void) = dlsym(lib, "polaris_radv_submit_contract_probe");
+        REQUIRE(submit_contract && submit_contract() == 0);
         int rc = winsys_probe();
         if (rc != 0 && !(rc == -EACCES && !strcmp(argv[2], "denied"))) {
             fprintf(stderr, "FALLA: sonda winsys (%d)\n", rc);
