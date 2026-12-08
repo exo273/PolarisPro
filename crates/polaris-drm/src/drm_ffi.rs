@@ -188,11 +188,39 @@ pub unsafe extern "C" fn polaris_drm_bo_cpu_unmap(
         .map_or_else(buffer_errno, |()| 0)
 }
 
-// Diagnostic software operation only: no IB or PM4 is accepted here.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_ctx_create(device: *mut Handle, out: *mut u64) -> i32 {
+    let (Some(device), Some(out)) = (unsafe { (device.as_mut(), out.as_mut()) }) else {
+        return -EINVAL;
+    };
+    *out = 0;
+    match device.create_context() {
+        Ok(ctx) => {
+            *out = ctx.0;
+            0
+        }
+        Err(e) => buffer_errno(e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_ctx_destroy(device: *mut Handle, ctx: u64) -> i32 {
+    let Some(device) = (unsafe { device.as_mut() }) else {
+        return -EINVAL;
+    };
+    device
+        .destroy_context(crate::Context(ctx))
+        .map_or_else(buffer_errno, |()| 0)
+}
+
+// Synchronous software fill only: no IB or PM4 is accepted here.
 #[no_mangle]
 pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
     device: *mut Handle,
     bo: *const MappedBuffer,
+    ctx: u64,
+    offset: u64,
+    bytes: u64,
     value: u32,
 ) -> i32 {
     let (Some(device), Some(bo)) = (unsafe { (device.as_mut(), bo.as_ref()) }) else {
@@ -203,15 +231,19 @@ pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
         if !active {
             return Err(Error::Status(Status::NotMapped));
         }
-        let ctx = device.create_context()?;
-        let work = (|| {
+        let end = offset
+            .checked_add(bytes)
+            .ok_or(Error::Status(Status::BadArgument))?;
+        let ctx = crate::Context(ctx);
+        {
             let sync = device.create_timeline(0)?;
             let point = crate::Point {
                 timeline: sync,
                 value: 1,
             };
             let result = (|| {
-                let fence = device.submit_fill(ctx, buffer, 4..12, value, None, Some(point))?;
+                let fence =
+                    device.submit_fill(ctx, buffer, offset..end, value, None, Some(point))?;
                 device.check_fence(fence)?;
                 if device.timeline_value(sync)? != 1 {
                     return Err(Error::Protocol);
@@ -219,8 +251,7 @@ pub unsafe extern "C" fn polaris_drm_bo_fill_probe(
                 Ok(())
             })();
             result.and(device.destroy_timeline(sync))
-        })();
-        work.and(device.destroy_context(ctx))
+        }
     })();
     result.map_or_else(buffer_errno, |()| 0)
 }
