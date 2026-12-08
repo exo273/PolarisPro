@@ -48,13 +48,14 @@ b="${POLARIS_MESA_WORK:-$HOME/Proyectos/mesa-src}/build-radv"
 sudo env POLARIS_VK_FILL_TEST=1 "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib"
 ```
 
-La app verifica que grabar `vkCmdFillBuffer` no cambia los datos. Comprueba
-que un fence nuevo no esté señalado y que una espera de cero nanosegundos
-venza, lo adjunta a `vkQueueSubmit`, espera con `vkWaitForFences` y recién
-entonces verifica el patrón y sus vecinos. Por último resetea el fence y
-comprueba que vuelva a `VK_NOT_READY`. El fence es local al proceso y solo
-se señala cuando termina el relleno síncrono del ABI 2; no hay semáforos ni
-fences exportables.
+La app ejecuta 16 iteraciones con dos command buffers y un semáforo binario.
+Verifica el buffer completo antes de enviar, después del productor y después
+del consumidor. Cambia un centinela tras el reset para detectar si se ejecuta
+la grabación anterior. Cada envío se comprueba con un `VkFence` que se vuelve
+a usar tras resetearlo. El backend sigue siendo síncrono: solo acepta una
+espera binaria ya señalada y no implementa timelines ni objetos exportables.
+La sonda sin sudo verifica el orden, el consumo del semáforo y que una
+espera insatisfecha o un fallo no señalen el fence.
 
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`

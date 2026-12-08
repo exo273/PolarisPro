@@ -222,13 +222,10 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 - **Proposed tools:** SwiftUI installation/diagnostics/recovery app, basic denoising, adaptive studio denoising and local GPU eye-contact correction. These are neither implemented nor benchmarked.
 
 ### Phase 6 — RADV on macOS
-- Darwin x86_64 RADV + ACO (`-march=ivybridge`), winsys over `IOUserClient`, `emulate_rt`, sparse.
-- **Status (2026-12-08):**
-  1. ✅ RADV builds for Darwin x86_64: Mesa `dba445e` + a 16-line patch, `scripts/build-mesa.sh`, 3 min from scratch.
-  2. [`IOUserClient` ABI 2](../../kext/user-client/ABI.md): contexts, timelines and CPU fill submission. Built; testing with the loaded extension is pending.
-  3. ⏳ `polaris-drm`: the 39 `libdrm`/`libdrm_amdgpu` symbols RADV uses (15 `amdgpu_*`, 13 `drmSyncobj*`, 11 `drm*`) plus the `DRM_AMDGPU_*` ioctls (INFO, GEM, VA, CTX, CS, WAIT_CS) over the `IOUserClient`.
-  4. ⏳ Software backend first: `vulkaninfo` lists the RX 580 (Polaris10) with no real GPU.
-- **Criterion:** `vulkaninfo` shows the RX 580 with `VK_KHR_ray_query`, `descriptorBuffer`, `sparseBinding`; compute, copy, descriptor-buffer and ray-query dEQP-VK tests pass.
+
+- **Validated baseline:** RADV builds and loads on Darwin x86_64. ABI 2 and `fill-app` passed live with CPU fills, exact readback and `VkFence`. The opt-in test device identifies as a CPU.
+- **Software milestone: transfers and synchronization.** Multiple fills and command buffers, reset and reuse, a binary semaphore and a fence. The local probe checks ordering, consumption and rejection of unsatisfied dependencies. Completion requires one [`fill-app`](../../mesa/README.md#aplicación-vulkan-de-relleno) run with the kext loaded: 16 iterations with exact readback and untouched sentinels.
+- **Out of scope for this milestone:** system loader, Vulkan timeline semaphores, `vkCmdCopyBuffer` and acceleration. The actual RX 580 first requires DMA isolation and safe recovery on macOS. Only then evaluate compute, sparse and ray query with dEQP-VK before advertising those capabilities.
 
 ### Phase 7 — Real plugin through Metal 3
 1. Render, compute, blit, IOSurface, translator.

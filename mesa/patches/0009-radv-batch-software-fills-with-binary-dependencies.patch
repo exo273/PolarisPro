@@ -1,0 +1,318 @@
+From b5b20c856d2783995140caa8c5a4a504d61fbc97 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 23:55:27 -0300
+Subject: [PATCH] radv: batch software fills with binary dependencies
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 203 ++++++++++++++++++++++-----
+ 1 file changed, 165 insertions(+), 38 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index 7a8b803..2d3ca35 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -203,12 +203,17 @@ polaris_radv_submit_contract_probe(void)
+    return 0;
+ }
+ 
+-struct polaris_fill_command {
+-   struct radv_cmd_buffer base;
++enum { POLARIS_MAX_FILLS = 64, POLARIS_MAX_COMMANDS = 8 };
++struct polaris_fill {
+    struct radeon_winsys_bo *bo;
+    uint64_t offset, bytes;
+    uint32_t value;
+ };
++struct polaris_fill_command {
++   struct radv_cmd_buffer base;
++   unsigned count;
++   struct polaris_fill fills[POLARIS_MAX_FILLS];
++};
+ 
+ struct polaris_fill_queue {
+    struct vk_queue base;
+@@ -221,16 +226,14 @@ polaris_record_fill(struct radv_cmd_buffer *base, struct radv_buffer *buffer,
+                     uint64_t offset, uint64_t bytes, uint32_t value)
+ {
+    struct polaris_fill_command *cmd = (struct polaris_fill_command *)base;
+-   if (cmd->bo || !buffer->bo || offset >= buffer->vk.size)
++   if (base->vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING ||
++       cmd->count == POLARIS_MAX_FILLS || !buffer->bo || offset >= buffer->vk.size)
+       goto unsupported;
+    if (bytes == VK_WHOLE_SIZE)
+       bytes = (buffer->vk.size - offset) & ~3ull;
+    if (!bytes || (offset | bytes) % 4 || bytes > buffer->vk.size - offset)
+       goto unsupported;
+-   cmd->bo = buffer->bo;
+-   cmd->offset = offset;
+-   cmd->bytes = bytes;
+-   cmd->value = value;
++   cmd->fills[cmd->count++] = (struct polaris_fill){ buffer->bo, offset, bytes, value };
+    return;
+ unsupported:
+    base->vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -288,7 +291,7 @@ polaris_fence_wait_many(struct vk_device *device, uint32_t count, const struct v
+ static const struct vk_sync_type polaris_fence_type = {
+    .size = sizeof(struct polaris_fence_sync),
+    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
+-               VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_ANY,
++               VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_ANY | VK_SYNC_FEATURE_GPU_WAIT,
+    .init = polaris_fence_init,
+    .finish = polaris_fence_finish,
+    .signal = polaris_fence_signal,
+@@ -301,21 +304,42 @@ static VkResult
+ polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
+ {
+    struct polaris_fill_queue *queue = (struct polaris_fill_queue *)base;
+-   if (submit->command_buffer_count != 1 || submit->wait_count || submit->signal_count > 1 ||
++   struct vk_device *device = base->base.device;
++   if (!submit->command_buffer_count || submit->command_buffer_count > POLARIS_MAX_COMMANDS ||
++       submit->wait_count > 1 || submit->signal_count > 2 ||
+        submit->buffer_bind_count || submit->image_bind_count || submit->image_opaque_bind_count ||
+        submit->is_protected)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   struct radv_cmd_buffer *radv_cmd = container_of(submit->command_buffers[0], struct radv_cmd_buffer, vk);
+-   if (radv_cmd->polaris_record_fill != polaris_record_fill)
+-      return VK_ERROR_FEATURE_NOT_PRESENT;
+-   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd;
+-   if (!cmd->bo || radv_cmd->vk.record_result != VK_SUCCESS)
+-      return VK_ERROR_FEATURE_NOT_PRESENT;
+-   if (submit->signal_count && submit->signals[0].sync->type != &polaris_fence_type)
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct radv_cmd_buffer *radv_cmd = container_of(submit->command_buffers[i], struct radv_cmd_buffer, vk);
++      if (radv_cmd->polaris_record_fill != polaris_record_fill || radv_cmd->vk.record_result != VK_SUCCESS)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++   for (unsigned i = 0; i < submit->signal_count; i++) {
++      if (submit->signals[i].sync->type != &polaris_fence_type)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++   struct vk_sync *wait = submit->wait_count ? submit->waits[0].sync : NULL;
++   if (wait && (wait->type != &polaris_fence_type ||
++                vk_sync_wait(device, wait, 0, VK_SYNC_WAIT_COMPLETE, 0) != VK_SUCCESS))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   if (queue->fill(queue->ctx, cmd->bo, cmd->offset, cmd->bytes, cmd->value))
+-      return VK_ERROR_DEVICE_LOST;
+-   return submit->signal_count ? vk_sync_signal(base->base.device, submit->signals[0].sync, 0) : VK_SUCCESS;
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct polaris_fill_command *cmd = (struct polaris_fill_command *)submit->command_buffers[i];
++      for (unsigned j = 0; j < cmd->count; j++) {
++         const struct polaris_fill *fill = &cmd->fills[j];
++         if (queue->fill(queue->ctx, fill->bo, fill->offset, fill->bytes, fill->value))
++            return VK_ERROR_DEVICE_LOST;
++      }
++   }
++   if (wait) {
++      VkResult r = vk_sync_reset(device, wait);
++      if (r != VK_SUCCESS) return r;
++   }
++   for (unsigned i = 0; i < submit->signal_count; i++) {
++      VkResult r = vk_sync_signal(device, submit->signals[i].sync, 0);
++      if (r != VK_SUCCESS) return r;
++   }
++   return VK_SUCCESS;
+ }
+ 
+ /* Exercise Mesa's Vulkan entry points privately; no physical device is exposed. */
+@@ -415,7 +439,8 @@ struct polaris_app_device {
+ };
+ struct polaris_app_pool {
+    struct vk_command_pool vk;
+-   struct polaris_fill_command *cmd;
++   struct polaris_fill_command *cmds[POLARIS_MAX_COMMANDS];
++   unsigned count;
+ };
+ #define APP_DEVICE(h) container_of(vk_device_from_handle(h), struct polaris_app_device, vk)
+ #define APP_POOL(h) container_of(vk_command_pool_from_handle(h), struct polaris_app_pool, vk)
+@@ -530,10 +555,11 @@ app_unmap(VkDevice h, VkDeviceMemory memory)
+ static VkResult VKAPI_CALL
+ app_pool_create(VkDevice h, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *alloc, VkCommandPool *out)
+ {
+-   if (alloc || info->pNext || info->flags || info->queueFamilyIndex) return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (alloc || info->pNext || (info->flags & ~VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) || info->queueFamilyIndex) return VK_ERROR_FEATURE_NOT_PRESENT;
+    struct polaris_app_pool *pool = calloc(1, sizeof(*pool));
+    if (!pool) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vk_object_base_init(&APP_DEVICE(h)->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
++   pool->vk.flags = info->flags;
+    *out = vk_command_pool_to_handle(&pool->vk);
+    return VK_SUCCESS;
+ }
+@@ -543,7 +569,10 @@ app_pool_destroy(VkDevice h, VkCommandPool handle, const VkAllocationCallbacks *
+ {
+    if (!handle) return;
+    struct polaris_app_pool *pool = APP_POOL(handle);
+-   if (pool->cmd) { vk_object_base_finish(&pool->cmd->base.vk.base); free(pool->cmd); }
++   for (unsigned i = 0; i < pool->count; i++) {
++      vk_object_base_finish(&pool->cmds[i]->base.vk.base);
++      free(pool->cmds[i]);
++   }
+    vk_object_base_finish(&pool->vk.base);
+    free(pool);
+ }
+@@ -552,16 +581,29 @@ static VkResult VKAPI_CALL
+ app_commands(VkDevice h, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out)
+ {
+    struct polaris_app_pool *pool = APP_POOL(info->commandPool);
+-   if (info->pNext || info->commandBufferCount != 1 || info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || pool->cmd)
++   if (info->pNext || info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       info->commandBufferCount > POLARIS_MAX_COMMANDS - pool->count)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   pool->cmd = calloc(1, sizeof(*pool->cmd));
+-   if (!pool->cmd) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   struct radv_cmd_buffer *cmd = &pool->cmd->base;
+-   vk_object_base_init(&APP_DEVICE(h)->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+-   cmd->vk.pool = &pool->vk;
+-   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
+-   cmd->polaris_record_fill = polaris_record_fill;
+-   *out = radv_cmd_buffer_to_handle(cmd);
++   unsigned start = pool->count;
++   for (unsigned i = 0; i < info->commandBufferCount; i++) {
++      struct polaris_fill_command *fill = calloc(1, sizeof(*fill));
++      if (!fill) {
++         while (pool->count > start) {
++            struct polaris_fill_command *prev = pool->cmds[--pool->count];
++            vk_object_base_finish(&prev->base.vk.base);
++            free(prev);
++         }
++         for (unsigned j = 0; j < info->commandBufferCount; j++) out[j] = VK_NULL_HANDLE;
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      pool->cmds[pool->count++] = fill;
++      struct radv_cmd_buffer *cmd = &fill->base;
++      vk_object_base_init(&APP_DEVICE(h)->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
++      cmd->vk.pool = &pool->vk;
++      cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
++      cmd->polaris_record_fill = polaris_record_fill;
++      out[i] = radv_cmd_buffer_to_handle(cmd);
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -584,16 +626,43 @@ app_end(VkCommandBuffer h)
+    return cmd->vk.record_result;
+ }
+ 
++static VkResult VKAPI_CALL
++app_reset(VkCommandBuffer h, VkCommandBufferResetFlags flags)
++{
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd_buffer_from_handle(h);
++   if (flags || !(cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) ||
++       cmd->base.vk.state == MESA_VK_COMMAND_BUFFER_STATE_PENDING)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   cmd->count = 0;
++   cmd->base.vk.record_result = VK_SUCCESS;
++   cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
++   return VK_SUCCESS;
++}
++
++static VkResult VKAPI_CALL
++app_create_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
++                     const VkAllocationCallbacks *alloc, VkSemaphore *out)
++{
++   if (info->pNext || info->flags)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   return vk_common_CreateSemaphore(device, info, alloc, out);
++}
++
+ static VkResult VKAPI_CALL
+ app_submit(VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+ {
+-   if (count != 1 || submits->pNext || submits->waitSemaphoreCount ||
+-       submits->signalSemaphoreCount || submits->commandBufferCount != 1)
++   if (count != 1 || submits->pNext || submits->waitSemaphoreCount > 1 ||
++       submits->signalSemaphoreCount > 1 || !submits->commandBufferCount ||
++       submits->commandBufferCount > POLARIS_MAX_COMMANDS)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(submits->pCommandBuffers[0]);
+-   if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE) return VK_ERROR_FEATURE_NOT_PRESENT;
++   for (unsigned i = 0; i < submits->commandBufferCount; i++) {
++      struct radv_cmd_buffer *cmd = radv_cmd_buffer_from_handle(submits->pCommandBuffers[i]);
++      if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
+    VkResult r = vk_common_QueueSubmit(q, count, submits, fence);
+-   if (r == VK_SUCCESS) cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
++   for (unsigned i = 0; i < submits->commandBufferCount; i++)
++      radv_cmd_buffer_from_handle(submits->pCommandBuffers[i])->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+    return r;
+ }
+ 
+@@ -633,7 +702,8 @@ app_create(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAl
+       .QueueSubmit = app_submit, .QueueSubmit2 = vk_common_QueueSubmit2, .QueueWaitIdle = app_wait,
+       .CreateFence = vk_common_CreateFence, .DestroyFence = vk_common_DestroyFence,
+       .GetFenceStatus = vk_common_GetFenceStatus, .WaitForFences = vk_common_WaitForFences,
+-      .ResetFences = vk_common_ResetFences,
++      .ResetFences = vk_common_ResetFences, .ResetCommandBuffer = app_reset,
++      .CreateSemaphore = app_create_semaphore, .DestroySemaphore = vk_common_DestroySemaphore,
+    };
+    r = vk_queue_init(&d->queue.base, &d->vk, info->pQueueCreateInfos, 0);
+    if (r != VK_SUCCESS) {
+@@ -708,7 +778,64 @@ polaris_radv_fence_contract_probe(void)
+           ? 0 : -EIO;
+ }
+ 
+-/* Private diagnostic: no VkPhysicalDevice owns this partial winsys yet. */
++static int
++polaris_batch_fill(struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo *bo,
++                   uint64_t offset, uint64_t bytes, uint32_t value)
++{
++   unsigned *calls = (unsigned *)ctx;
++   if (offset != *calls * 4 || bytes != 4 || value != *calls + 1)
++      return -EIO;
++   ++*calls;
++   return 0;
++}
++
++PUBLIC int polaris_radv_batch_contract_probe(void);
++PUBLIC int
++polaris_radv_batch_contract_probe(void)
++{
++   unsigned calls = 0;
++   struct vk_device dev = {0};
++   struct polaris_fill_queue queue = { .ctx = (void *)&calls, .fill = polaris_batch_fill };
++   queue.base.base.device = &dev;
++   struct radeon_winsys_bo bo = { .size = 16 };
++   struct radv_buffer buffer = { .bo = &bo, .vk.size = 16 };
++   struct polaris_fill_command *cmds = calloc(2, sizeof(*cmds));
++   if (!cmds) return -ENOMEM;
++   for (unsigned i = 0; i < 2; i++) {
++      cmds[i].base.polaris_record_fill = polaris_record_fill;
++      cmds[i].base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
++   }
++   polaris_record_fill(&cmds[0].base, &buffer, 0, 4, 1);
++   polaris_record_fill(&cmds[0].base, &buffer, 4, 4, 2);
++   polaris_record_fill(&cmds[1].base, &buffer, 8, 4, 3);
++   struct vk_command_buffer *buffers[] = { &cmds[0].base.vk, &cmds[1].base.vk };
++   struct polaris_fence_sync dependency = { .base.type = &polaris_fence_type },
++                             fence = { .base.type = &polaris_fence_type };
++   atomic_init(&dependency.signaled, false);
++   atomic_init(&fence.signaled, false);
++   struct vk_sync_wait wait = { .sync = &dependency.base };
++   struct vk_sync_signal signal = { .sync = &fence.base };
++   struct vk_queue_submit submit = { .command_buffer_count = 2, .command_buffers = buffers,
++                                     .wait_count = 1, .waits = &wait, .signal_count = 1, .signals = &signal };
++   int rc = -EIO;
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_ERROR_FEATURE_NOT_PRESENT ||
++       calls || atomic_load(&fence.signaled)) goto done;
++   atomic_store(&dependency.signaled, true);
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_SUCCESS || calls != 3 ||
++       atomic_load(&dependency.signaled) || !atomic_load(&fence.signaled)) goto done;
++   atomic_store(&fence.signaled, false);
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_ERROR_FEATURE_NOT_PRESENT ||
++       calls != 3 || atomic_load(&fence.signaled)) goto done;
++   atomic_store(&dependency.signaled, true);
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_ERROR_DEVICE_LOST ||
++       calls != 3 || atomic_load(&fence.signaled)) goto done;
++   rc = 0;
++done:
++   free(cmds);
++   return rc;
++}
++
++/* Existing private diagnostic, independent of the app device. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+ PUBLIC int
+-- 
+2.50.1 (Apple Git-155)
+
