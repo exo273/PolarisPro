@@ -1,0 +1,50 @@
+From 2d033d555054c676ceadede142292e854a45e45c Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Mon, 7 Dec 2026 22:38:37 -0300
+Subject: [PATCH] radv: discover PolarisProUC on Darwin without exposing a GPU
+
+---
+ src/amd/vulkan/radv_instance.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index f5a9aad..911883d 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -323,6 +323,21 @@ radv_instance_finish_rdp(struct radv_instance *instance)
+ #endif
+ }
+ 
++#ifdef __APPLE__
++extern int polaris_drm_service_present(void);
++
++static VkResult
++radv_enumerate_polaris_iokit(struct vk_instance *vk)
++{
++   struct radv_instance *instance = (struct radv_instance *)vk;
++   const bool present = polaris_drm_service_present() != 0;
++   if (RADV_DEBUG(instance, STARTUP))
++      fprintf(stderr, "radv: PolarisProUC %s; no hardware device exposed\n", present ? "present" : "absent");
++   /* Discovery is not a winsys: the backend cannot execute Vulkan work yet. */
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+                     VkInstance *pInstance)
+@@ -397,7 +412,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+          fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
+    }
+ 
++#ifdef __APPLE__
++   instance->vk.physical_devices.enumerate = radv_enumerate_polaris_iokit;
++#else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+-- 
+2.50.1 (Apple Git-155)
+

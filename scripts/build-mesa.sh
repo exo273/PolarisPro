@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Fase 6: compila RADV (libvulkan_radeon.dylib) para Darwin x86_64.
 #
-# Mesa y libdrm se fijan por commit. De libdrm solo se usan los headers
-# (libdrm no compila en Darwin); libdrm_amdgpu lo aportará polaris-drm.
-# Mientras tanto se enlaza contra un stub vacío: el .dylib resultante compila
-# y carga, pero no encuentra ninguna GPU.
+# Mesa y los headers de libdrm se fijan por commit. RADV se enlaza con
+# polaris-drm y un shim que rechaza las operaciones DRM no implementadas.
 set -euo pipefail
 
 MESA_COMMIT=dba445e0f6bb2e3c8b271dbe20f0bb782d1b920c
@@ -41,21 +39,26 @@ command -v glslangValidator >/dev/null || { echo "falta glslangValidator: brew i
 [ -x "$venv/bin/meson" ] || { python3 -m venv "$venv" && "$venv/bin/pip" install -q meson ninja mako pyyaml packaging; }
 export PATH="$venv/bin:$PATH"
 
-# libdrm: headers + stub y .pc para que meson encuentre libdrm y libdrm_amdgpu.
+# Headers y metadatos de libdrm para Mesa; las bibliotecas son locales.
 drm="$work/drm-headers"
 rm -rf "$drm"
 mkdir -p "$drm/include/libdrm" "$drm/lib/pkgconfig"
 cp "$work/libdrm"/xf86drm.h "$work/libdrm"/xf86drmMode.h "$drm/include/"
 cp "$work/libdrm"/include/drm/*.h "$work/libdrm"/amdgpu/amdgpu.h "$drm/include/libdrm/"
-echo 'void polaris_drm_stub(void) {}' > "$drm/stub.c"
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --manifest-path "$repo/Cargo.toml" --locked -p polaris-drm --release --target-dir "$work/rust"
+cp "$work/rust/release/libpolaris_drm.dylib" "$drm/lib/"
+install_name_tool -id "$drm/lib/libpolaris_drm.dylib" "$drm/lib/libpolaris_drm.dylib"
+codesign --force --sign - "$drm/lib/libpolaris_drm.dylib"
+cc -Wall -Werror -dynamiclib -I "$drm/include" -I "$drm/include/libdrm" \
+  "$repo/mesa/drm-unavailable.c" -o "$drm/lib/libdrm.dylib" -install_name "$drm/lib/libdrm.dylib"
 for n in drm drm_amdgpu; do
-  cc -dynamiclib -o "$drm/lib/lib$n.dylib" "$drm/stub.c" -install_name "$drm/lib/lib$n.dylib"
   cat > "$drm/lib/pkgconfig/lib$n.pc" <<EOF
 prefix=$drm
 Name: lib$n
 Description: headers de libdrm $LIBDRM_COMMIT (stub para Darwin)
 Version: $LIBDRM_VERSION
-Libs: -L\${prefix}/lib -l$n
+Libs: -L\${prefix}/lib -ldrm -lpolaris_drm
 Cflags: -I\${prefix}/include -I\${prefix}/include/libdrm
 EOF
 done
@@ -72,5 +75,9 @@ ninja -C "$build" src/amd/vulkan/libvulkan_radeon.dylib >"$work/ninja-radv.log" 
 
 lib="$build/src/amd/vulkan/libvulkan_radeon.dylib"
 echo "OK: $lib"
-echo "símbolos de libdrm que aún no resuelve nadie:"
-nm -u "$lib" | grep -E '^_(amdgpu_|drm[A-Z])' | sed 's/^_/  /' | sort -u
+if nm -m -u "$lib" | awk '/dynamically looked up/ && !/weak external/ {print; failed=1} END {exit !failed}'; then
+  echo 'RADV aún tiene símbolos obligatorios sin resolver' >&2
+  exit 1
+fi
+cc -Wall -Werror -I "$work/mesa/include" "$repo/mesa/radv-probe.c" -o "$build/radv-probe"
+RADV_DEBUG=startup "$build/radv-probe" "$lib"
