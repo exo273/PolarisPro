@@ -39,6 +39,9 @@ version = "0.1.0"
 [[package]]
 name = "polaris-pro-core"
 version = "0.1.0"
+dependencies = [
+ "polaris-pm4",
+]
 
 [[package]]
 name = "polaris-regs"

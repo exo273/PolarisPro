@@ -9,3 +9,6 @@ publish = false
 
 [lib]
 crate-type = ["rlib"]
+
+[dependencies]
+polaris-pm4 = { path = "../polaris-pm4" }
