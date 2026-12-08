@@ -1661,25 +1661,29 @@ fn kcq_stage(
                     let _ = writeln!(runlist_log.borrow_mut(), "U runlist unmap: {unmap:?}");
                     Ok(())
                 };
-            let mut reset_queue =
-                |card: &mut dyn Card, bell: &mut dyn compute::DoorbellBar, _sh: [u32; 4]| {
-                    let reset = compute::kiq_reset_queues(
-                        card,
-                        Some(bell),
-                        &compute_layout,
-                        ucode_status,
-                        request.process.pasid,
-                        &mut |s| paso(s),
-                    );
-                    let _ = writeln!(runlist_log.borrow_mut(), "ZK reset_queues: {reset:?}");
-                    match reset {
-                        Ok(_) => Ok(kcq::ResetOutcome::Discarded),
-                        Err(compute::Error::PreemptionFailed(doorbell)) => {
-                            Ok(kcq::ResetOutcome::Abandoned(doorbell))
-                        }
-                        Err(e) => Err(format!("{e:?}")),
+            let mut reset_queue = |card: &mut dyn Card,
+                                   bell: &mut dyn compute::DoorbellBar,
+                                   target: compute::ResetTarget| {
+                let reset = compute::kiq_reset_queues(
+                    card,
+                    Some(bell),
+                    &compute_layout,
+                    ucode_status,
+                    target,
+                    &mut |s| paso(s),
+                );
+                let _ = writeln!(
+                    runlist_log.borrow_mut(),
+                    "ZK reset_queues {target:?}: {reset:?}"
+                );
+                match reset {
+                    Ok(_) => Ok(kcq::ResetOutcome::Discarded),
+                    Err(compute::Error::PreemptionFailed(doorbell)) => {
+                        Ok(kcq::ResetOutcome::Abandoned(doorbell))
                     }
-                };
+                    Err(e) => Err(format!("{e:?}")),
+                }
+            };
             let report = kcq::probe_kcq(
                 card,
                 Some(&mut bell),
@@ -1780,19 +1784,25 @@ fn kcq_stage(
             Ok(report) => {
                 let _ = writeln!(text, "ZK: {report:?}");
                 let h = report.hang.expect("ZK siempre informa el cuelgue");
-                if let Some(doorbell) = h.abandoned {
-                    summary.push(format!(
-                        "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; el MEC abandonó reset_queues (queue_doorbell_id0 {doorbell:#x}) en {} us; puerta cerrada)",
-                        report.proof, h.reset_us
-                    ));
-                    save(text, summary);
-                    return;
-                }
+                let steps = format!(
+                    "ranura {:?}, sigue tras PASID/doorbell/dequeue {:?}, {} us",
+                    h.slot.map(|q| format!("MEC1/pipe0/q{q}")),
+                    h.still_active,
+                    h.reset_us
+                );
+                let outcome = match (h.removed_by, h.abandoned) {
+                    (Some(by), _) => format!(
+                        "sacada por {by:?} ({steps}); puerta abierta {} ms sin avance",
+                        kcq::OPEN_GATE_US / 1000
+                    ),
+                    (None, Some(doorbell)) => format!(
+                        "el MEC abandonó reset_queues (queue_doorbell_id0 {doorbell:#x}; {steps}); puerta cerrada"
+                    ),
+                    (None, None) => format!("la ranura no se vació ({steps}); puerta cerrada"),
+                };
                 summary.push(format!(
-                    "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; reset_queues {} us; puerta abierta {} ms sin avance)",
-                    report.proof,
-                    h.reset_us,
-                    kcq::OPEN_GATE_US / 1000
+                    "{KCQ_PENDING} marca {:#x}; colgada sin marca posterior ni fence; {outcome})",
+                    report.proof
                 ));
             }
             Err(e) => {

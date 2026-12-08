@@ -145,16 +145,30 @@ enum Submission<'a> {
         ib: GttBuffer<'a>,
     },
     Unmap,
-    /// UNMAP_QUEUES con action=reset_queues por PASID (`reset_queues_cpsch`).
-    Reset {
-        pasid: u32,
-    },
+    /// UNMAP_QUEUES con action=reset_queues.
+    Reset(ResetTarget),
+}
+
+/// A qué colas apunta un `reset_queues`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetTarget {
+    /// Las del proceso (`reset_queues_cpsch` de KFD).
+    Pasid(u32),
+    /// La cola con este índice de doorbell (`gfx_v8_0_kcq_disable`).
+    Doorbell(u32),
+}
+
+fn emit_reset(s: &mut Stream, target: ResetTarget) -> Result<(), polaris_pm4::Full> {
+    match target {
+        ResetTarget::Pasid(pasid) => runlist::reset_queues(s, pasid),
+        ResetTarget::Doorbell(index) => runlist::reset_queue_doorbell(s, index),
+    }
 }
 
 impl Submission<'_> {
     /// UNMAP y reset terminan igual: fence QUERY_STATUS + check de preemption.
     fn removes_queues(&self) -> bool {
-        matches!(self, Submission::Unmap | Submission::Reset { .. })
+        matches!(self, Submission::Unmap | Submission::Reset(_))
     }
 }
 /// Dwords publicados por J y por UNMAP. MAP añade una frontera propia y usa 64.
@@ -240,12 +254,12 @@ pub fn kiq_reset_queues(
     bar: Option<&mut dyn DoorbellBar>,
     l: &ComputeLayout,
     ucode_status: u32,
-    pasid: u32,
+    target: ResetTarget,
     step: &mut dyn FnMut(&str),
 ) -> Result<Probe, Error> {
-    // Validar antes de tocar la KIQ: el paquete no admite PASID 0 ni > 16 bits.
-    runlist::reset_queues(&mut Stream::new(&mut [0u32; 6]), pasid).map_err(|_| Error::Layout)?;
-    kiq_submit(c, bar, l, ucode_status, Submission::Reset { pasid }, step)
+    // Validar antes de tocar la KIQ: PASID 1..=0xffff, doorbell de 21 bits.
+    emit_reset(&mut Stream::new(&mut [0u32; 6]), target).map_err(|_| Error::Layout)?;
+    kiq_submit(c, bar, l, ucode_status, Submission::Reset(target), step)
 }
 
 fn kiq_submit(
@@ -432,9 +446,9 @@ fn kiq_submit(
             runlist::unmap_queues(&mut stream).expect("caben");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
-        Submission::Reset { pasid } => {
-            step(&format!("KIQ: UNMAP_QUEUES reset_queues del PASID {pasid}"));
-            runlist::reset_queues(&mut stream, pasid).expect("PASID prevalidado");
+        Submission::Reset(target) => {
+            step(&format!("KIQ: UNMAP_QUEUES reset_queues {target:?}"));
+            emit_reset(&mut stream, target).expect("destino prevalidado");
             runlist::query_status(&mut stream, l.mc(l.kiq_wb + 8), RUNLIST_DONE).expect("caben");
         }
     }
@@ -519,7 +533,7 @@ fn kiq_submit(
             Submission::Probe => {
                 query_status == PROOF || release == RELEASE_SEQ || scratch1 == SCRATCH1_PROOF
             }
-            Submission::Map { .. } | Submission::Unmap | Submission::Reset { .. } => {
+            Submission::Map { .. } | Submission::Unmap | Submission::Reset(_) => {
                 query_status == RUNLIST_DONE && release == RELEASE_SEQ
             }
         };

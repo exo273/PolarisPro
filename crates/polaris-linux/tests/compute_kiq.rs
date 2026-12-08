@@ -967,8 +967,9 @@ fn reset_queues_sends_kfd_reset_by_pasid_and_checks_preemption() {
         ..Fake::default()
     };
     let mut bell = Bell(f.bells.clone());
+    let target = compute::ResetTarget::Pasid(1);
     let report =
-        compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, 1, &mut |_| {}).unwrap();
+        compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, target, &mut |_| {}).unwrap();
     assert_eq!(report.fence, compute::RUNLIST_DONE);
     assert_eq!(f.vram[&l.kiq_ring], polaris_pm4::gfx::packet3(0xa3, 4));
     assert_eq!(f.vram[&(l.kiq_ring + 4)], 0x11, "reset_queues + por PASID");
@@ -990,7 +991,8 @@ fn reset_queues_abandoned_by_mec_is_an_error() {
         ..Fake::default()
     };
     let mut bell = Bell(f.bells.clone());
-    let result = compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, 1, &mut |_| {});
+    let target = compute::ResetTarget::Pasid(1);
+    let result = compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, target, &mut |_| {});
     assert_eq!(result, Err(Error::PreemptionFailed(4)));
 }
 
@@ -1002,9 +1004,13 @@ fn reset_queues_rejects_invalid_pasid_before_any_write() {
         ..Fake::default()
     };
     let mut bell = Bell(f.bells.clone());
-    for pasid in [0, 1 << 16] {
+    for target in [
+        compute::ResetTarget::Pasid(0),
+        compute::ResetTarget::Pasid(1 << 16),
+        compute::ResetTarget::Doorbell(1 << 21),
+    ] {
         let result =
-            compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, pasid, &mut |_| {});
+            compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, target, &mut |_| {});
         assert_eq!(result, Err(Error::Layout));
     }
     assert!(f.writes.is_empty());
@@ -1016,4 +1022,24 @@ fn preemption_check_reads_vi_mqd_queue_doorbell_id0() {
     // vi_structs.h: queue_doorbell_id0 es el dword 240 de vi_mqd. El valor
     // previo 0x1b8 era gds_cs_ctxsw_cnt2 y nunca podía ver un desalojo fallido.
     assert_eq!(compute::MQD_QUEUE_DOORBELL_ID0, 240 * 4);
+}
+
+#[test]
+fn reset_queue_by_doorbell_matches_gfx_v8_0_kcq_disable() {
+    let l = layout();
+    let mut f = Fake {
+        execute: true,
+        runlist_result: true,
+        release_result: true,
+        ..Fake::default()
+    };
+    let mut bell = Bell(f.bells.clone());
+    let target = compute::ResetTarget::Doorbell(4);
+    compute::kiq_reset_queues(&mut f, Some(&mut bell), &l, 0x5fe, target, &mut |_| {}).unwrap();
+    assert_eq!(
+        f.vram[&(l.kiq_ring + 4)],
+        0x2000_0001,
+        "reset_queues, num_queues=1"
+    );
+    assert_eq!(f.vram[&(l.kiq_ring + 8)], 4 << 2, "doorbell_offset0");
 }
