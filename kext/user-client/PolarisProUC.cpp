@@ -49,7 +49,8 @@ static IOReturn toIOReturn(uint32_t s) {
     }
 }
 
-enum { kMaxBos = 32, kSelectorBoCreate = 1, kSelectorBoFree = 2, kSelectorFill = 6 };
+enum { kMaxBos = 32, kSelectorBoCreate = 1, kSelectorBoFree = 2,
+       kSelectorFill = 6, kSelectorSubmitFill = 15 };
 
 class PolarisProUC final : public IOService {
     OSDeclareDefaultStructors(PolarisProUC)
@@ -213,7 +214,8 @@ IOReturn PolarisProUCClient::externalMethod(uint32_t selector, IOExternalMethodA
             bos_[slot]->release();
             bos_[slot] = nullptr;
         }
-    } else if (ret == kIOReturnSuccess && selector == kSelectorFill) {
+    } else if (ret == kIOReturnSuccess &&
+               (selector == kSelectorFill || selector == kSelectorSubmitFill)) {
         ret = runFill();
     }
     IOLockUnlock(lock_);

@@ -16,7 +16,8 @@
 use crate::buffer::{BufferPool, Error as PoolError, Handle};
 use crate::vm::{pte_value, Access, Backing, Vm, VmError, Write, PAGE, PD_BYTES, PT_ENTRIES};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
+const MAX_OBJECTS: usize = 32;
 /// `INFO.backend`: 0 = software (sin GPU).
 pub const BACKEND_SOFTWARE: u64 = 0;
 
@@ -58,6 +59,14 @@ pub enum Selector {
     Fill = 6,
     /// [fence] → [completado]
     FenceWait = 7,
+    CtxCreate = 8,
+    CtxDestroy = 9,
+    SyncCreate = 10,
+    SyncDestroy = 11,
+    SyncQuery = 12,
+    SyncSignal = 13,
+    SyncPoll = 14,
+    SubmitFill = 15,
 }
 
 impl Selector {
@@ -71,6 +80,14 @@ impl Selector {
             5 => Self::VmQuery,
             6 => Self::Fill,
             7 => Self::FenceWait,
+            8 => Self::CtxCreate,
+            9 => Self::CtxDestroy,
+            10 => Self::SyncCreate,
+            11 => Self::SyncDestroy,
+            12 => Self::SyncQuery,
+            13 => Self::SyncSignal,
+            14 => Self::SyncPoll,
+            15 => Self::SubmitFill,
             _ => return None,
         })
     }
@@ -85,7 +102,11 @@ impl Selector {
             Self::VmUnmap => (2, 1),
             Self::VmQuery => (1, 2),
             Self::Fill => (4, 1),
-            Self::FenceWait => (1, 1),
+            Self::FenceWait | Self::SyncCreate | Self::SyncQuery => (1, 1),
+            Self::CtxCreate => (0, 1),
+            Self::CtxDestroy | Self::SyncDestroy => (1, 0),
+            Self::SyncSignal | Self::SyncPoll => (2, 0),
+            Self::SubmitFill => (9, 1),
         }
     }
 }
@@ -141,7 +162,20 @@ pub struct FillCommand {
     pub seq: u64,
 }
 
-/// Estado de un cliente (un proceso que abrió el servicio).
+#[derive(Clone, Copy, Default)]
+struct Timeline {
+    id: u64,
+    point: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Completion {
+    ctx: u64,
+    signal: u64,
+    point: u64,
+}
+
+/// Estado de una conexión al servicio.
 pub struct Client {
     pool: BufferPool<MAX_BOS>,
     mappings: [Mapping; MAX_MAPPINGS],
@@ -149,6 +183,10 @@ pub struct Client {
     next_seq: u64,
     done_seq: u64,
     pending: Option<Pending>,
+    contexts: [u64; MAX_OBJECTS],
+    timelines: [Timeline; MAX_OBJECTS],
+    next_object: u64,
+    completion: Option<Completion>,
     /// Relleno aceptado en la última llamada `Fill`, a la espera del kext.
     pub fill: Option<FillCommand>,
 }
@@ -170,6 +208,10 @@ impl Client {
             next_seq: 1,
             done_seq: 0,
             pending: None,
+            contexts: [0; MAX_OBJECTS],
+            timelines: [Timeline::default(); MAX_OBJECTS],
+            next_object: 1,
+            completion: None,
             fill: None,
         }
     }
@@ -233,11 +275,127 @@ impl Client {
             Selector::VmQuery => self.vm_query(input[0], output),
             Selector::Fill => self.fill(input, output),
             Selector::FenceWait => self.fence_wait(input[0], output),
+            Selector::CtxCreate => self.ctx_create(output),
+            Selector::CtxDestroy => self.ctx_destroy(input[0]),
+            Selector::SyncCreate => self.sync_create(input[0], output),
+            Selector::SyncDestroy => self.sync_destroy(input[0]),
+            Selector::SyncQuery => self.sync_query(input[0], output),
+            Selector::SyncSignal => self.sync_signal(input[0], input[1]),
+            Selector::SyncPoll => self.sync_poll(input[0], input[1]),
+            Selector::SubmitFill => self.submit_fill(input, output),
         };
         match r {
             Ok(()) => Status::Ok,
             Err(s) => s,
         }
+    }
+
+    fn new_object_id(&mut self) -> Result<u64, Status> {
+        let id = self.next_object;
+        self.next_object = id.checked_add(1).ok_or(Status::NoSpace)?;
+        Ok(id)
+    }
+
+    fn ctx_create(&mut self, out: &mut [u64]) -> Result<(), Status> {
+        let slot = self
+            .contexts
+            .iter()
+            .position(|&id| id == 0)
+            .ok_or(Status::NoSpace)?;
+        let id = self.new_object_id()?;
+        self.contexts[slot] = id;
+        out[0] = id;
+        Ok(())
+    }
+
+    fn context(&self, id: u64) -> Result<usize, Status> {
+        self.contexts
+            .iter()
+            .position(|&x| id != 0 && x == id)
+            .ok_or(Status::BadHandle)
+    }
+
+    fn ctx_destroy(&mut self, id: u64) -> Result<(), Status> {
+        let slot = self.context(id)?;
+        if self.completion.is_some_and(|c| c.ctx == id) {
+            return Err(Status::Busy);
+        }
+        self.contexts[slot] = 0;
+        Ok(())
+    }
+
+    fn sync_create(&mut self, point: u64, out: &mut [u64]) -> Result<(), Status> {
+        let slot = self
+            .timelines
+            .iter()
+            .position(|t| t.id == 0)
+            .ok_or(Status::NoSpace)?;
+        let id = self.new_object_id()?;
+        self.timelines[slot] = Timeline { id, point };
+        out[0] = id;
+        Ok(())
+    }
+
+    fn timeline(&self, id: u64) -> Result<usize, Status> {
+        self.timelines
+            .iter()
+            .position(|t| id != 0 && t.id == id)
+            .ok_or(Status::BadHandle)
+    }
+
+    fn sync_destroy(&mut self, id: u64) -> Result<(), Status> {
+        let slot = self.timeline(id)?;
+        if self.completion.is_some_and(|c| c.signal == id) {
+            return Err(Status::Busy);
+        }
+        self.timelines[slot] = Timeline::default();
+        Ok(())
+    }
+
+    fn sync_query(&self, id: u64, out: &mut [u64]) -> Result<(), Status> {
+        out[0] = self.timelines[self.timeline(id)?].point;
+        Ok(())
+    }
+
+    fn sync_signal(&mut self, id: u64, point: u64) -> Result<(), Status> {
+        let slot = self.timeline(id)?;
+        if self.completion.is_some_and(|c| c.signal == id) {
+            return Err(Status::Busy);
+        }
+        if point < self.timelines[slot].point {
+            return Err(Status::BadArgument);
+        }
+        self.timelines[slot].point = point;
+        Ok(())
+    }
+
+    fn sync_poll(&self, id: u64, point: u64) -> Result<(), Status> {
+        if self.timelines[self.timeline(id)?].point < point {
+            return Err(Status::NotReady);
+        }
+        Ok(())
+    }
+
+    fn submit_fill(&mut self, input: &[u64], out: &mut [u64]) -> Result<(), Status> {
+        let [ctx, _, _, _, _, wait, wait_point, signal, point] = *input else {
+            return Err(Status::BadArgument);
+        };
+        self.context(ctx)?;
+        if wait != 0 {
+            self.sync_poll(wait, wait_point)?;
+        } else if wait_point != 0 {
+            return Err(Status::BadArgument);
+        }
+        if signal != 0 {
+            if point <= self.timelines[self.timeline(signal)?].point {
+                return Err(Status::BadArgument);
+            }
+        } else if point != 0 {
+            return Err(Status::BadArgument);
+        }
+        self.fill(&input[1..5], out)?;
+        self.completion = Some(Completion { ctx, signal, point });
+        Ok(())
     }
 
     fn bo_create(&mut self, bytes: u64, out: &mut [u64]) -> Result<(), Status> {
@@ -401,9 +559,10 @@ impl Client {
         {
             return Err(Status::BadArgument);
         }
-        self.pool.retain(h).map_err(|_| Status::BadHandle)?;
         let seq = self.next_seq;
-        self.next_seq += 1;
+        let next = seq.checked_add(1).ok_or(Status::NoSpace)?;
+        self.pool.retain(h).map_err(|_| Status::BadHandle)?;
+        self.next_seq = next;
         self.pending = Some(Pending { seq, handle: h });
         self.fill = Some(FillCommand {
             slot: h.slot as u8,
@@ -423,6 +582,11 @@ impl Client {
                 let _ = self.pool.release(p.handle);
                 self.pending = None;
                 self.fill = None;
+                if let Some(c) = self.completion.take() {
+                    if let Ok(slot) = self.timeline(c.signal) {
+                        self.timelines[slot].point = c.point;
+                    }
+                }
                 self.done_seq = seq;
                 Status::Ok
             }
@@ -472,7 +636,7 @@ mod tests {
         let mut c = Client::new();
         let mut out = [0; 6];
         assert_eq!(c.call(0, &[], &mut out), Status::Ok);
-        assert_eq!(out, [1, 0, VA_START, 16 << 20, GTT_BYTES, MAX_BO_BYTES]);
+        assert_eq!(out, [2, 0, VA_START, 16 << 20, GTT_BYTES, MAX_BO_BYTES]);
     }
 
     #[test]
