@@ -11,4 +11,5 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
+polaris-firmware = { path = "../polaris-firmware" }
 polaris-pm4 = { path = "../polaris-pm4" }

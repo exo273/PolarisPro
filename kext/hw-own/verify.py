@@ -5,11 +5,15 @@
 
 - Solo la RX 580 (0x67df1002) y en las cinco categorías donde Apple la toma, con un
   puntaje mayor que el de Apple (65050/65051).
-- No importa nada que mapee BAR, escriba en PCI o habilite DMA.
-- Exige el boot-arg `polarispro_own`.
+- Nunca escribe en la configuración PCI ni habilita bus master o DMA desde el kext.
+- MMIO solo en la prueba SDMA1: BAR5 completo y una subventana de BAR0 con
+  combinación de escritura; el mapeo vive solo dentro de `runSelftest`.
+- La prueba exige root, el boot-arg y las cinco categorías en marcha.
+- Rust del núcleo enlazado, sin SIMD ni red zone.
 """
 import pathlib
 import plistlib
+import re
 import subprocess
 import sys
 
@@ -17,12 +21,8 @@ CATEGORIES = {"IOFramebuffer", "ATIFramebuffer", "AMDSupport", "AMDRadeonX4000HW
               "IOAccelerator"}
 APPLE_MAX_SCORE = 65051
 FORBIDDEN = ("configWrite", "setBusMaster", "setMemoryEnable", "setIOEnable", "IODMACommand",
-             "prepare", "ioWrite", "mapDeviceMemory", "getDeviceMemory", "IOMemoryMap")
-# Las entradas de la vtable de IOService aparecen en `nm -u` de cualquier subclase; lo que
-# cuenta son las llamadas directas del código y la fuente.
-ALLOWED_CALLS = {"_IOLog", "_PE_parse_boot_argn", "IOPCIDevice20extendedConfigRead32",
-                 "OSMetaClass", "OSObject", "IOService", "safeMetaCast", "cxx_global_var_init",
-                 "PolarisProOwn"}
+             "ioWrite", "IOBufferMemoryDescriptor", "kIOMapInhibitCache")
+RUST = ["_polaris_own_sdma1_selftest", "_polaris_own_window"]
 
 
 def check(binary: pathlib.Path, manifest: pathlib.Path) -> int:
@@ -35,22 +35,42 @@ def check(binary: pathlib.Path, manifest: pathlib.Path) -> int:
                           "IOMatchCategory", "IOProbeScore"}, p
     header = subprocess.check_output(["otool", "-hv", str(binary)], text=True)
     assert "X86_64" in header and "KEXTBUNDLE" in header, header
+
+    symbols = subprocess.check_output(["nm", "-m", str(binary)], text=True)
+    for s in RUST:
+        assert re.search(rf"\(__TEXT,__text\) external {re.escape(s)}$", symbols, re.M), s
     undef = subprocess.check_output(["nm", "-u", str(binary)], text=True).split()
-    text = subprocess.check_output(["otool", "-tvV", str(binary)], text=True)
-    calls = {line.split()[-1] for line in text.splitlines()
-             if "\tcall" in line and "*" not in line and not line.rstrip().endswith(")")}
-    bad = [c for c in calls if any(f in c for f in FORBIDDEN)
-           or not any(a in c for a in ALLOWED_CALLS)]
-    assert not bad, f"llamadas fuera de la lista: {bad}"
+    bad = [s for s in undef if any(f in s for f in FORBIDDEN)]
+    assert not bad, f"importa operaciones prohibidas: {bad}"
+    for s in undef:
+        assert not s.startswith("__RN") and not s.startswith("__ZN4core"), f"Rust sin resolver: {s}"
     assert any("PE_parse_boot_argn" in s for s in undef), "falta la llave de boot-arg"
+    assert "_kauth_cred_issuser" in undef, "la prueba debe exigir root"
+
+    dis = subprocess.check_output(["otool", "-tV", str(binary)], text=True)
+    simd = re.findall(r"^.*\b(?:xmm|ymm|zmm)\d+\b.*$", dis, re.M)
+    assert not simd, "SIMD en el kext:\n" + "\n".join(simd[:5])
+    red = re.findall(r"^.*-0x[0-9a-f]+\(%rsp\).*$", dis, re.M)
+    assert not red, "accesos bajo %rsp:\n" + "\n".join(red[:5])
+
     source = (pathlib.Path(__file__).parent / "PolarisProOwn.cpp").read_text()
-    assert '"polarispro_own"' in source and "own != 1" in source
+    code = "\n".join(l for l in source.splitlines() if not l.lstrip().startswith("//"))
+    assert '"polarispro_own"' in code and "own != 1" in code
     for f in FORBIDDEN:
-        assert f not in source, f
+        assert f not in code, f
+    # Mapeos solo dentro de runSelftest y liberados al final.
+    body = code[code.index("IOReturn PolarisProOwn::runSelftest"):]
+    rest = code[:code.index("IOReturn PolarisProOwn::runSelftest")]
+    assert "mapDeviceMemory" not in rest and "->map(" not in rest
+    assert "kIOMapWriteCombineCache" in body and "withSubRange" in body
+    assert "gStarted != kCategories" in body
+    for r in ("win->release()", "sub->release()", "regs->release()"):
+        assert r in body, r
+    assert "kauth_cred_issuser(kauth_cred_get())" in code
     return len(undef)
 
 
 if __name__ == "__main__":
     n = check(pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]))
-    print(f"OK: PolarisProOwn: RX 580 en {len(CATEGORIES)} categorías de Apple, "
-          f"sin MMIO, PCI ni DMA ({n} símbolos del kernel)")
+    print(f"OK: PolarisProOwn: RX 580 en {len(CATEGORIES)} categorías de Apple; MMIO solo en "
+          f"la prueba SDMA1 (root), sin escrituras PCI ni DMA del host ({n} símbolos)")

@@ -4,6 +4,7 @@
 
 pub mod buffer;
 pub mod sdma1;
+pub mod sdma1_ffi;
 pub mod uapi;
 pub mod vm;
 

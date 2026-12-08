@@ -137,6 +137,12 @@ pub struct Admission {
 }
 
 impl Admission {
+    pub const fn new() -> Self {
+        Self {
+            taken: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn take(&self) -> bool {
         !self.taken.swap(true, core::sync::atomic::Ordering::AcqRel)
     }
@@ -158,8 +164,10 @@ pub unsafe trait HardwareClaim: Regs + Window {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
 pub enum EngineError {
-    OwnershipRequired,
+    /// Discriminantes desde 1: la interfaz C usa 0 para "sin error".
+    OwnershipRequired = 1,
     ReservationRequired,
     /// BAR0 no empieza en la base de la VRAM (`HDP_NONSURFACE_BASE`).
     Bar0NotAtVram,
@@ -196,6 +204,17 @@ fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
 /// Descarta conflictos visibles sin escribir registros. No reserva VRAM ni
 /// demuestra propiedad exclusiva de SDMA1; el adaptador debe garantizar ambas.
 pub fn check(r: &dyn Regs, bar0_bytes: u64) -> Result<Topology, EngineError> {
+    check_with_console(r, bar0_bytes, None)
+}
+
+/// Como [`check`], y además rechaza la ventana si la consola de arranque de XNU
+/// (`PE_state.video`, en el BAR0) queda a menos de [`SCANOUT_GUARD`]. `console` es
+/// `(inicio MC, bytes)` ya traducido desde la dirección física.
+pub fn check_with_console(
+    r: &dyn Regs,
+    bar0_bytes: u64,
+    console: Option<(u64, u64)>,
+) -> Result<Topology, EngineError> {
     let fb_mc = u64::from(r.read(reg::MC_VM_FB_LOCATION) & 0xffff) << 24;
     let vram_bytes = u64::from(r.read(reg::CONFIG_MEMSIZE)) << 20;
     if r.read(reg::HDP_NONSURFACE_BASE) != (fb_mc >> 8) as u32 {
@@ -226,6 +245,9 @@ pub fn check(r: &dyn Regs, bar0_bytes: u64) -> Result<Topology, EngineError> {
                 return Err(EngineError::NearScanout);
             }
         }
+    }
+    if console.is_some_and(|(c, len)| overlaps(c, len.max(1), lo, guard)) {
+        return Err(EngineError::NearScanout);
     }
     if r.read(reg::GFX_RB_CNTL) & 1 != 0 {
         return Err(EngineError::InUse);
@@ -538,6 +560,86 @@ impl<'a> Engine<'a> {
             r.read(reg::F32_CNTL),
         ]
     }
+}
+
+/// Prueba de humo del motor en el kernel: arranca SDMA1, rellena un rango del pool
+/// rodeado de centinelas escritos por la CPU, comprueba datos y centinelas, y deja
+/// SDMA1 detenido pase lo que pase.
+pub const SELFTEST_OFFSET: u64 = 0x1000;
+pub const SELFTEST_BYTES: u64 = 0x1000;
+pub const SELFTEST_VALUE: u32 = 0x504f_4c41; // "POLA"
+pub const SELFTEST_SENTINEL: u32 = 0x5a5a_a5a5;
+const SELFTEST_TIMEOUT_US: u32 = 200_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum SelftestStage {
+    Start = 1,
+    Fill = 2,
+    Verify = 3,
+    Done = 4,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelftestReport {
+    /// Última etapa alcanzada (`Done` si todo pasó).
+    pub stage: SelftestStage,
+    pub error: Option<EngineError>,
+    pub waited_us: u32,
+    /// Primer y último dword del rango tras el relleno.
+    pub seen: u32,
+    pub seen_last: u32,
+    /// Centinelas intactos (0..=2).
+    pub sentinels_ok: u32,
+    /// STATUS_REG, RPTR, CONTEXT_STATUS y F32_CNTL antes de detener el motor.
+    pub status: [u32; 4],
+}
+
+pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -> SelftestReport {
+    let w = e.device;
+    let base = POOL_OFFSET + SELFTEST_OFFSET;
+    let mut rep = SelftestReport {
+        stage: SelftestStage::Start,
+        error: None,
+        waited_us: 0,
+        seen: 0,
+        seen_last: 0,
+        sentinels_ok: 0,
+        status: [0; 4],
+    };
+    if let Err(err) = e.start(ucode, version) {
+        rep.error = Some(err);
+        e.stop();
+        return rep;
+    }
+    w.write32(base - 4, SELFTEST_SENTINEL);
+    w.write32(base + SELFTEST_BYTES, SELFTEST_SENTINEL);
+    for i in 0..SELFTEST_BYTES / 4 {
+        w.write32(base + 4 * i, !SELFTEST_VALUE);
+    }
+    w.store_fence();
+    rep.stage = SelftestStage::Fill;
+    let dst = e.pool_mc(SELFTEST_OFFSET);
+    match e.fill(d, dst, SELFTEST_VALUE, SELFTEST_BYTES, SELFTEST_TIMEOUT_US) {
+        Ok(us) => rep.waited_us = us,
+        Err(err) => {
+            rep.error = Some(err);
+            e.stop();
+            return rep;
+        }
+    }
+    rep.stage = SelftestStage::Verify;
+    rep.status = Engine::status(w);
+    e.stop();
+    rep.seen = w.read32(base);
+    rep.seen_last = w.read32(base + SELFTEST_BYTES - 4);
+    let all = (0..SELFTEST_BYTES / 4).all(|i| w.read32(base + 4 * i) == SELFTEST_VALUE);
+    rep.sentinels_ok = u32::from(w.read32(base - 4) == SELFTEST_SENTINEL)
+        + u32::from(w.read32(base + SELFTEST_BYTES) == SELFTEST_SENTINEL);
+    if all && rep.sentinels_ok == 2 && e.rejected == 0 {
+        rep.stage = SelftestStage::Done;
+    }
+    rep
 }
 
 #[cfg(test)]
@@ -888,5 +990,55 @@ mod tests {
         assert_eq!(g.writes.borrow().len(), writes);
         assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
         assert_eq!(g.reg(reg::GFX_RB_CNTL) & 1, 0);
+    }
+
+    #[test]
+    fn boot_console_near_the_window_is_rejected() {
+        let g = Gpu::new();
+        let console = FB + WINDOW_OFFSET + WINDOW_BYTES + 8;
+        assert_eq!(
+            check_with_console(&g, 256 << 20, Some((console, 4))),
+            Err(EngineError::NearScanout)
+        );
+        // Una consola 4K de 33 MB que empieza en 0 y llega cerca de la ventana.
+        assert_eq!(
+            check_with_console(&g, 256 << 20, Some((FB, WINDOW_OFFSET - (16 << 20)))),
+            Err(EngineError::NearScanout)
+        );
+        assert!(check_with_console(&g, 256 << 20, Some((FB, 3840 * 2160 * 4))).is_ok());
+        assert!(check_with_console(&g, 256 << 20, None).is_ok());
+    }
+
+    #[test]
+    fn selftest_fills_verifies_sentinels_and_halts() {
+        let g = Gpu::new();
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(r.stage, SelftestStage::Done, "{r:?}");
+        assert_eq!(r.seen, SELFTEST_VALUE);
+        assert_eq!(r.sentinels_ok, 2);
+        assert!(!e.running());
+        assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
+        // El rango se rellenó entero y los centinelas siguen intactos.
+        let dst = e.pool_mc(SELFTEST_OFFSET);
+        assert_eq!(g.mc(dst + SELFTEST_BYTES - 4), SELFTEST_VALUE);
+        assert_eq!(g.mc(dst - 4), SELFTEST_SENTINEL);
+        assert_eq!(g.mc(dst + SELFTEST_BYTES), SELFTEST_SENTINEL);
+    }
+
+    #[test]
+    fn selftest_reports_where_it_failed() {
+        let g = Gpu::new();
+        g.hang.set(true);
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(r.stage, SelftestStage::Fill);
+        assert_eq!(r.error, Some(EngineError::Timeout));
+        assert!(!e.running());
+        let g = Gpu::new();
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = selftest(&mut e, &NoDelay, &[1, 2, 3], 0x3a);
+        assert_eq!(r.stage, SelftestStage::Start);
+        assert_eq!(r.error, Some(EngineError::BadFirmware));
     }
 }
