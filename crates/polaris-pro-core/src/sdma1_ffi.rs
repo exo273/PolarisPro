@@ -54,6 +54,8 @@ pub struct PolarisOwnReport {
     pub mismatch_reg: u32,
     pub mismatch_seen: u32,
     pub mismatch_expected: u32,
+    pub sample: [u32; 5],
+    pub fills_verified: u32,
 }
 
 /// Ventana que debe mapear el kext (desplazamiento y tamaño en BAR0).
@@ -265,6 +267,8 @@ fn run(dev: &PolarisOwnDevice, fw: &[u8], dry_run: bool) -> PolarisOwnReport {
     rep.seen_last = r.seen_last;
     rep.sentinels_ok = r.sentinels_ok;
     rep.status = r.status;
+    rep.sample = r.sample;
+    rep.fills_verified = r.fills_verified;
     rep
 }
 
@@ -411,7 +415,9 @@ mod tests {
             unsafe { polaris_own_sdma1_selftest(&dev, fw.as_ptr(), fw.len(), &mut rep, false) },
             EngineError::Timeout as u32
         );
-        assert_eq!(rep.stage, SelftestStage::Fill as u32);
+        assert_eq!(rep.stage, SelftestStage::Control as u32);
+        assert_eq!(rep.sample[4], 64);
+        assert_eq!(rep.fills_verified, 0);
         assert_eq!(rep.ucode_version, 0x3a);
         assert_eq!(rep.window_mc, 0xf4_0000_0000 + WINDOW_OFFSET);
         assert_eq!(hw.regs.borrow()[&sdma1::reg::F32_CNTL] & 1, 1);

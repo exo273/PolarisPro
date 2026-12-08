@@ -7,7 +7,7 @@ extern "C" kern_return_t PolarisProOwnModuleStart(kmod_info_t *, void *) { retur
 extern "C" kern_return_t PolarisProOwnModuleStop(kmod_info_t *, void *) { return KERN_SUCCESS; }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(cl.polarispro.hwown, "0.2.0", PolarisProOwnModuleStart, PolarisProOwnModuleStop)
+KMOD_EXPLICIT_DECL(cl.polarispro.hwown, "0.3.0", PolarisProOwnModuleStart, PolarisProOwnModuleStop)
 kmod_start_func_t *_realmain = PolarisProOwnModuleStart;
 kmod_stop_func_t *_antimain = PolarisProOwnModuleStop;
 }
