@@ -21,6 +21,10 @@ class HwProbe(unittest.TestCase):
         self.assertIn('PE_parse_boot_argn("polarispro_hw"', source)
         self.assertIn("const volatile uint32_t *mmio", source)
         self.assertNotRegex(source, r"mmio\s*\[[^]]*\]\s*=[^=]")
+        # Escritura solo por Mmio::write (lista blanca), nivel 2 y root.
+        self.assertEqual(source.count("base_[reg] = value"), 1)
+        self.assertIn("level_ != 2", source)
+        self.assertIn("kauth_cred_issuser(kauth_cred_get())", source)
         self.assertEqual(set(re.findall(r"pci->(\w+)", source)),
                          {"configRead32", "mapDeviceMemoryWithRegister"})
         for forbidden in ("configWrite", "setBusMaster", "setMemoryEnable", "IODMACommand"):
@@ -28,7 +32,9 @@ class HwProbe(unittest.TestCase):
 
     def test_register_list_stays_inside_the_first_256_kib(self):
         source = (PROBE / "PolarisProHW.cpp").read_text()
-        offsets = [int(x, 16) for x in re.findall(r'\{"\w+",\s*(0x[0-9a-f]+)\}', source)]
+        block = source[source.index("constexpr Reg kRegs[]"):]
+        block = block[:block.index("};")]
+        offsets = [int(x, 16) for x in re.findall(r'\{"\w+",\s*(0x[0-9a-f]+)\}', block)]
         self.assertEqual(len(offsets), 39)
         self.assertEqual(len(set(offsets)), len(offsets))
         self.assertTrue(all(o * 4 < 0x40000 for o in offsets))
@@ -45,3 +51,21 @@ class HwProbeNoPorts(unittest.TestCase):
         for name in names:
             self.assertNotIn("UCODE", name)
             self.assertFalse(name.startswith("CP_HQD"), name)
+
+
+class Sdma1Step(unittest.TestCase):
+    def test_sdma1_restores_state_and_avoids_scanout(self):
+        source = (PROBE / "PolarisProHW.cpp").read_text()
+        body = source[source.index("IOReturn PolarisProHW::runSdma1Test"):]
+        self.assertIn("kGrphEnable", body)              # no tocar superficies de pantalla
+        self.assertIn("HDP_NONSURFACE_BASE", body)      # BAR0 = base de la VRAM
+        self.assertIn("saved[i] = vram[i]", body)       # se guarda la ventana
+        self.assertIn("vram[i] = saved[i]", body)       # y se restaura
+        self.assertLess(body.index("vram[i] = saved[i]"), body.index("return passed"))
+        self.assertEqual(body.count("halt();"), 2)      # antes y después
+        self.assertIn("crc32(fw + 32", body)            # firmware íntegro
+        self.assertNotIn("SDMA0", body.replace("SDMA0_", ""))
+
+    def test_firmware_is_not_committed(self):
+        self.assertFalse((PROBE / "sdma1_fw.h").exists())
+        self.assertIn("target/firmware/amdgpu/polaris10_sdma1.bin", (PROBE / "build.sh").read_text())

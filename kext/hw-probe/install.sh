@@ -9,6 +9,7 @@
 #   sudo kext/hw-probe/install.sh install    # copia, encola y rehace la aux; reiniciar
 #   sudo kext/hw-probe/install.sh check      # tras reiniciar: servicio, registros y log
 #   sudo kext/hw-probe/install.sh uninstall  # quita la kext; reiniciar
+#   sudo kext/hw-probe/install.sh sdma1 1|2  # paso 3 (requiere polarispro_hw=2)
 #
 # Recuperación: arrancar sin `polarispro_hw=1` (el probe falla y no mapea nada) o
 # en modo seguro (-x), que no carga la colección auxiliar.
@@ -21,7 +22,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 mode="${1:-install}"
-src="${2:-$PWD/target/hw-probe/PolarisProHW.kext}"
+src="$PWD/target/hw-probe/PolarisProHW.kext"
 id="cl.polarispro.hwprobe"
 dest="/Library/Extensions/PolarisProHW.kext"
 aux="/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
@@ -73,6 +74,18 @@ check)
   perl -e 'alarm shift; exec @ARGV' 30 log show --last 15m --style compact \
     --predicate 'process == "kernel" AND eventMessage CONTAINS "PolarisProHW"' 2>/dev/null |
     grep PolarisProHW || echo "(sin líneas o tardó demasiado)"
+  ;;
+sdma1)
+  sync
+  "$PWD/target/hw-probe/sdma1-test" "${2:-1}"
+  rc=$?
+  sync
+  echo "== estado tras la prueba =="
+  ioreg -r -c PolarisProHW -d 1 -w0 | grep -E 'SDMA1_STATUS_REG|SDMA1_F32_CNTL'
+  perl -e 'alarm shift; exec @ARGV' 30 log show --last 2m --style compact \
+    --predicate 'process == "kernel" AND eventMessage CONTAINS "PolarisProHW: SDMA1"' 2>/dev/null |
+    grep PolarisProHW || true
+  exit "$rc"
   ;;
 uninstall)
   rm -rf "$dest"

@@ -16,6 +16,10 @@ import sys
 
 FORBIDDEN = ("configWrite", "setBusMaster", "setMemoryEnable", "setIOEnable",
              "IODMACommand", "prepare", "ioWrite")
+# Únicos registros que el paso 3 puede escribir: apertura del MC, HDP y SDMA1.
+WRITABLE = {0x080d, 0x080e, 0x080f, 0x0bcc, 0x1520, 0x3600, 0x3601, 0x3603, 0x3604, 0x3605,
+            0x3606, 0x3609, 0x3612, 0x3680, 0x3681, 0x3682, 0x3683, 0x3684, 0x3685, 0x3686,
+            0x3687, 0x3688, 0x3689, 0x368a, 0x368b, 0x368c, 0x3692, 0x370a, 0x378a}
 
 
 def check(binary: pathlib.Path, manifest: pathlib.Path) -> None:
@@ -34,13 +38,22 @@ def check(binary: pathlib.Path, manifest: pathlib.Path) -> None:
 
     source = (pathlib.Path(__file__).parent / "PolarisProHW.cpp").read_text()
     assert "const volatile uint32_t *mmio" in source
+    # Las escrituras de registros solo pasan por Mmio::write, que valida kWritable.
+    assert source.count("base_[reg] = value") == 1
+    enum = dict((n, int(v, 16)) for n, v in re.findall(r"(\w+) = (0x[0-9a-f]+),", source))
+    block = source[source.index("constexpr uint32_t kWritable[]"):]
+    block = block[:block.index("};")]
+    names = re.findall(r"\b([A-Z][A-Z0-9_]+)\b", block)
+    assert {enum[n] for n in names} == WRITABLE, sorted(hex(enum[n]) for n in names)
+    assert 'PE_parse_boot_argn("polarispro_hw"' in source and "level_ != 2" in source
+    assert "kauth_cred_issuser" in source, "el paso 3 debe exigir root"
     # Los métodos virtuales de IOPCIDevice no aparecen como importaciones: revisar la fuente.
     assert "mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5)" in source, "no mapea BAR5"
     calls = set(re.findall(r"pci->(\w+)", source))
     assert calls <= {"configRead32", "mapDeviceMemoryWithRegister"}, f"llamadas PCI no permitidas: {calls}"
     assert not re.search(r"mmio\s*\[[^]]*\]\s*=[^=]", source), "escritura MMIO en la fuente"
-    print(f"OK: {binary.name}: solo 0x67df1002 en categoría propia, BAR5 de solo lectura, "
-          f"sin escrituras PCI ni DMA ({len(undef)} símbolos del kernel)")
+    print(f"OK: {binary.name}: solo 0x67df1002 en categoría propia, sin escrituras PCI ni DMA, "
+          f"escrituras MMIO limitadas a {len(WRITABLE)} registros ({len(undef)} símbolos del kernel)")
 
 
 if __name__ == "__main__":
