@@ -58,7 +58,8 @@ int main(int argc, char **argv) {
     printf("%s: 0x%08x\n", preflight ? "CheckSDMA1Preflight" : "RunSDMA1Selftest", kr);
     const char *keys[] = {"SDMA1Result", "SDMA1Stage", "SDMA1Error", "SDMA1Seen", "SDMA1SeenLast",
                           "SDMA1SentinelsOk", "SDMA1WaitedUs", "SDMA1Status", "SDMA1RbRptr",
-                          "SDMA1ContextStatus", "SDMA1F32Cntl", "SDMA1UcodeVersion",
+                          "SDMA1SignalSeen", "SDMA1SignalExpected", "SDMA1RptrWriteback",
+                          "SDMA1WptrExpected", "SDMA1FillsVerified", "SDMA1ContextStatus", "SDMA1F32Cntl", "SDMA1UcodeVersion",
                           "SDMA1MismatchReg", "SDMA1MismatchSeen", "SDMA1MismatchExpected", "SDMA1WindowMC", "SDMA1ConsoleMC", "SDMA1ConsoleBytes"};
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) show(svc, keys[i]);
     IOObjectRelease(svc);

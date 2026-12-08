@@ -292,6 +292,7 @@ pub struct Engine<'a> {
     /// Próxima posición de escritura en el anillo (dwords).
     wptr: u32,
     seq: u32,
+    sample: [u32; 5], // espera, señal observada/esperada, RPTR observado/esperado
     /// Escrituras de registro rechazadas por la lista blanca (debe quedar en 0).
     pub rejected: u32,
 }
@@ -327,6 +328,7 @@ impl<'a> Engine<'a> {
             started: false,
             wptr: 0,
             seq: 0,
+            sample: [0; 5],
             rejected: 0,
         })
     }
@@ -463,6 +465,19 @@ impl<'a> Engine<'a> {
         bytes: u64,
         timeout_us: u32,
     ) -> Result<u32, EngineError> {
+        self.submit(d, dst, value, bytes, timeout_us, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &mut self,
+        d: &dyn Delay,
+        dst: u64,
+        value: u32,
+        bytes: u64,
+        timeout_us: u32,
+        control: bool,
+    ) -> Result<u32, EngineError> {
         if !self.running {
             return Err(EngineError::Stopped);
         }
@@ -481,23 +496,30 @@ impl<'a> Engine<'a> {
         let seq = self.seq.wrapping_add(1).max(1);
         let len = {
             let mut s = Stream::new(&mut buf);
-            let mut done = 0u64;
-            while done < bytes {
-                let n = (bytes - done).min(u64::from(sdma::FILL_MAX_BYTES)) as u32;
-                sdma::constant_fill(&mut s, dst + done, value, n)
-                    .map_err(|_| EngineError::BadArgument)?;
-                done += u64::from(n);
+            if control {
+                if bytes != 4 {
+                    return Err(EngineError::BadArgument);
+                }
+                sdma::write_linear(&mut s, dst, &[value]).map_err(|_| EngineError::BadArgument)?;
+            } else {
+                let mut done = 0u64;
+                while done < bytes {
+                    let n = (bytes - done).min(u64::from(sdma::FILL_MAX_BYTES)) as u32;
+                    sdma::constant_fill(&mut s, dst + done, value, n)
+                        .map_err(|_| EngineError::BadArgument)?;
+                    done += u64::from(n);
+                }
+                let f = self.topo.window_mc + WB_FENCE;
+                // Linux c343a27ed908: NOP previo a FENCE para evitar cuelgues de SDMA 3.x.
+                s.emit(&[
+                    sdma::RING_NOP,
+                    sdma::header(sdma::OP_FENCE, 0),
+                    f as u32,
+                    (f >> 32) as u32,
+                    seq,
+                ])
+                .map_err(|_| EngineError::BadArgument)?;
             }
-            let f = self.topo.window_mc + WB_FENCE;
-            // Linux c343a27ed908: NOP previo a FENCE para evitar cuelgues de SDMA 3.x.
-            s.emit(&[
-                sdma::RING_NOP,
-                sdma::header(sdma::OP_FENCE, 0),
-                f as u32,
-                (f >> 32) as u32,
-                seq,
-            ])
-            .map_err(|_| EngineError::BadArgument)?;
             s.len() as u32
         };
         let len = len.div_ceil(ALIGN_DW) * ALIGN_DW;
@@ -531,7 +553,14 @@ impl<'a> Engine<'a> {
         let mut waited = 0;
         loop {
             Self::invalidate_hdp(&g);
-            if w.read32(WB_FENCE) == seq && w.read32(WB_RPTR) == wptr * 4 {
+            let (signal, expected) = if control {
+                (w.read32(dst - self.topo.window_mc), value)
+            } else {
+                (w.read32(WB_FENCE), seq)
+            };
+            let rptr = w.read32(WB_RPTR);
+            self.sample = [waited, signal, expected, rptr, wptr * 4];
+            if signal == expected && rptr == wptr * 4 {
                 break;
             }
             if waited == timeout_us {
@@ -578,6 +607,7 @@ pub enum SelftestStage {
     Fill = 2,
     Verify = 3,
     Done = 4,
+    Control = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -593,6 +623,8 @@ pub struct SelftestReport {
     pub sentinels_ok: u32,
     /// STATUS_REG, RPTR, CONTEXT_STATUS y F32_CNTL antes de detener el motor.
     pub status: [u32; 4],
+    pub sample: [u32; 5],
+    pub fills_verified: u32,
 }
 
 pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -> SelftestReport {
@@ -606,6 +638,8 @@ pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -
         seen_last: 0,
         sentinels_ok: 0,
         status: [0; 4],
+        sample: [0; 5],
+        fills_verified: 0,
     };
     if let Err(err) = e.start(ucode, version) {
         rep.error = Some(err);
@@ -618,27 +652,49 @@ pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -
         w.write32(base + 4 * i, !SELFTEST_VALUE);
     }
     w.store_fence();
-    rep.stage = SelftestStage::Fill;
     let dst = e.pool_mc(SELFTEST_OFFSET);
-    match e.fill(d, dst, SELFTEST_VALUE, SELFTEST_BYTES, SELFTEST_TIMEOUT_US) {
-        Ok(us) => rep.waited_us = us,
-        Err(err) => {
-            rep.error = Some(err);
+    rep.stage = SelftestStage::Control;
+    if let Err(err) = e.submit(d, dst, SELFTEST_VALUE, 4, SELFTEST_TIMEOUT_US, true) {
+        rep.sample = e.sample;
+        rep.waited_us = e.sample[0];
+        rep.error = Some(err);
+        e.stop();
+        return rep;
+    }
+    // Cambiar el patrón entre envíos evita validar un relleno omitido.
+    for i in 0..65 {
+        let value = if i % 2 == 0 {
+            SELFTEST_VALUE
+        } else {
+            !SELFTEST_VALUE
+        };
+        rep.stage = SelftestStage::Fill;
+        let result = e.fill(d, dst, value, SELFTEST_BYTES, SELFTEST_TIMEOUT_US);
+        rep.sample = e.sample;
+        match result {
+            Ok(us) => rep.waited_us = us,
+            Err(err) => {
+                rep.error = Some(err);
+                rep.waited_us = e.sample[0];
+                e.stop();
+                return rep;
+            }
+        }
+        rep.stage = SelftestStage::Verify;
+        rep.seen = w.read32(base);
+        rep.seen_last = w.read32(base + SELFTEST_BYTES - 4);
+        let all = (0..SELFTEST_BYTES / 4).all(|i| w.read32(base + 4 * i) == value);
+        rep.sentinels_ok = u32::from(w.read32(base - 4) == SELFTEST_SENTINEL)
+            + u32::from(w.read32(base + SELFTEST_BYTES) == SELFTEST_SENTINEL);
+        if !all || rep.sentinels_ok != 2 || e.rejected != 0 {
             e.stop();
             return rep;
         }
+        rep.fills_verified += 1;
     }
-    rep.stage = SelftestStage::Verify;
     rep.status = Engine::status(w);
     e.stop();
-    rep.seen = w.read32(base);
-    rep.seen_last = w.read32(base + SELFTEST_BYTES - 4);
-    let all = (0..SELFTEST_BYTES / 4).all(|i| w.read32(base + 4 * i) == SELFTEST_VALUE);
-    rep.sentinels_ok = u32::from(w.read32(base - 4) == SELFTEST_SENTINEL)
-        + u32::from(w.read32(base + SELFTEST_BYTES) == SELFTEST_SENTINEL);
-    if all && rep.sentinels_ok == 2 && e.rejected == 0 {
-        rep.stage = SelftestStage::Done;
-    }
+    rep.stage = SelftestStage::Done;
     rep
 }
 
@@ -661,6 +717,7 @@ mod tests {
         admission: Admission,
         claim: TestClaim,
         skip_rptr_wb: Cell<bool>,
+        skip_fill: Cell<bool>,
     }
 
     impl Gpu {
@@ -674,6 +731,7 @@ mod tests {
                 admission: Default::default(),
                 claim: CLAIM,
                 skip_rptr_wb: Cell::new(false),
+                skip_fill: Cell::new(false),
             };
             let mut r = g.regs.borrow_mut();
             r.insert(reg::MC_VM_FB_LOCATION, 0xf5ff_f400);
@@ -711,6 +769,12 @@ mod tests {
                 let addr = u64::from(dw(rptr + 1)) | (u64::from(dw(rptr + 2)) << 32);
                 match h & 0xff {
                     0 => rptr += 1,
+                    2 => {
+                        assert_eq!(dw(rptr + 3), 1);
+                        let value = dw(rptr + 4);
+                        self.vram.borrow_mut().insert(addr - FB, value);
+                        rptr += 5;
+                    }
                     5 => {
                         assert_eq!(dw((rptr + size - 1) % size), 0, "NOP previo a FENCE");
                         let seq = dw(rptr + 3);
@@ -720,8 +784,10 @@ mod tests {
                     11 => {
                         assert_eq!(h >> 30, 2, "FILLSIZE en dwords");
                         let (v, n) = (dw(rptr + 3), dw(rptr + 4));
-                        for k in 0..u64::from(n / 4) {
-                            self.vram.borrow_mut().insert(addr - FB + 4 * k, v);
+                        if !self.skip_fill.get() {
+                            for k in 0..u64::from(n / 4) {
+                                self.vram.borrow_mut().insert(addr - FB + 4 * k, v);
+                            }
                         }
                         rptr += 5;
                     }
@@ -1017,6 +1083,8 @@ mod tests {
         assert_eq!(r.stage, SelftestStage::Done, "{r:?}");
         assert_eq!(r.seen, SELFTEST_VALUE);
         assert_eq!(r.sentinels_ok, 2);
+        assert_eq!(r.fills_verified, 65);
+        assert_eq!(r.sample[4], 128);
         assert!(!e.running());
         assert_eq!(g.reg(reg::F32_CNTL) & 1, 1);
         // El rango se rellenó entero y los centinelas siguen intactos.
@@ -1027,13 +1095,28 @@ mod tests {
     }
 
     #[test]
+    fn batch_stops_on_bad_data_even_with_a_completed_fence() {
+        let g = Gpu::new();
+        g.skip_fill.set(true);
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(r.stage, SelftestStage::Verify);
+        assert_eq!(r.fills_verified, 0);
+        assert_eq!(r.sample, [0, 2, 2, 128, 128]);
+        assert!(!e.running());
+    }
+
+    #[test]
     fn selftest_reports_where_it_failed() {
         let g = Gpu::new();
         g.hang.set(true);
         let mut e = Engine::attach(&g, 256 << 20).unwrap();
         let r = selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
-        assert_eq!(r.stage, SelftestStage::Fill);
+        assert_eq!(r.stage, SelftestStage::Control);
+        assert_eq!(r.fills_verified, 0);
+        assert_eq!(r.sample[4], 64);
         assert_eq!(r.error, Some(EngineError::Timeout));
+        assert_eq!(r.waited_us, SELFTEST_TIMEOUT_US);
         assert!(!e.running());
         let g = Gpu::new();
         let mut e = Engine::attach(&g, 256 << 20).unwrap();

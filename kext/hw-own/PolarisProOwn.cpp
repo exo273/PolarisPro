@@ -50,6 +50,7 @@ struct PolarisOwnReport {
     uint32_t ucode_version;
     uint64_t window_mc, console_mc;
     uint32_t mismatch_reg, mismatch_seen, mismatch_expected;
+    uint32_t sample[5], fills_verified;
 };
 uint32_t polaris_own_sdma1_selftest(const PolarisOwnDevice *, const uint8_t *, size_t,
                                     PolarisOwnReport *, bool dryRun);
@@ -216,10 +217,10 @@ IOReturn PolarisProOwn::runSelftest(bool dryRun) {
         PolarisOwnReport rep{};
         uint32_t err =
             polaris_own_sdma1_selftest(&dev, kPolarisSdma1Fw, sizeof(kPolarisSdma1Fw), &rep, dryRun);
-        static const char *const kStages[] = {"?", "arranque", "relleno", "verificación", "relleno confirmado", "preflight de solo lectura"};
+        static const char *const kStages[] = {"?", "arranque", "relleno", "verificación", "relleno confirmado", "preflight de solo lectura", "control WRITE_LINEAR"};
         char line[160];
         snprintf(line, sizeof(line), "%s: etapa %s, error %u", (rep.stage == 4 || rep.stage == 5) ? "OK" : "FALLA",
-                 kStages[rep.stage < 6 ? rep.stage : 0], err);
+                 kStages[rep.stage < 7 ? rep.stage : 0], err);
         publish("SDMA1Result", line);
         setProperty("SDMA1Stage", rep.stage, 32);
         setProperty("SDMA1Error", err, 32);
@@ -227,6 +228,11 @@ IOReturn PolarisProOwn::runSelftest(bool dryRun) {
         setProperty("SDMA1MismatchSeen", rep.mismatch_seen, 32);
         setProperty("SDMA1MismatchExpected", rep.mismatch_expected, 32);
         setProperty("SDMA1WaitedUs", rep.waited_us, 32);
+        setProperty("SDMA1SignalSeen", rep.sample[1], 32);
+        setProperty("SDMA1SignalExpected", rep.sample[2], 32);
+        setProperty("SDMA1RptrWriteback", rep.sample[3], 32);
+        setProperty("SDMA1WptrExpected", rep.sample[4], 32);
+        setProperty("SDMA1FillsVerified", rep.fills_verified, 32);
         setProperty("SDMA1Seen", rep.seen, 32);
         setProperty("SDMA1SeenLast", rep.seen_last, 32);
         setProperty("SDMA1SentinelsOk", rep.sentinels_ok, 32);

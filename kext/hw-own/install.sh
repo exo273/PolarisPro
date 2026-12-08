@@ -74,6 +74,35 @@ check)
     --predicate 'process == "kernel" AND (eventMessage CONTAINS "PolarisPro" OR eventMessage CONTAINS[c] "AMD")' 2>/dev/null |
     grep -vE 'PolarisProHW: [A-Z0-9_]+ \(' | tail -40 || echo "(sin líneas o tardó demasiado)"
   ;;
+batch)
+  kmutil showloaded 2>/dev/null | grep -E "cl\.polarispro\.hwown \(0\.3\.0\)" > /dev/null || {
+    echo "Se requiere PolarisProOwn 0.3.0 cargado: no se ejecuta el lote" >&2; exit 1;
+  }
+  args=" $(sysctl -n kern.bootargs) "
+  for flag in polarispro_own=1 polarispro_sdma1_write=1 polarispro_hw=1; do
+    [[ "$args" == *" $flag "* ]] || { echo "Falta $flag: no se ejecuta el lote" >&2; exit 1; }
+  done
+  base="$PWD/target/hw-own/diagnosticos"
+  mkdir -p "$base" || exit 1
+  umask 077
+  out=$(mktemp -d "$base/lote.XXXXXX") || exit 1
+  echo "Resultados: $out"
+  run_stage() {
+    local name=$1 rc=0
+    shift
+    printf 'EMPEZADA %s\n' "$name" >> "$out/etapas.txt"
+    sync
+    "$@" 2>&1 | tee "$out/$name.txt" || rc=$?
+    printf '%s %s (%s)\n' "$([ "$rc" -eq 0 ] && echo OK || echo FALLA)" "$name" "$rc" >> "$out/etapas.txt"
+    sync
+    return "$rc"
+  }
+  run_stage captura bash kext/hw-own/collect.sh "$out" || exit 1
+  run_stage preflight "$PWD/target/hw-own/own-sdma1" preflight || exit 1
+  run_stage sdma1 "$PWD/target/hw-own/own-sdma1" || exit 1
+  printf 'FIN\n' >> "$out/etapas.txt"
+  sync
+  ;;
 preflight)
   exec "$PWD/target/hw-own/own-sdma1" preflight
   ;;
@@ -93,7 +122,7 @@ uninstall)
   rebuild_aux && echo ">> Quitada; reinicia para que salga de la aux."
   ;;
 *)
-  echo "Uso: $0 install | check | sdma1 | uninstall" >&2
+  echo "Uso: $0 install | check | preflight | batch | sdma1 | uninstall" >&2
   exit 1
   ;;
 esac
