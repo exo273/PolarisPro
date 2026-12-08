@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
+
+use polaris_pro_core::{uapi::MAP_WRITE, vm::PAGE};
 
 pub use polaris_pro_core::uapi::{Selector, Status};
 use polaris_pro_core::uapi::{ABI_VERSION, BACKEND_SOFTWARE};
@@ -82,9 +86,27 @@ impl DeviceInfo {
     }
 }
 
+#[derive(Debug)]
+pub struct MappedBuffer {
+    owner: Arc<()>,
+    buffer: Buffer,
+    va: u64,
+}
+
+impl MappedBuffer {
+    pub fn va(&self) -> u64 {
+        self.va
+    }
+    pub fn bytes(&self) -> u64 {
+        self.buffer.bytes
+    }
+}
+
 pub struct Device<B> {
     backend: B,
     info: DeviceInfo,
+    owner: Arc<()>,
+    mappings: BTreeMap<u64, (Buffer, bool)>,
 }
 
 impl<B: Backend> Device<B> {
@@ -101,6 +123,8 @@ impl<B: Backend> Device<B> {
         }
         Ok(Self {
             backend,
+            owner: Arc::new(()),
+            mappings: BTreeMap::new(),
             info: DeviceInfo {
                 va_start,
                 va_end,
@@ -131,6 +155,83 @@ impl<B: Backend> Device<B> {
 
     pub fn free_buffer(&mut self, bo: Buffer) -> Result<(), Error> {
         self.backend.call(Selector::BoFree, &[bo.handle], &mut [])
+    }
+
+    pub fn allocate_mapped(&mut self, bytes: u64, alignment: u64) -> Result<MappedBuffer, Error> {
+        if !alignment.is_power_of_two() {
+            return Err(Error::Status(Status::BadArgument));
+        }
+        let alignment = alignment.max(PAGE);
+        let buffer = self.create_buffer(bytes)?;
+        let result = self.map_buffer(buffer, alignment);
+        match result {
+            Ok(va) => Ok(MappedBuffer {
+                owner: self.owner.clone(),
+                buffer,
+                va,
+            }),
+            Err(error) => {
+                self.free_buffer(buffer)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn map_buffer(&mut self, buffer: Buffer, alignment: u64) -> Result<u64, Error> {
+        let no_space = Error::Status(Status::NoSpace);
+        let align = |v: u64| v.checked_add(alignment - 1).map(|v| v & !(alignment - 1));
+        let mut va = align(self.info.va_start).ok_or(Error::Status(Status::NoSpace))?;
+        for (&start, &(bo, _)) in &self.mappings {
+            if va.checked_add(buffer.bytes).is_some_and(|end| end <= start) {
+                break;
+            }
+            va = align(start + bo.bytes).ok_or(Error::Status(Status::NoSpace))?;
+        }
+        if va
+            .checked_add(buffer.bytes)
+            .is_none_or(|end| end > self.info.va_end)
+        {
+            return Err(no_space);
+        }
+        self.read(
+            Selector::VmMap,
+            &[buffer.handle, 0, va, buffer.bytes, MAP_WRITE],
+        )?;
+        self.mappings.insert(va, (buffer, true));
+        Ok(va)
+    }
+
+    fn tracked(&self, mapped: &MappedBuffer) -> Result<(Buffer, bool), Error> {
+        if Arc::ptr_eq(&self.owner, &mapped.owner) {
+            if let Some(&(bo, active)) = self.mappings.get(&mapped.va) {
+                if bo.handle == mapped.buffer.handle {
+                    return Ok((bo, active));
+                }
+            }
+        }
+        Err(Error::Status(Status::BadHandle))
+    }
+
+    pub fn release_mapped(&mut self, mapped: &MappedBuffer) -> Result<(), Error> {
+        let (bo, active) = self.tracked(mapped)?;
+        if active {
+            self.read(Selector::VmUnmap, &[mapped.va, bo.bytes])?;
+            self.mappings.insert(mapped.va, (bo, false));
+        }
+        self.free_buffer(bo)?;
+        self.mappings.remove(&mapped.va);
+        Ok(())
+    }
+
+    pub fn query_mapped(&mut self, mapped: &MappedBuffer) -> Result<[u64; 2], Error> {
+        let (_, active) = self.tracked(mapped)?;
+        if !active {
+            return Err(Error::Status(Status::NotMapped));
+        }
+        let mut out = [0; 2];
+        self.backend
+            .call(Selector::VmQuery, &[mapped.va], &mut out)?;
+        Ok(out)
     }
 
     pub fn create_context(&mut self) -> Result<Context, Error> {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{iokit::Connection, Device, DeviceInfo, Error};
+use crate::{iokit::Connection, Device, DeviceInfo, Error, MappedBuffer, Status};
 use std::{ffi::c_void, ptr};
 
 // Darwin errno.h; these entry points return negative errno like amdgpu_query_info.
@@ -87,6 +87,61 @@ pub unsafe extern "C" fn amdgpu_query_info(
         return -EINVAL;
     };
     query_info(device.info(), query, size, out)
+}
+
+fn buffer_errno(error: Error) -> i32 {
+    match error {
+        Error::Status(Status::BadArgument | Status::BadHandle) => -EINVAL,
+        Error::Status(Status::NoSpace) => -28, // ENOSPC
+        Error::Status(Status::Busy) => -16,    // EBUSY
+        _ => -EIO,
+    }
+}
+
+// C callers serialize operations on a device. On success, the caller owns
+// the returned BO until polaris_drm_bo_release succeeds.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_create(
+    device: *mut Handle,
+    bytes: u64,
+    alignment: u64,
+    out: *mut *mut MappedBuffer,
+    va: *mut u64,
+) -> i32 {
+    if out.is_null() || va.is_null() {
+        return -EINVAL;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+        va.write(0);
+    }
+    let Some(device) = (unsafe { device.as_mut() }) else {
+        return -EINVAL;
+    };
+    match device.allocate_mapped(bytes, alignment) {
+        Ok(bo) => {
+            unsafe {
+                va.write(bo.va());
+                out.write(Box::into_raw(Box::new(bo)));
+            }
+            0
+        }
+        Err(e) => buffer_errno(e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn polaris_drm_bo_release(device: *mut Handle, bo: *mut MappedBuffer) -> i32 {
+    let (Some(device), Some(mapped)) = (unsafe { (device.as_mut(), bo.as_ref()) }) else {
+        return -EINVAL;
+    };
+    match device.release_mapped(mapped) {
+        Ok(()) => {
+            drop(unsafe { Box::from_raw(bo) });
+            0
+        }
+        Err(e) => buffer_errno(e),
+    }
 }
 
 #[cfg(test)]

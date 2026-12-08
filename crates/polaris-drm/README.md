@@ -14,6 +14,8 @@ La última llamada requiere que PolarisProUC 0.2.0 esté cargado y que el usuari
 
 `libpolaris_drm.dylib` detecta `PolarisProUC` con `polaris_drm_service_present`; `polaris_drm_open` abre y negocia el ABI. Exporta `amdgpu_query_info` (`MEMORY` y `ACCEL_WORKING`) y `amdgpu_device_deinitialize`. No crea un nodo DRM ni enumera desde RADV. Los límites de GTT provienen del kext; ABI 2 no informa uso actual de memoria.
 
+`polaris_drm_bo_create` y `polaris_drm_bo_release` reservan y liberan un BO con una VA alineada dentro de la ventana software. El cliente C debe serializar las llamadas sobre cada conexión y liberar sus BO antes de cerrarla. La VA corresponde a la VM simulada del kext, no a un puntero de CPU ni a un mapeo activo en la GPU. La sonda verifica alineación, desmapeo y reutilización. Estos símbolos todavía no están conectados a los callbacks de RADV.
+
 Para compilar la sonda con los headers de libdrm fijados por `scripts/build-mesa.sh`:
 
 ```sh
