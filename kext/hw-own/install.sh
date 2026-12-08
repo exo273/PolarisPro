@@ -10,11 +10,12 @@
 #   sudo kext/hw-own/install.sh install    # copia, encola y rehace la aux
 #   sudo kext/hw-own/install.sh check      # tras reiniciar con polarispro_own=1
 #   sudo kext/hw-own/install.sh uninstall  # quita la kext; reiniciar
+#   sudo kext/hw-own/install.sh sdma1      # prueba de relleno SDMA1 (una vez por arranque)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "Hay que correrlo como root: sudo $0 [install|check|uninstall]" >&2
+  echo "Hay que correrlo como root: sudo $0 [install|check|sdma1|uninstall]" >&2
   exit 1
 fi
 
@@ -73,12 +74,26 @@ check)
     --predicate 'process == "kernel" AND (eventMessage CONTAINS "PolarisPro" OR eventMessage CONTAINS[c] "AMD")' 2>/dev/null |
     grep -vE 'PolarisProHW: [A-Z0-9_]+ \(' | tail -40 || echo "(sin líneas o tardó demasiado)"
   ;;
+preflight)
+  exec "$PWD/target/hw-own/own-sdma1" preflight
+  ;;
+sdma1)
+  sync
+  "$PWD/target/hw-own/own-sdma1"
+  rc=$?
+  sync
+  echo "== log del kernel =="
+  perl -e 'alarm shift; exec @ARGV' 30 log show --last 2m --style compact \
+    --predicate 'process == "kernel" AND eventMessage CONTAINS "PolarisProOwn: "' 2>/dev/null |
+    grep -E 'SDMA1|ventana' || true
+  exit "$rc"
+  ;;
 uninstall)
   rm -rf "$dest"
   rebuild_aux && echo ">> Quitada; reinicia para que salga de la aux."
   ;;
 *)
-  echo "Uso: $0 install | check | uninstall" >&2
+  echo "Uso: $0 install | check | sdma1 | uninstall" >&2
   exit 1
   ;;
 esac

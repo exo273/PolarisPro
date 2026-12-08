@@ -40,6 +40,7 @@ version = "0.1.0"
 name = "polaris-pro-core"
 version = "0.1.0"
 dependencies = [
+ "polaris-firmware",
  "polaris-pm4",
 ]
 

@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Raimundo Gonzalez.
+# SPDX-License-Identifier: GPL-3.0-only
+# Biblioteca estática Rust del kext PolarisProOwn. Fuera del workspace: se compila
+# solo con build.sh (nightly, -Zbuild-std, objetivo de kernel sin SSE).
+[package]
+name = "polaris-own-kext"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+polaris-pro-core = { path = "../../../crates/polaris-pro-core" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+
+[workspace]

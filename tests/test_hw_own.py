@@ -25,16 +25,40 @@ class HwOwn(unittest.TestCase):
             self.assertEqual(p["IOClass"], "PolarisProOwn")
             self.assertGreater(p["IOProbeScore"], APPLE_PERSONALITIES[p["IOMatchCategory"]])
 
-    def test_does_nothing_without_the_boot_arg_and_never_touches_the_gpu(self):
+    def test_does_nothing_without_the_boot_arg_and_claims_before_any_mmio(self):
         source = (OWN / "PolarisProOwn.cpp").read_text()
-        probe = source[source.index("PolarisProOwn::probe"):source.index("PolarisProOwn::start")]
+        code = "\n".join(l for l in source.splitlines() if not l.lstrip().startswith("//"))
+        probe = code[code.index("PolarisProOwn::probe"):code.index("PolarisProOwn::start")]
         self.assertLess(probe.index('"polarispro_own"'), probe.index("configRead32"))
         self.assertIn("own != 1", probe)
-        self.assertEqual(set(re.findall(r"pci->(\w+)", source)), {"configRead32"})
-        code = "\n".join(l for l in source.splitlines() if not l.lstrip().startswith("//"))
-        for forbidden in ("map", "configWrite", "setBusMaster", "setMemoryEnable",
-                          "IODMACommand", "IOMemory", "volatile"):
+        self.assertEqual(set(re.findall(r"pci->(\w+)", code)),
+                         {"configRead32", "mapDeviceMemoryWithRegister",
+                          "getDeviceMemoryWithRegister"})
+        for forbidden in ("configWrite", "setBusMaster", "setMemoryEnable", "IODMACommand",
+                          "kIOMapInhibitCache"):
             self.assertNotIn(forbidden, code)
+        # Nada se mapea fuera de la prueba pedida por root.
+        before = code[:code.index("IOReturn PolarisProOwn::runSelftest")]
+        self.assertNotIn("mapDeviceMemory", before)
+        self.assertNotIn("->map(", before)
+
+    def test_selftest_requires_root_all_categories_and_only_a_bar0_subwindow(self):
+        source = (OWN / "PolarisProOwn.cpp").read_text()
+        sp = source[source.index("IOReturn PolarisProOwn::setProperties"):
+                    source.index("IOReturn PolarisProOwn::runSelftest")]
+        self.assertIn('isEqualTo("AMDRadeonX4000HWServices")', sp)
+        self.assertIn("kauth_cred_issuser(kauth_cred_get())", sp)
+        body = source[source.index("IOReturn PolarisProOwn::runSelftest"):]
+        self.assertLess(body.index("gStarted != kCategories"), body.index("mapDeviceMemoryWithRegister"))
+        self.assertIn("IODeviceMemory::withSubRange(bar0, winOffset, winBytes)", body)
+        self.assertIn("sub->map(kIOMapWriteCombineCache)", body)
+        self.assertIn("PE_state.video", body)
+        for r in ("win->release()", "sub->release()", "regs->release()"):
+            self.assertIn(r, body)
+
+    def test_firmware_is_generated_not_committed(self):
+        self.assertFalse((OWN / "sdma1_fw.h").exists())
+        self.assertIn("target/firmware/amdgpu/polaris10_sdma1.bin", (OWN / "build.sh").read_text())
 
     def test_install_script_never_adds_the_boot_arg(self):
         script = (OWN / "install.sh").read_text()
