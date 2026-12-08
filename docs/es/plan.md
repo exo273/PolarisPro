@@ -249,7 +249,7 @@ Cada fase termina con un criterio medible. La fase 1 (plugin) corre en paralelo 
 
 - **Base validada:** RADV compila y carga en Darwin x86_64. El ABI 2 y `fill-app` pasaron en vivo con relleno por CPU, lectura exacta y `VkFence`. El dispositivo de prueba se identifica como CPU y requiere activación explícita.
 - **Hito software: transferencias y sincronización.** Varios rellenos y command buffers, reset y reutilización, semáforo binario y fence. La sonda local verifica orden, consumo y rechazo de dependencias insatisfechas. El cierre requiere una corrida de [`fill-app`](../../mesa/README.md#aplicación-vulkan-de-relleno) con el kext cargado: 16 iteraciones con lectura exacta y centinelas intactos.
-- **Fuera de este hito:** loader del sistema, semáforos timeline Vulkan, `vkCmdCopyBuffer` y aceleración. La RX 580 real requiere primero aislamiento DMA y recuperación segura en macOS. Solo entonces se evaluarán compute, sparse y ray query con dEQP-VK, sin anunciar capacidades no validadas.
+- **Fuera de este hito:** loader del sistema, semáforos timeline Vulkan, imágenes con tiling óptimo, render y aceleración. `vkCmdCopyBuffer` y las copias buffer ↔ imagen lineal ya se validan en `fill-app`. La RX 580 real requiere primero aislamiento DMA y recuperación segura en macOS. Solo entonces se evaluarán compute, sparse y ray query con dEQP-VK, sin anunciar capacidades no validadas.
 
 ### Fase 7 — Plugin real hasta Metal 3
 1. Render, compute, blit, IOSurface y traductor.

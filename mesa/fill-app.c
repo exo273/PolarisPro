@@ -58,6 +58,34 @@ int main(int argc, char **argv) {
     volatile uint32_t *words=p; words[0]=7; words[1]=0; words[2]=0; words[3]=0; words[4]=9;
     UnmapMemory(device,mem);
     DEV(ResetCommandBuffer); DEV(CreateSemaphore); DEV(DestroySemaphore);
+    DEV(CreateImage); DEV(DestroyImage); DEV(GetImageMemoryRequirements); DEV(BindImageMemory);
+    DEV(GetImageSubresourceLayout); DEV(CmdPipelineBarrier); DEV(CmdCopyBufferToImage); DEV(CmdCopyImageToBuffer);
+    INST(GetPhysicalDeviceFormatProperties);
+    VkFormatProperties format;
+    GetPhysicalDeviceFormatProperties(physical,VK_FORMAT_R8G8B8A8_UINT,&format);
+    CHECK((format.linearTilingFeatures & (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) ==
+          (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
+    VkImage img;
+    CHECK(CreateImage(device,&(VkImageCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+          .format=VK_FORMAT_R8G8B8A8_UINT,.extent={3,2,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
+          .tiling=VK_IMAGE_TILING_LINEAR,.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT},NULL,&img)==VK_SUCCESS);
+    GetImageMemoryRequirements(device,img,&req);
+    VkDeviceMemory img_mem;
+    CHECK(AllocateMemory(device,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .allocationSize=req.size},NULL,&img_mem)==VK_SUCCESS);
+    CHECK(BindImageMemory(device,img,img_mem,0)==VK_SUCCESS);
+    VkSubresourceLayout sub;
+    GetImageSubresourceLayout(device,img,&(VkImageSubresource){VK_IMAGE_ASPECT_COLOR_BIT,0,0},&sub);
+    CHECK(sub.rowPitch>=12 && sub.rowPitch%4==0 && sub.size>=sub.rowPitch*2 && sub.size<=req.size);
+    const uint32_t pitch = sub.rowPitch/4, texels = sub.size/4;
+    VkBuffer rb;
+    CHECK(CreateBuffer(device,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=24,
+          .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&rb)==VK_SUCCESS);
+    GetBufferMemoryRequirements(device,rb,&req);
+    VkDeviceMemory rb_mem;
+    CHECK(AllocateMemory(device,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .allocationSize=req.size},NULL,&rb_mem)==VK_SUCCESS);
+    CHECK(BindBufferMemory(device,rb,rb_mem,0)==VK_SUCCESS);
     VkCommandPool pool;
     CHECK(CreateCommandPool(device,&(VkCommandPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
           .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT},NULL,&pool)==VK_SUCCESS);
@@ -76,7 +104,7 @@ int main(int argc, char **argv) {
                                    .waitSemaphoreCount=1,.pWaitSemaphores=&sem,.pWaitDstStageMask=&stage};
     uint32_t previous[5] = {7,0,0,0,9};
     for (uint32_t i=1; i<=16; i++) {
-        fprintf(stderr, "Iteración de relleno/copia/sincronización %u/16\n", i);
+        fprintf(stderr, "Iteración de relleno/copia/imagen/sincronización %u/16\n", i);
         CHECK(MapMemory(device,dst_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS);
         words=p;
         for (unsigned j=0; j<5; j++) words[j]=seed[j];
@@ -125,13 +153,65 @@ int main(int argc, char **argv) {
         UnmapMemory(device,dst_mem);
         CHECK(ResetFences(device,1,&fence)==VK_SUCCESS);
         CHECK(GetFenceStatus(device,fence)==VK_NOT_READY);
+        /* Image round trip: b words 1..4 → texels (1,0),(2,0),(1,1),(2,1) → rb words 1,2,4,5. */
+        CHECK(MapMemory(device,img_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (uint32_t j=0; j<texels; j++) words[j]=0xa0000000u+j;
+        UnmapMemory(device,img_mem);
+        CHECK(MapMemory(device,rb_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (unsigned j=0; j<6; j++) words[j]=0xb0000000u+j;
+        UnmapMemory(device,rb_mem);
+        CHECK(ResetCommandBuffer(cb[0],0)==VK_SUCCESS);
+        CHECK(BeginCommandBuffer(cb[0],&begin)==VK_SUCCESS);
+        VkImageMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.image=img,
+            .srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout=i==1 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+        CmdPipelineBarrier(cb[0],VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+        const VkBufferImageCopy upload = {.bufferOffset=4,.bufferRowLength=2,
+            .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageOffset={1,0,0},.imageExtent={2,2,1}};
+        CmdCopyBufferToImage(cb[0],b,img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&upload);
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        CmdPipelineBarrier(cb[0],VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+        const VkBufferImageCopy download = {.bufferOffset=4,.bufferRowLength=3,
+            .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageOffset={1,0,0},.imageExtent={2,2,1}};
+        CmdCopyImageToBuffer(cb[0],img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,rb,1,&download);
+        CHECK(EndCommandBuffer(cb[0])==VK_SUCCESS);
+        CHECK(MapMemory(device,img_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (uint32_t j=0; j<texels; j++) CHECK(words[j]==0xa0000000u+j);
+        UnmapMemory(device,img_mem);
+        CHECK(MapMemory(device,rb_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (unsigned j=0; j<6; j++) CHECK(words[j]==0xb0000000u+j);
+        UnmapMemory(device,rb_mem);
+        CHECK(QueueSubmit(q,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=cb},fence)==VK_SUCCESS);
+        CHECK(WaitForFences(device,1,&fence,VK_TRUE,1000000000)==VK_SUCCESS);
+        CHECK(ResetFences(device,1,&fence)==VK_SUCCESS);
+        CHECK(MapMemory(device,img_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (uint32_t j=0; j<texels; j++) {
+            uint32_t expected = 0xa0000000u+j;
+            if (j==1) expected=300+i; else if (j==2) expected=i;
+            else if (j==pitch+1) expected=400+i; else if (j==pitch+2) expected=9;
+            CHECK(words[j]==expected);
+        }
+        UnmapMemory(device,img_mem);
+        CHECK(MapMemory(device,rb_mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        const uint32_t readback[] = {0xb0000000u,300+i,i,0xb0000003u,400+i,9};
+        for (unsigned j=0; j<6; j++) CHECK(words[j]==readback[j]);
+        UnmapMemory(device,rb_mem);
+        CHECK(MapMemory(device,mem,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS); words=p;
+        for (unsigned j=0; j<5; j++) CHECK(words[j]==previous[j]);
+        UnmapMemory(device,mem);
         CHECK(ResetCommandBuffer(cb[0],0)==VK_SUCCESS);
         CHECK(ResetCommandBuffer(cb[1],0)==VK_SUCCESS);
     }
     DestroyBuffer(device,dst,NULL); FreeMemory(device,dst_mem,NULL);
+    DestroyBuffer(device,rb,NULL); FreeMemory(device,rb_mem,NULL);
+    DestroyImage(device,img,NULL); FreeMemory(device,img_mem,NULL);
     DestroySemaphore(device,sem,NULL); DestroyFence(device,fence,NULL);
     DestroyCommandPool(device,pool,NULL); DestroyBuffer(device,b,NULL); FreeMemory(device,mem,NULL);
     DestroyDevice(device,NULL); DestroyInstance(instance,NULL); dlclose(lib);
-    puts("OK: app Vulkan: 16 iteraciones: relleno, copia multirregión, reset, semáforo y fence");
+    puts("OK: app Vulkan: 16 iteraciones: relleno, copias buffer/imagen, layouts, reset, semáforo y fence");
     return 0;
 }

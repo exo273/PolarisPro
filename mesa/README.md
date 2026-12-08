@@ -58,6 +58,13 @@ La app también ejecuta `vkCmdCopyBuffer` con dos regiones entre BO distintos y
 comprueba que no se escriba al grabar, que el origen se preserve y que los
 centinelas del destino queden intactos. La copia usa mapeos IOKit y `memcpy`
 por CPU en espacio de usuario, sin cambiar el ABI 2.
+Cada iteración sube cuatro texeles a una imagen `R8G8B8A8_UINT` lineal de
+3×2 con dos barreras de layout y los vuelve a leer con otro
+`bufferRowLength`. La app comprueba todos los texeles, incluido el padding
+de fila informado por `vkGetImageSubresourceLayout`, y cada palabra del
+buffer de lectura. Solo se aceptan imágenes 2D lineales de un mip y una capa
+con layouts de transferencia o `GENERAL`; tiling óptimo, muestreo y
+render siguen fuera de alcance.
 La sonda sin sudo verifica el orden, el consumo del semáforo y que una
 espera insatisfecha o un fallo no señalen el fence.
 
