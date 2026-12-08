@@ -1,0 +1,157 @@
+From 043c65e2633f5406ef942a847fd684df43e9a902 Mon Sep 17 00:00:00 2001
+From: PolarisPro <polaris@localhost>
+Date: Tue, 8 Dec 2026 00:05:37 -0300
+Subject: [PATCH] radv: copy between software buffers on Darwin
+
+---
+ src/amd/vulkan/radv_polaris_winsys.c | 94 +++++++++++++++++++++++++++-
+ 1 file changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_polaris_winsys.c b/src/amd/vulkan/radv_polaris_winsys.c
+index 2d3ca35..df9f2d8 100644
+--- a/src/amd/vulkan/radv_polaris_winsys.c
++++ b/src/amd/vulkan/radv_polaris_winsys.c
+@@ -208,6 +208,8 @@ struct polaris_fill {
+    struct radeon_winsys_bo *bo;
+    uint64_t offset, bytes;
+    uint32_t value;
++   struct radeon_winsys_bo *src;
++   uint64_t src_offset;
+ };
+ struct polaris_fill_command {
+    struct radv_cmd_buffer base;
+@@ -233,12 +235,57 @@ polaris_record_fill(struct radv_cmd_buffer *base, struct radv_buffer *buffer,
+       bytes = (buffer->vk.size - offset) & ~3ull;
+    if (!bytes || (offset | bytes) % 4 || bytes > buffer->vk.size - offset)
+       goto unsupported;
+-   cmd->fills[cmd->count++] = (struct polaris_fill){ buffer->bo, offset, bytes, value };
++   cmd->fills[cmd->count++] = (struct polaris_fill){ .bo = buffer->bo, .offset = offset, .bytes = bytes, .value = value };
+    return;
+ unsupported:
+    base->vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+ 
++static void VKAPI_CALL
++polaris_record_copy(VkCommandBuffer handle, VkBuffer source, VkBuffer destination,
++                    uint32_t count, const VkBufferCopy *regions)
++{
++   struct polaris_fill_command *cmd = (struct polaris_fill_command *)radv_cmd_buffer_from_handle(handle);
++   struct radv_buffer *src = radv_buffer_from_handle(source), *dst = radv_buffer_from_handle(destination);
++   if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING ||
++       !src->bo || !dst->bo || src->bo == dst->bo || !count || count > POLARIS_MAX_FILLS - cmd->count ||
++       !(src->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
++      goto unsupported;
++   for (unsigned i = 0; i < count; i++) {
++      const VkBufferCopy *r = &regions[i];
++      if (!r->size || r->srcOffset > src->vk.size || r->size > src->vk.size - r->srcOffset ||
++          r->dstOffset > dst->vk.size || r->size > dst->vk.size - r->dstOffset)
++         goto unsupported;
++   }
++   for (unsigned i = 0; i < count; i++) {
++      const VkBufferCopy *r = &regions[i];
++      cmd->fills[cmd->count++] = (struct polaris_fill){ .bo = dst->bo, .offset = r->dstOffset,
++            .bytes = r->size, .src = src->bo, .src_offset = r->srcOffset };
++   }
++   return;
++unsupported:
++   cmd->base.vk.record_result = VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++static int
++polaris_copy(struct polaris_winsys *ws, const struct polaris_fill *op)
++{
++   /* Keep any application mappings alive; release only mappings made here. */
++   struct polaris_winsys_bo *src_bo = (struct polaris_winsys_bo *)op->src;
++   struct polaris_winsys_bo *dst_bo = (struct polaris_winsys_bo *)op->bo;
++   const bool unmap_src = !src_bo->cpu, unmap_dst = !dst_bo->cpu;
++   const char *src = ws->base.buffer_map(&ws->base, op->src, false, NULL);
++   if (!src)
++      return -EIO;
++   char *dst = ws->base.buffer_map(&ws->base, op->bo, false, NULL);
++   if (dst) {
++      memcpy(dst + op->offset, src + op->src_offset, op->bytes);
++      if (unmap_dst) ws->base.buffer_unmap(&ws->base, op->bo, false);
++   }
++   if (unmap_src) ws->base.buffer_unmap(&ws->base, op->src, false);
++   return dst && !ws->release_error ? 0 : -EIO;
++}
++
+ struct polaris_fence_sync {
+    struct vk_sync base;
+    atomic_bool signaled;
+@@ -327,7 +374,9 @@ polaris_fill_queue_submit(struct vk_queue *base, struct vk_queue_submit *submit)
+       struct polaris_fill_command *cmd = (struct polaris_fill_command *)submit->command_buffers[i];
+       for (unsigned j = 0; j < cmd->count; j++) {
+          const struct polaris_fill *fill = &cmd->fills[j];
+-         if (queue->fill(queue->ctx, fill->bo, fill->offset, fill->bytes, fill->value))
++         int rc = fill->src ? polaris_copy(queue->ctx->ws, fill) :
++            queue->fill(queue->ctx, fill->bo, fill->offset, fill->bytes, fill->value);
++         if (rc)
+             return VK_ERROR_DEVICE_LOST;
+       }
+    }
+@@ -465,7 +514,7 @@ app_get_queue(VkDevice h, uint32_t family, uint32_t index, VkQueue *out)
+ static VkResult VKAPI_CALL
+ app_create_buffer(VkDevice h, const VkBufferCreateInfo *info, const VkAllocationCallbacks *alloc, VkBuffer *out)
+ {
+-   if (alloc || info->pNext || info->flags || info->usage != VK_BUFFER_USAGE_TRANSFER_DST_BIT ||
++   if (alloc || info->pNext || info->flags || !info->usage || (info->usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || !info->size)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    struct radv_buffer *b = calloc(1, sizeof(*b));
+@@ -699,6 +748,7 @@ app_create(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAl
+       .AllocateMemory = app_alloc, .FreeMemory = app_free, .BindBufferMemory = app_bind, .MapMemory = app_map, .UnmapMemory = app_unmap,
+       .CreateCommandPool = app_pool_create, .DestroyCommandPool = app_pool_destroy, .AllocateCommandBuffers = app_commands,
+       .BeginCommandBuffer = app_begin, .EndCommandBuffer = app_end, .CmdFillBuffer = radv_CmdFillBuffer,
++      .CmdCopyBuffer = polaris_record_copy,
+       .QueueSubmit = app_submit, .QueueSubmit2 = vk_common_QueueSubmit2, .QueueWaitIdle = app_wait,
+       .CreateFence = vk_common_CreateFence, .DestroyFence = vk_common_DestroyFence,
+       .GetFenceStatus = vk_common_GetFenceStatus, .WaitForFences = vk_common_WaitForFences,
+@@ -835,6 +885,44 @@ done:
+    return rc;
+ }
+ 
++PUBLIC int polaris_radv_copy_contract_probe(void);
++PUBLIC int
++polaris_radv_copy_contract_probe(void)
++{
++   unsigned char source[] = {1, 2, 3, 4, 5, 6, 7, 8};
++   unsigned char target[8] = {0};
++   struct polaris_winsys_bo src = {.base.size = 8, .cpu = (uintptr_t)source};
++   struct polaris_winsys_bo dst = {.base.size = 8, .cpu = (uintptr_t)target};
++   struct radv_buffer from = {.bo = &src.base, .vk.size = 8, .vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
++   struct radv_buffer to = {.bo = &dst.base, .vk.size = 8, .vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++   struct polaris_fill_command *cmd = calloc(1, sizeof(*cmd));
++   if (!cmd) return -ENOMEM;
++   cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
++   cmd->base.polaris_record_fill = polaris_record_fill;
++   cmd->base.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
++   from.vk.base.type = to.vk.base.type = VK_OBJECT_TYPE_BUFFER;
++   VkCommandBuffer cb = radv_cmd_buffer_to_handle(&cmd->base);
++   VkBufferCopy regions[] = {{1, 1, 2}, {4, 5, 2}};
++   polaris_record_copy(cb, radv_buffer_to_handle(&from), radv_buffer_to_handle(&to), 2, regions);
++   const unsigned char empty[8] = {0}, expected[8] = {0,2,3,0,0,5,6,0};
++   int rc = -EIO;
++   if (cmd->count != 2 || memcmp(target, empty, 8)) goto done;
++   struct polaris_winsys ws = {.base = polaris_callbacks};
++   struct radeon_winsys_ctx ctx = {.ws = &ws};
++   struct polaris_fill_queue queue = {.ctx = &ctx};
++   struct vk_command_buffer *base = &cmd->base.vk;
++   struct vk_queue_submit submit = {.command_buffer_count = 1, .command_buffers = &base};
++   if (polaris_fill_queue_submit(&queue.base, &submit) != VK_SUCCESS || memcmp(target, expected, 8)) goto done;
++   regions[1].dstOffset = 7;
++   cmd->count = 0;
++   polaris_record_copy(cb, radv_buffer_to_handle(&from), radv_buffer_to_handle(&to), 2, regions);
++   if (!cmd->count && polaris_fill_queue_submit(&queue.base, &submit) == VK_ERROR_FEATURE_NOT_PRESENT &&
++       !memcmp(target, expected, 8)) rc = 0;
++done:
++   free(cmd);
++   return rc;
++}
++
+ /* Existing private diagnostic, independent of the app device. */
+ PUBLIC int polaris_radv_winsys_probe(void);
+ 
+-- 
+2.50.1 (Apple Git-155)
+
