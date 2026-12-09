@@ -23,6 +23,9 @@ collect arranque sysctl kern.bootargs kern.boottime
 collect revision git -C "$root" rev-parse HEAD
 collect kexts kmutil showloaded
 collect pci ioreg -r -n display@0 -d 2 -w0
+collect topologia ioreg -p IOService -r -c IOPCIDevice -d 1 -l -w0
+collect energia ioreg -p IOPower -w0
+collect energia-sistema pmset -g
 collect sonda ioreg -r -c PolarisProHW -d 1 -l -w0
 collect motor ioreg -r -c PolarisProOwn -d 1 -l -w0
 collect framebuffer ioreg -r -c IOFramebuffer -d 1 -w0

@@ -33,7 +33,7 @@ class HwOwn(unittest.TestCase):
         self.assertIn("own != 1", probe)
         self.assertEqual(set(re.findall(r"pci->(\w+)", code)),
                          {"configRead32", "mapDeviceMemoryWithRegister",
-                          "getDeviceMemoryWithRegister"})
+                          "getDeviceMemoryWithRegister", "isInactive"})
         for forbidden in ("configWrite", "setBusMaster", "setMemoryEnable", "IODMACommand",
                           "kIOMapInhibitCache"):
             self.assertNotIn(forbidden, code)
@@ -49,12 +49,18 @@ class HwOwn(unittest.TestCase):
         self.assertIn('isEqualTo("AMDRadeonX4000HWServices")', sp)
         self.assertIn("kauth_cred_issuser(kauth_cred_get())", sp)
         body = source[source.index("IOReturn PolarisProOwn::runSelftest"):]
-        self.assertLess(body.index("gStarted != kCategories"), body.index("mapDeviceMemoryWithRegister"))
+        mapping = body.index("mapDeviceMemoryWithRegister")
+        for gate in ("liveProbeEnabled = false", "if (!liveProbeEnabled)",
+                     "!lease.lockAll()", "claim->getProvider() != pci"):
+            self.assertLess(body.index(gate), mapping)
         self.assertIn("IODeviceMemory::withSubRange(bar0, winOffset, winBytes)", body)
         self.assertIn("sub->map(kIOMapWriteCombineCache)", body)
         self.assertIn("PE_state.video", body)
         for r in ("win->release()", "sub->release()", "regs->release()"):
             self.assertIn(r, body)
+
+    def test_client_cannot_send_an_active_request(self):
+        self.assertNotIn("IORegistryEntrySetCFProperty", (OWN / "own-sdma1.c").read_text())
 
     def test_firmware_is_generated_not_committed(self):
         self.assertFalse((OWN / "sdma1_fw.h").exists())

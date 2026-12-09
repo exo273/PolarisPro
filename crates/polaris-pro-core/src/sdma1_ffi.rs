@@ -56,6 +56,8 @@ pub struct PolarisOwnReport {
     pub mismatch_expected: u32,
     pub sample: [u32; 5],
     pub fills_verified: u32,
+    pub copies_verified: u32,
+    pub dma_unconfirmed: u32,
 }
 
 /// Ventana que debe mapear el kext (desplazamiento y tamaño en BAR0).
@@ -198,6 +200,31 @@ pub unsafe extern "C" fn polaris_own_sdma1_word(
         unsafe { core::slice::from_raw_parts(fw, fw_len) },
         false,
         Some(value),
+        false,
+    );
+    let error = rep.error;
+    unsafe { out.write(rep) };
+    error
+}
+
+/// # Safety
+/// `dev` and `out` must be valid and `fw` must contain `fw_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_own_sdma1_copy_test(
+    dev: *const PolarisOwnDevice,
+    fw: *const u8,
+    fw_len: usize,
+    out: *mut PolarisOwnReport,
+) -> u32 {
+    if dev.is_null() || fw.is_null() || out.is_null() {
+        return OWN_ERR_NULL;
+    }
+    let rep = run_test(
+        unsafe { &*dev },
+        unsafe { core::slice::from_raw_parts(fw, fw_len) },
+        false,
+        None,
+        true,
     );
     let error = rep.error;
     unsafe { out.write(rep) };
@@ -205,7 +232,7 @@ pub unsafe extern "C" fn polaris_own_sdma1_word(
 }
 
 fn run(dev: &PolarisOwnDevice, fw: &[u8], dry_run: bool) -> PolarisOwnReport {
-    run_test(dev, fw, dry_run, None)
+    run_test(dev, fw, dry_run, None, false)
 }
 
 fn run_test(
@@ -213,6 +240,7 @@ fn run_test(
     fw: &[u8],
     dry_run: bool,
     requested: Option<u32>,
+    copy: bool,
 ) -> PolarisOwnReport {
     let mut rep = PolarisOwnReport::default();
     let parsed = match Firmware::parse(Kind::Sdma, fw) {
@@ -283,13 +311,19 @@ fn run_test(
         }
     };
     rep.window_mc = engine.topology().window_mc;
-    let r: SelftestReport = sdma1::run_fill_test(
-        &mut engine,
-        &a,
-        parsed.ucode(),
-        rep.ucode_version,
-        requested,
-    );
+    let r: SelftestReport = if copy {
+        sdma1::copy_selftest(&mut engine, &a, parsed.ucode(), rep.ucode_version)
+    } else {
+        sdma1::run_fill_test(
+            &mut engine,
+            &a,
+            parsed.ucode(),
+            rep.ucode_version,
+            requested,
+        )
+    };
+    rep.copies_verified = r.copies_verified;
+    rep.dma_unconfirmed = u32::from(engine.dma_unconfirmed());
     rep.stage = r.stage as u32;
     rep.error = r.error.map_or_else(
         || {
@@ -457,6 +491,7 @@ mod tests {
         assert_eq!(rep.stage, SelftestStage::Control as u32);
         assert_eq!(rep.sample[4], 64);
         assert_eq!(rep.fills_verified, 0);
+        assert_eq!(rep.dma_unconfirmed, 1);
         assert_eq!(rep.ucode_version, 0x3a);
         assert_eq!(rep.window_mc, 0xf4_0000_0000 + WINDOW_OFFSET);
         assert_eq!(hw.regs.borrow()[&sdma1::reg::F32_CNTL] & 1, 1);

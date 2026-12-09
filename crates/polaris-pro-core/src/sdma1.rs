@@ -340,6 +340,11 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Starting the engine obliges the caller to retain its window until a verified reset or isolation.
+    pub(crate) fn dma_unconfirmed(&self) -> bool {
+        self.started
+    }
+
     pub fn topology(&self) -> Topology {
         self.topo
     }
@@ -366,7 +371,7 @@ impl<'a> Engine<'a> {
 
     fn invalidate_hdp(g: &Guarded) {
         g.write(reg::HDP_DEBUG0, 1);
-        let _ = g.read(reg::HDP_DEBUG0);
+        // No posted-write readback from BAR5 while SDMA1 may be stalled.
     }
 
     /// Carga el microcódigo (`ucode` en dwords little-endian) y deja el anillo listo.
@@ -629,6 +634,8 @@ pub enum SelftestStage {
     Verify = 3,
     Done = 4,
     Control = 6,
+    Copy = 7,
+    VerifyCopy = 8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -646,6 +653,7 @@ pub struct SelftestReport {
     pub status: [u32; 4],
     pub sample: [u32; 5],
     pub fills_verified: u32,
+    pub copies_verified: u32,
 }
 
 pub fn selftest(e: &mut Engine<'_>, d: &dyn Delay, ucode: &[u8], version: u32) -> SelftestReport {
@@ -658,6 +666,26 @@ pub(crate) fn run_fill_test(
     ucode: &[u8],
     version: u32,
     requested: Option<u32>,
+) -> SelftestReport {
+    run_transfer_test(e, d, ucode, version, requested, false)
+}
+
+pub(crate) fn copy_selftest(
+    e: &mut Engine<'_>,
+    d: &dyn Delay,
+    ucode: &[u8],
+    version: u32,
+) -> SelftestReport {
+    run_transfer_test(e, d, ucode, version, None, true)
+}
+
+fn run_transfer_test(
+    e: &mut Engine<'_>,
+    d: &dyn Delay,
+    ucode: &[u8],
+    version: u32,
+    requested: Option<u32>,
+    copy: bool,
 ) -> SelftestReport {
     let w = e.device;
     let bytes = if requested.is_some() {
@@ -676,6 +704,7 @@ pub(crate) fn run_fill_test(
         status: [0; 4],
         sample: [0; 5],
         fills_verified: 0,
+        copies_verified: 0,
     };
     if let Err(err) = e.start(ucode, version) {
         rep.error = Some(err);
@@ -701,6 +730,45 @@ pub(crate) fn run_fill_test(
         rep.sample = e.sample;
         rep.waited_us = e.sample[0];
         rep.error = Some(err);
+        e.stop();
+        return rep;
+    }
+    if copy {
+        let dst_offset = SELFTEST_OFFSET + 2 * SELFTEST_BYTES;
+        let dst_base = POOL_OFFSET + dst_offset;
+        let word = |i: u64| SELFTEST_VALUE ^ i as u32;
+        w.write32(dst_base - 4, SELFTEST_SENTINEL);
+        w.write32(dst_base + bytes, SELFTEST_SENTINEL);
+        for i in 0..bytes / 4 {
+            w.write32(base + 4 * i, word(i));
+            w.write32(dst_base + 4 * i, !word(i));
+        }
+        w.store_fence();
+        rep.stage = SelftestStage::Copy;
+        let result = e.copy(d, dst, e.pool_mc(dst_offset), bytes, SELFTEST_TIMEOUT_US);
+        rep.sample = e.sample;
+        rep.waited_us = e.sample[0];
+        match result {
+            Ok(us) => {
+                rep.waited_us = us;
+                rep.stage = SelftestStage::VerifyCopy;
+                rep.seen = w.read32(dst_base);
+                rep.seen_last = w.read32(dst_base + bytes - 4);
+                rep.sentinels_ok = [base - 4, base + bytes, dst_base - 4, dst_base + bytes]
+                    .into_iter()
+                    .filter(|&off| w.read32(off) == SELFTEST_SENTINEL)
+                    .count() as u32;
+                let all = (0..bytes / 4).all(|i| {
+                    w.read32(base + 4 * i) == word(i) && w.read32(dst_base + 4 * i) == word(i)
+                });
+                if all && rep.sentinels_ok == 4 && e.rejected == 0 {
+                    rep.copies_verified = 1;
+                    rep.status = Engine::status(w);
+                    rep.stage = SelftestStage::Done;
+                }
+            }
+            Err(err) => rep.error = Some(err),
+        }
         e.stop();
         return rep;
     }
@@ -748,6 +816,43 @@ mod tests {
     use std::collections::BTreeMap;
 
     const FB: u64 = 0xf4_0000_0000;
+    // OSS 3.0: SRBM_SOFT_RESET.SOFT_RESET_SDMA1 and SRBM_STATUS2.
+    const RESET: u32 = 0x398;
+    const STATUS2: u32 = 0x393;
+    const RESET_SDMA1: u32 = 0x40;
+    const SDMA1_ACTIVE: u32 = 0x44;
+
+    #[derive(Debug, PartialEq)]
+    enum ResetError {
+        NotStopped,
+        Unconfirmed,
+    }
+
+    // Offline only: successful register checks do not certify DMA handoff.
+    fn probe_local_reset(e: &Engine<'_>, d: &dyn Delay) -> Result<(), ResetError> {
+        if !e.started || e.running() {
+            return Err(ResetError::NotStopped);
+        }
+        let regs = e.device;
+        let baseline = regs.read(RESET);
+        if baseline == u32::MAX || baseline & RESET_SDMA1 != 0 {
+            return Err(ResetError::Unconfirmed);
+        }
+        regs.write(RESET, baseline | RESET_SDMA1);
+        let asserted = regs.read(RESET);
+        d.delay_us(50);
+        regs.write(RESET, baseline);
+        let released = regs.read(RESET);
+        d.delay_us(50);
+        let status = regs.read(STATUS2);
+        if asserted != (baseline | RESET_SDMA1)
+            || released != baseline
+            || status & SDMA1_ACTIVE != 0
+        {
+            return Err(ResetError::Unconfirmed);
+        }
+        Ok(())
+    }
 
     /// GPU de juguete: registros, VRAM y un SDMA1 que ejecuta NOP, CONST_FILL y FENCE
     /// cuando se publica WPTR con el motor en marcha.
@@ -761,6 +866,11 @@ mod tests {
         claim: TestClaim,
         skip_rptr_wb: Cell<bool>,
         skip_fill: Cell<bool>,
+        skip_copy: Cell<bool>,
+        reset_writes: RefCell<Vec<u32>>,
+        ignore_reset: Cell<bool>,
+        reject_reads_after_stop: Cell<bool>,
+        stop_requested: Cell<bool>,
     }
 
     impl Gpu {
@@ -775,6 +885,11 @@ mod tests {
                 claim: CLAIM,
                 skip_rptr_wb: Cell::new(false),
                 skip_fill: Cell::new(false),
+                skip_copy: Cell::new(false),
+                reset_writes: RefCell::new(Vec::new()),
+                ignore_reset: Cell::new(false),
+                reject_reads_after_stop: Cell::new(false),
+                stop_requested: Cell::new(false),
             };
             let mut r = g.regs.borrow_mut();
             r.insert(reg::MC_VM_FB_LOCATION, 0xf5ff_f400);
@@ -817,9 +932,11 @@ mod tests {
                         assert_eq!(dw(rptr + 2), 0);
                         let src = u64::from(dw(rptr + 3)) | (u64::from(dw(rptr + 4)) << 32);
                         let dst = u64::from(dw(rptr + 5)) | (u64::from(dw(rptr + 6)) << 32);
-                        for off in (0..bytes).step_by(4) {
-                            let value = self.mc(src + off);
-                            self.vram.borrow_mut().insert(dst - FB + off, value);
+                        if !self.skip_copy.get() {
+                            for off in (0..bytes).step_by(4) {
+                                let value = self.mc(src + off);
+                                self.vram.borrow_mut().insert(dst - FB + off, value);
+                            }
                         }
                         rptr += 7;
                     }
@@ -845,6 +962,15 @@ mod tests {
                         }
                         rptr += 5;
                     }
+                    8 => {
+                        assert_eq!(h, 0xb000_0008);
+                        let value = dw(rptr + 3);
+                        let mask = dw(rptr + 4);
+                        if self.mc(addr) & mask != value & mask {
+                            break;
+                        }
+                        rptr += 6;
+                    }
                     op => panic!("paquete inesperado {op}"),
                 }
                 rptr %= size;
@@ -860,10 +986,32 @@ mod tests {
 
     impl Regs for Gpu {
         fn read(&self, r: u32) -> u32 {
+            assert!(
+                !self.stop_requested.get(),
+                "BAR5 read after timeout teardown began"
+            );
+            assert!(
+                !self.hang.get() || r != reg::HDP_DEBUG0,
+                "MMIO read while polling stalled SDMA1"
+            );
             self.reg(r)
         }
         fn write(&self, r: u32, v: u32) {
             self.writes.borrow_mut().push(r);
+            if self.reject_reads_after_stop.get() && r == reg::GFX_RB_CNTL && v & 1 == 0 {
+                self.stop_requested.set(true);
+            }
+            if r == RESET {
+                self.reset_writes.borrow_mut().push(v);
+                if self.ignore_reset.get() {
+                    return;
+                }
+                if self.reg(RESET) & RESET_SDMA1 != 0 && v & RESET_SDMA1 == 0 {
+                    // Discard pending packets rather than running them on unhalt.
+                    self.regs.borrow_mut().insert(reg::GFX_RB_RPTR, 0);
+                    self.regs.borrow_mut().insert(reg::GFX_RB_WPTR, 0);
+                }
+            }
             if r == reg::UCODE_DATA {
                 self.ucode.borrow_mut().push(v);
             }
@@ -876,6 +1024,10 @@ mod tests {
 
     impl Window for Gpu {
         fn read32(&self, o: u64) -> u32 {
+            assert!(
+                !self.stop_requested.get(),
+                "BAR0 read after timeout teardown began"
+            );
             self.vram
                 .borrow()
                 .get(&(WINDOW_OFFSET + o))
@@ -1191,6 +1343,193 @@ mod tests {
     }
 
     #[test]
+    fn reset_only_pulses_sdma1_and_never_reopens_admission() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        e.stop();
+        g.regs.borrow_mut().insert(0x398, 1 << 20);
+        assert_eq!(probe_local_reset(&e, &NoDelay), Ok(()));
+        assert_eq!(*g.reset_writes.borrow(), [0x100040, 0x100000]);
+        assert_eq!(g.reg(0x398), 1 << 20);
+        assert!(e.dma_unconfirmed());
+        assert_eq!(e.start(&[1, 0, 0, 0], 0x3a), Err(EngineError::Stopped));
+    }
+
+    #[test]
+    fn timeout_reports_last_sample_and_does_not_read_after_stop_request() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        g.hang.set(true);
+        g.reject_reads_after_stop.set(true);
+        let dst = e.pool_mc(0);
+        assert_eq!(e.fill(&NoDelay, dst, 7, 4, 15), Err(EngineError::Timeout));
+        e.stop();
+        assert_eq!(e.sample, [15, 0, 1, 0, 64]);
+        assert!(g.stop_requested.get());
+        assert!(e.dma_unconfirmed());
+    }
+
+    // All targets are fixed words in the reserved VRAM window. No host-memory DMA.
+    const PROBE_BEFORE: u32 = 0x5052_4501;
+    const PROBE_AFTER: u32 = 0x504f_5302;
+    const PROBE_FENCE: u32 = 0xd15c_0001;
+
+    fn queue_discard_probe(g: &Gpu, e: &Engine<'_>) {
+        let mut words = [sdma::RING_NOP; 32];
+        let mut stream = Stream::new(&mut words);
+        let dst = e.pool_mc(0);
+        sdma::write_linear(&mut stream, dst, &[PROBE_BEFORE]).unwrap();
+        sdma::poll_mem_eq(&mut stream, dst + 4, 1, u32::MAX, sdma::POLL_RETRY_MAX, 4).unwrap();
+        sdma::write_linear(&mut stream, dst + 8, &[PROBE_AFTER]).unwrap();
+        stream.emit(&[sdma::RING_NOP]).unwrap();
+        let fence = e.topo.window_mc + WB_FENCE;
+        stream
+            .emit(&[
+                sdma::header(sdma::OP_FENCE, 0),
+                fence as u32,
+                (fence >> 32) as u32,
+                PROBE_FENCE,
+            ])
+            .unwrap();
+        for (i, word) in words.into_iter().enumerate() {
+            g.write32(RING + 4 * i as u64, word);
+        }
+        g.write(reg::GFX_RB_WPTR, 128);
+        assert_eq!(g.mc(dst), PROBE_BEFORE);
+        assert_eq!(g.mc(dst + 8), 0);
+        assert_eq!(g.read32(WB_FENCE), 0);
+        assert_eq!(g.read32(WB_RPTR), 20); // Stops at POLL_REGMEM.
+    }
+
+    #[test]
+    fn vram_poll_discards_only_on_reset_in_the_model() {
+        for reset in [false, true] {
+            let g = Gpu::new();
+            let mut e = started(&g);
+            let dst = e.pool_mc(0);
+            g.write32(POOL_OFFSET + 12, SELFTEST_SENTINEL);
+            queue_discard_probe(&g, &e);
+            e.stop();
+            if reset {
+                probe_local_reset(&e, &NoDelay).unwrap();
+            }
+            g.write32(POOL_OFFSET + 4, 1);
+            // Probe stale work before replacing the old ring.
+            g.write(reg::GFX_RB_CNTL, g.reg(reg::GFX_RB_CNTL) | 1);
+            g.write(reg::F32_CNTL, g.reg(reg::F32_CNTL) & !1);
+            assert_eq!(g.mc(dst), PROBE_BEFORE);
+            assert_eq!(g.mc(dst + 8), if reset { 0 } else { PROBE_AFTER });
+            assert_eq!(g.read32(WB_FENCE), if reset { 0 } else { PROBE_FENCE });
+            assert_eq!(g.mc(dst + 12), SELFTEST_SENTINEL);
+            if reset {
+                // This reinitialization is local to the simulator.
+                let mut fresh = Engine {
+                    started: false,
+                    ..e
+                };
+                fresh.start(&[1, 0, 0, 0], 0x3a).unwrap();
+                fresh.fill(&NoDelay, dst + 16, 0x1234, 4, 10).unwrap();
+                assert_eq!(g.mc(dst + 16), 0x1234);
+                assert_eq!(g.read32(WB_FENCE), 1);
+                assert_eq!(g.mc(dst + 8), 0);
+                assert_eq!(g.mc(dst + 12), SELFTEST_SENTINEL);
+                assert!(fresh.dma_unconfirmed());
+            }
+        }
+    }
+
+    #[test]
+    fn reset_discards_queued_work_in_the_model() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        let dst = e.pool_mc(0);
+        g.hang.set(true);
+        assert_eq!(
+            e.fill(&NoDelay, dst, 0x1234, 4, 10),
+            Err(EngineError::Timeout)
+        );
+        assert_ne!(g.reg(reg::GFX_RB_WPTR), 0);
+        assert_eq!(probe_local_reset(&e, &NoDelay), Ok(()));
+        g.hang.set(false);
+        g.write(reg::GFX_RB_CNTL, g.reg(reg::GFX_RB_CNTL) | 1);
+        g.write(reg::F32_CNTL, g.reg(reg::F32_CNTL) & !1);
+        assert_eq!(g.mc(dst), 0);
+        assert_eq!(g.read32(WB_FENCE), 0);
+        assert_eq!(g.reg(reg::GFX_RB_WPTR), 0);
+
+        // Only the fake test can build a fresh engine without the admission gate.
+        let mut fresh = Engine {
+            started: false,
+            timed_out: false,
+            ..e
+        };
+        fresh.start(&[1, 0, 0, 0], 0x3a).unwrap();
+        fresh.fill(&NoDelay, dst + 4, 0x5678, 4, 10).unwrap();
+        assert_eq!(g.mc(dst), 0);
+        assert_eq!(g.mc(dst + 4), 0x5678);
+        assert_eq!(g.read32(WB_FENCE), 2);
+    }
+
+    #[test]
+    fn without_reset_reenabling_the_simulated_ring_executes_stale_work() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        let dst = e.pool_mc(0);
+        g.hang.set(true);
+        assert_eq!(
+            e.fill(&NoDelay, dst, 0x1234, 4, 10),
+            Err(EngineError::Timeout)
+        );
+        assert_eq!(g.mc(dst), 0);
+        assert_eq!(g.read32(WB_FENCE), 0);
+
+        g.hang.set(false);
+        g.write(reg::GFX_RB_CNTL, g.reg(reg::GFX_RB_CNTL) | 1);
+        g.write(reg::F32_CNTL, g.reg(reg::F32_CNTL) & !1);
+        assert_eq!(g.mc(dst), 0x1234);
+        assert_eq!(g.read32(WB_FENCE), 1);
+    }
+
+    #[test]
+    fn reset_without_readback_is_unconfirmed() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        assert_eq!(probe_local_reset(&e, &NoDelay), Err(ResetError::NotStopped));
+        assert!(g.reset_writes.borrow().is_empty());
+        e.stop();
+        g.ignore_reset.set(true);
+        assert_eq!(
+            probe_local_reset(&e, &NoDelay),
+            Err(ResetError::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn reset_with_pending_dma_does_not_report_success() {
+        let g = Gpu::new();
+        let mut e = started(&g);
+        e.stop();
+        g.regs.borrow_mut().insert(0x393, 4);
+        assert_eq!(
+            probe_local_reset(&e, &NoDelay),
+            Err(ResetError::Unconfirmed)
+        );
+        assert!(e.dma_unconfirmed());
+    }
+
+    #[test]
+    fn even_a_drained_ring_and_stop_do_not_prove_dma_handoff_safe() {
+        let g = Gpu::new();
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        assert!(!e.dma_unconfirmed());
+        let report = selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(report.stage, SelftestStage::Done);
+        assert_eq!(report.sample[3], report.sample[4]);
+        assert!(!e.running());
+        assert!(e.dma_unconfirmed());
+    }
+
+    #[test]
     fn selftest_fills_verifies_sentinels_and_halts() {
         let g = Gpu::new();
         let mut e = Engine::attach(&g, 256 << 20).unwrap();
@@ -1207,6 +1546,30 @@ mod tests {
         assert_eq!(g.mc(dst + SELFTEST_BYTES - 4), SELFTEST_VALUE);
         assert_eq!(g.mc(dst - 4), SELFTEST_SENTINEL);
         assert_eq!(g.mc(dst + SELFTEST_BYTES), SELFTEST_SENTINEL);
+    }
+
+    #[test]
+    fn copy_probe_checks_every_word_and_both_buffer_guards() {
+        let g = Gpu::new();
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = copy_selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(r.stage, SelftestStage::Done, "{r:?}");
+        assert_eq!(r.copies_verified, 1);
+        assert_eq!(r.sentinels_ok, 4);
+        assert_eq!(r.sample[1..], [2, 2, 128, 128]);
+        assert!(!e.running());
+    }
+
+    #[test]
+    fn copy_probe_rejects_omitted_copy_even_with_a_completed_fence() {
+        let g = Gpu::new();
+        g.skip_copy.set(true);
+        let mut e = Engine::attach(&g, 256 << 20).unwrap();
+        let r = copy_selftest(&mut e, &NoDelay, &[1, 0, 0, 0], 0x3a);
+        assert_eq!(r.stage, SelftestStage::VerifyCopy);
+        assert_eq!(r.copies_verified, 0);
+        assert_eq!(r.sample[1..], [2, 2, 128, 128]);
+        assert!(!e.running());
     }
 
     #[test]

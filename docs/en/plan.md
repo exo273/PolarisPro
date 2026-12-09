@@ -142,7 +142,7 @@ Rust covers the Polaris10-focused amdgpu rewrite, most Metal 3/4 plugin work, an
 
 - amdgpu, PowerPlay, DC, TTM: MIT/X11 (checked in `vi.c`, `gfx_v8_0.c`, `smu7_hwmgr.c`); Mesa: MIT.
 - Original PolarisPro code is **GPL-3.0-only**; modification/redistribution follows [LICENSE.md](../../LICENSE.md). Retain AMD/Mesa/ROCm MIT/X11 notices in derived files.
-- metal2vulkan: LGPL-3.0. The earlier PolyForm Strict incompatibility no longer applies under GPLv3; verify dependencies, linking, and LGPL obligations before integration/distribution.
+- metal2vulkan offers `GPL-2.0-or-later OR LGPL-3.0-or-later`. The smoke test uses an external tool; review dependency licenses and distribution obligations before integrating its runtime.
 - NullMoth: PolyForm Noncommercial, **study only; do not copy code**.
 
 ## 4. Linux hardware map (kernel side)
@@ -179,15 +179,11 @@ With the RX 580 as the only card, a panic loses display output; the new kext can
 1. **Portable core:** `no_std` hardware crate with platform traits (MMIO, DMA, IRQ, clock, logs), tested first in **Linux userspace VFIO** from live USB and compared register-by-register with amdgpu, then moved into the kext. VFIO isolation reduces process-level risk but does not guarantee the whole machine survives a PCIe fault.
 2. **Second test Polaris** (recommended): used RX 560/570/580, with the main RX 580 on Apple's driver and test card hidden from AMD kexts using `DeviceProperties`.
 
-## 6. Open decision: shader translator
+## 6. Shader translator: metal2vulkan
 
-| Option | Advantages | Costs |
-|---|---|---|
-| A. metal2vulkan (LGPL) | Used with Metal 3 by NullMoth/ArcMTL | C++; LGPL; extend for MSL 4 tensors |
-| B. Rust AIR → SPIR-V using `rspirv` | Rust/MIT; control emulation | Parsing LLVM bitcode in Rust is difficult |
-| C. AIR → NIR directly | Preserves information; NIR passes for emulation | Changes Mesa C code |
+[steelbrain’s metal2vulkan](https://github.com/steelbrain/metal2vulkan) is the chosen AIR/metallib → SPIR-V translator. The first milestone is offline translation, without wiring the runtime into the driver. The current revision is written in Rust and requires a Vulkan profile with `bufferDeviceAddress` and `shaderInt64`; a reference profile does not establish PolarisPro support.
 
-Compare compatibility and maintenance cost. PolyForm Strict no longer decides A vs B, but metal2vulkan distribution still requires reviewing LGPL-3.0 and dependencies.
+**Offline smoke test on macOS x86_64:** metal2vulkan `d7c5030` translated the `increment` kernel from AIR and metallib into identical SPIR-V using a Lavapipe reference profile. `spirv-val` passed and lavapipe verified 64/64 increments for each input, including a run compiled in MSL 4.0 mode. Neither RADV nor the RX 580 was used. Reproduce with `bash scripts/metal2vulkan-smoke.sh /path/to/checkout` after building the upstream CLI.
 
 ## 7. Phases (dependency and acceptance criteria, **not schedules**)
 
@@ -225,7 +221,7 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 
 - **Validated baseline:** RADV builds and loads on Darwin x86_64. ABI 2 and `fill-app` passed live with CPU fills, exact readback and `VkFence`. The opt-in test device identifies as a CPU.
 - **Software milestone: transfers and synchronization.** Multiple fills and command buffers, reset and reuse, a binary semaphore and a fence. The local probe checks ordering, consumption and rejection of unsatisfied dependencies. Completion requires one [`fill-app`](../../mesa/README.md#aplicación-vulkan-de-relleno) run with the kext loaded: 16 iterations with exact readback and untouched sentinels.
-- **Real RX 580 (in progress, [phase 6](phase-6.md)):** with no IOMMU, every write runs from a test USB with the internal EFI as recovery. `PolarisProOwn` claims the card, SDMA1 passed 65/65 verified 4 KiB fills, and an experimental 4-byte `vkCmdFillBuffer` reached VRAM through SDMA1. It is a one-shot lab path with an intermediate copy, not a VRAM-resident buffer or acceleration.
+- **Real RX 580 (in progress, [phase 6](phase-6.md)):** historical write tests ran from a test USB with the internal EFI as recovery. `PolarisProOwn` claims the card, SDMA1 passed 65/65 verified 4 KiB fills, and an experimental 4-byte `vkCmdFillBuffer` reached VRAM through SDMA1. It is a one-shot lab path with an intermediate copy, not a VRAM-resident buffer or acceleration.
 - **Next:** several submissions with VRAM-resident buffers and confirmed engine recovery; then GFX/compute, optimal tiling and dEQP-VK before advertising capabilities. System loader, timeline semaphores and rendering remain out of scope.
 
 ### Phase 7 — Real plugin through Metal 3
@@ -270,5 +266,4 @@ Each phase has a measurable completion criterion. Plugin phase 1 can proceed alo
 ## 10. Open decisions
 
 1. Acquire a second Polaris for testing?
-2. Translator: metal2vulkan or custom Rust AIR path?
-3. Complete Metal 3 before Metal 4, or early Metal 4 API (phase 1) followed by emulated Metal 3 functions?
+2. Complete Metal 3 before Metal 4, or early Metal 4 API (phase 1) followed by emulated Metal 3 functions?

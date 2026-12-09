@@ -1,0 +1,13 @@
+# Sonda de mapeo VT-d — no cargar
+
+La revisión del binario 0.3.0 (UUID `22926D1A-DE42-3F12-AD47-401A01A57976`) no aprobó la prueba física. No instalarlo, cargarlo ni añadirlo a OpenCore. Las versiones 0.1.0 y 0.2.0 tampoco están aprobadas. El código publicado bloquea tanto el registro del servicio como la solicitud de mapeo; el UUID anterior solo identifica el binario revisado.
+
+En el KDK 25G342, retener `iommu-parent` no preserva el dominio que `iovmMapMemory` usa durante `prepare()`: PCI puede retirarlo o reconfigurarlo mientras el objeto sigue vivo. El servicio en `IOResources` no coordina la solicitud con la suspensión, el apagado ni la terminación del proveedor PCI. El veto de descarga del módulo solo protege al módulo; no serializa esas transiciones. No se encontró en el SDK una API de cliente que mantenga estable ese dominio durante `prepare()`. Las notificaciones de energía del proveedor coordinan cambios de energía, pero no cubren por sí solas las rutas de terminación y reubicación que `IOPCIBridge` pasa directamente a AppleVTD. El KDK 25G342 contiene esos puntos de entrada. No basta mover la sonda a un hijo PCI o añadir más comprobaciones de identidad. Se descarta otra variante de mapeo aislado hasta identificar una garantía que cubra ambas rutas.
+
+0.3.0 reserva una página y conserva el descriptor, el comando y las referencias al proveedor y al mapper antes de intentar `prepare()`. No intenta desmapear ni reciclar la página durante ese arranque, aun si falla `prepare()` o cambia el proveedor. Después de aceptar una solicitud, el módulo rechaza su descarga; la prueba concurrente verifica que la admisión y la descarga no ganen ambas. Esto evita depender del retorno de desmapeo para reciclar RAM; no congela el dominio ni prueba aislamiento. No envía la dirección al dispositivo.
+
+La RX 580 recibió `AppleVTDDeviceMapper` en el arranque de laboratorio, pero el registro solo acredita la asignación del remapeador. Esta sonda no ha ejecutado ningún mapeo en hardware.
+
+En el KDK 25G342, `IOPCIBridge::relocate` puede cambiar el dominio VT-d sin reemplazar el objeto `iommu-parent`. Además, `AppleVTDDeviceMapper::iovmUnmapMemory` puede devolver éxito sin retirar una traducción si no hay dominio. Retener el objeto y comprobar su identidad antes y después no es una barrera contra el cambio de dominio. No liberar ni reutilizar páginas basándose solo en esos retornos.
+
+El guard de la versión 0.2.0 limita a un intento por carga del kext, no por arranque. Las pruebas de `build.sh` y `kmutil libraries` validan compilación, admisión offline y forma del segmento; no validan el ciclo de vida DMA ni autorizan un ensayo físico.
