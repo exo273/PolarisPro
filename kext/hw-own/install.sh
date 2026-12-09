@@ -10,7 +10,7 @@
 #   sudo kext/hw-own/install.sh install    # copia, encola y rehace la aux
 #   sudo kext/hw-own/install.sh check      # tras reiniciar con polarispro_own=1
 #   sudo kext/hw-own/install.sh uninstall  # quita la kext; reiniciar
-#   sudo kext/hw-own/install.sh sdma1      # prueba de relleno SDMA1 (una vez por arranque)
+#   bash kext/hw-own/collect.sh           # captura pasiva, sin sudo
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -19,7 +19,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-mode="${1:-install}"
+mode="${1:-check}"
 src="$PWD/target/hw-own/PolarisProOwn.kext"
 id="cl.polarispro.hwown"
 dest="/Library/Extensions/PolarisProOwn.kext"
@@ -36,6 +36,13 @@ rebuild_aux() {
     -r /Library/Apple/System/Library/Extensions \
     --allow-missing-kdk
 }
+
+case "$mode" in
+  preflight|batch|copy|sdma1)
+    echo "Sondas activas deshabilitadas: usa collect.sh para captura pasiva" >&2
+    exit 1
+    ;;
+esac
 
 case "$mode" in
 install)
@@ -74,55 +81,12 @@ check)
     --predicate 'process == "kernel" AND (eventMessage CONTAINS "PolarisPro" OR eventMessage CONTAINS[c] "AMD")' 2>/dev/null |
     grep -vE 'PolarisProHW: [A-Z0-9_]+ \(' | tail -40 || echo "(sin líneas o tardó demasiado)"
   ;;
-batch)
-  kmutil showloaded 2>/dev/null | grep -E "cl\.polarispro\.hwown \(0\.4\.0\)" > /dev/null || {
-    echo "Se requiere PolarisProOwn 0.4.0 cargado: no se ejecuta el lote" >&2; exit 1;
-  }
-  args=" $(sysctl -n kern.bootargs) "
-  for flag in polarispro_own=1 polarispro_sdma1_write=1 polarispro_hw=1; do
-    [[ "$args" == *" $flag "* ]] || { echo "Falta $flag: no se ejecuta el lote" >&2; exit 1; }
-  done
-  base="$PWD/target/hw-own/diagnosticos"
-  mkdir -p "$base" || exit 1
-  umask 077
-  out=$(mktemp -d "$base/lote.XXXXXX") || exit 1
-  echo "Resultados: $out"
-  run_stage() {
-    local name=$1 rc=0
-    shift
-    printf 'EMPEZADA %s\n' "$name" >> "$out/etapas.txt"
-    sync
-    "$@" 2>&1 | tee "$out/$name.txt" || rc=$?
-    printf '%s %s (%s)\n' "$([ "$rc" -eq 0 ] && echo OK || echo FALLA)" "$name" "$rc" >> "$out/etapas.txt"
-    sync
-    return "$rc"
-  }
-  run_stage captura bash kext/hw-own/collect.sh "$out" || exit 1
-  run_stage preflight "$PWD/target/hw-own/own-sdma1" preflight || exit 1
-  run_stage sdma1 "$PWD/target/hw-own/own-sdma1" || exit 1
-  printf 'FIN\n' >> "$out/etapas.txt"
-  sync
-  ;;
-preflight)
-  exec "$PWD/target/hw-own/own-sdma1" preflight
-  ;;
-sdma1)
-  sync
-  "$PWD/target/hw-own/own-sdma1"
-  rc=$?
-  sync
-  echo "== log del kernel =="
-  perl -e 'alarm shift; exec @ARGV' 30 log show --last 2m --style compact \
-    --predicate 'process == "kernel" AND eventMessage CONTAINS "PolarisProOwn: "' 2>/dev/null |
-    grep -E 'SDMA1|ventana' || true
-  exit "$rc"
-  ;;
 uninstall)
   rm -rf "$dest"
   rebuild_aux && echo ">> Quitada; reinicia para que salga de la aux."
   ;;
 *)
-  echo "Uso: $0 install | check | preflight | batch | sdma1 | uninstall" >&2
+  echo "Uso: $0 install | check | preflight | batch | copy | sdma1 | uninstall" >&2
   exit 1
   ;;
 esac
