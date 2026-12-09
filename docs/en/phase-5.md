@@ -143,7 +143,7 @@ A register reading `0xffffffff` is reported as a dead card. If Y1 fails, Y2 stil
 
 An SDMA waiting in `POLL_REGMEM` does show as busy in `SRBM_STATUS2`. The soft reset drops the hung work without touching the rest of the GPU, and the bus reset brings the whole card back to a usable state in under 0.3 s without rebooting the machine, on Linux with an IOMMU. Still open: GFX/CP soft reset, hung KCQ queues and BACO.
 
-**For macOS:** `ioreg` shows `AppleVTD = 0` (no IOMMU) and the RX 580 is the only GPU, driven by `AMDRadeonX4000`. The diagnostic path is [SSH from a phone](../es/recuperacion-macos.md), not a second GPU. SSH does not replace DMA isolation or make it safe to claim the RX 580.
+**For macOS:** AppleVTD is inactive in the normal boot; see [phase 6](phase-6.md#applevtd-and-driver-ownership) for the lab boot and the RX 580 is the only GPU, driven by `AMDRadeonX4000`. The diagnostic path is [SSH from a phone](../es/recuperacion-macos.md), not a second GPU. SSH does not replace DMA isolation or make it safe to claim the RX 580.
 
 ## Stage Z: GFX0 CP recovery (validated on hardware)
 

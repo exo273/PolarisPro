@@ -16,7 +16,7 @@ The test device identifies as a CPU and only appears with `POLARIS_VK_FILL_TEST=
 
 ## Real GPU from macOS
 
-The RX 580 is the machine's only GPU and there is no IOMMU (`AppleVTD = 0`). A bad MMIO or DMA access can hang the machine. Every write was tested from an OpenCore test USB, with the internal EFI as recovery and SSH from another computer.
+The RX 580 is the machine’s only GPU. AppleVTD is not active in the normal boot; a USB lab boot assigned a per-device mapper to `1002:67df`, but DMA isolation remains unverified. A bad MMIO or DMA access can hang the machine. Every write was tested from an OpenCore test USB, with the internal EFI as recovery and SSH from another computer.
 
 | Step | Kext | Result |
 |---|---|---|
@@ -33,25 +33,19 @@ The RX 580 is the machine's only GPU and there is no IOMMU (`AppleVTD = 0`). A b
 - The engine is admitted once per boot and is not restarted after `stop`, a timeout, or bad data.
 - Without an `IOFramebuffer` there is no display output. The test boot is for SSH work, not desktop use.
 
-## Running it
+## Passive diagnostics
 
-Boot from the test USB with `-amd_no_dgpu_accel polarispro_hw=1 polarispro_own=1 polarispro_sdma1_write=1`. If macOS stops responding, power off and boot from the internal EFI. Preflight is read-only.
+The published build rejects preflight and write requests before mapping BARs: a stalled PCIe read under arbitration can block power management and teardown. Use `bash kext/hw-own/collect.sh`; do not enable the legacy probes with boot arguments.
 
-Run **one** of these two write tests per boot, because both consume the engine's single write admission.
+The historical 0.5.0 binary passed read-only preflight on the RX 580 (`stage=0x5`, `error=0x0`), without DMA or reset. The 4 KiB VRAM-to-VRAM copy and discard tests remain offline.
 
-```sh
-cd ~/Proyectos/PolarisPro
-sudo bash kext/hw-own/install.sh install   # from the internal EFI
-sudo bash kext/hw-own/install.sh batch     # engine batch
+The RX 580 does not advertise FLR. The bus reset tested with VFIO cleared POST and required reinitialization; the Linux engine-reset test stalled SDMA0, not SDMA1 on macOS ([phase 5](phase-5.md)). Before write tests, verify the reset scope across the bridge and its other devices and confirm DMA quiescence before releasing the window. This batch does not reset the device. The lab boot’s `IOPower` tree shows both the RX 580 and `HDAU@0,1` (HDMI/DP audio) under `IOPP` at `NPE3@2`, so a bus reset at that bridge must not be treated as graphics-function-only. A fence and ring drain verify the submission, not safe handoff: the FFI reports DMA as unconfirmed once the engine has started, even if a stop was requested without a timeout.
 
-# or: preflight + Vulkan
-b="$HOME/Proyectos/mesa-src/build-radv"
-sudo bash kext/hw-own/install.sh preflight &&
-sudo env POLARIS_VK_FILL_TEST=1 POLARIS_VK_SDMA1_TEST=1 \
-  "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib" sdma1
-```
+## AppleVTD and driver ownership
 
-`batch` records the capture and each stage under `target/hw-own/diagnosticos/lote.*` (a root-only directory). From the internal EFI, `kext/hw-own/collect.sh` recovers logs from earlier boots.
+With `DisableIoMapper=false`, macOS brought up AppleVTD but did not assign a per-device mapper to the graphics function. Adding only `pci-dev-mapper=1002:67df` made `display@0` publish `AppleVTDDeviceMapper` with `iommu-selection=0x03`. No host-memory transaction or DMA isolation was tested.
+
+In the loaded macOS 25G342 binaries, `AMDRadeonX4000` creates an `IODMACommand` with its provider’s mapper. `AMD9500Controller` keeps the interrupt buffer’s DMA command in the interrupt manager until teardown. That is a model for keeping writeback with the engine owner, not proof that a fence or a cleanup return establishes DMA quiescence. The [standalone mapping probe](../../kext/dma-map-probe/README.md) is disabled: VT-d domain removal or relocation still needs coordination. The [discard test](sdma1-discard-test.md) remains offline.
 
 ## Exit criteria
 

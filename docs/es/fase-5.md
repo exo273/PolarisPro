@@ -141,7 +141,7 @@ Un registro que devuelve `0xffffffff` se informa como tarjeta caída. Si Y1 fall
 
 El SDMA que espera en `POLL_REGMEM` sí aparece como ocupado en `SRBM_STATUS2`. El soft reset descarta el trabajo colgado sin tocar el resto de la GPU, y el reset del bus devuelve la tarjeta entera a un estado utilizable en menos de 0,3 s sin reiniciar la máquina, en Linux con IOMMU. Queda pendiente: soft reset de GFX/CP, colas KCQ colgadas y BACO.
 
-**Para macOS:** `ioreg` muestra `AppleVTD = 0` (sin IOMMU) y la RX 580 es la única GPU, manejada por `AMDRadeonX4000`. El plan de diagnóstico es [SSH desde el teléfono](recuperacion-macos.md), sin segunda GPU. SSH no sustituye el aislamiento DMA ni permite reclamar la RX 580.
+**Para macOS:** AppleVTD está desactivado en el arranque normal; ver [fase 6](fase-6.md#applevtd-y-la-ruta-del-controlador) para el arranque de laboratorio y la RX 580 es la única GPU, manejada por `AMDRadeonX4000`. El plan de diagnóstico es [SSH desde el teléfono](recuperacion-macos.md), sin segunda GPU. SSH no sustituye el aislamiento DMA ni permite reclamar la RX 580.
 
 ## Etapa Z — recuperación del CP GFX0 (validada en hardware)
 

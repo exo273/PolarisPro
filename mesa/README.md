@@ -77,11 +77,7 @@ SDMA1. El kext rellena una ventana de VRAM, verifica la palabra y los
 centinelas, y `polaris-drm` copia ese valor al búfer compartido. Si falla,
 devuelve error; nunca rellena por CPU. Pasó en la RX 580 el 2026-12-08.
 
-```sh
-sudo bash kext/hw-own/install.sh preflight &&
-sudo env POLARIS_VK_FILL_TEST=1 POLARIS_VK_SDMA1_TEST=1 \
-  "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib" sdma1
-```
+**Resultado histórico.** La compilación actual no admite pruebas activas de SDMA1 ni preflight. Para diagnóstico solo se admite `bash kext/hw-own/collect.sh`.
 
 Requisitos: `brew install glslang`; el script crea su venv con meson,
 ninja y mako. Directorio de trabajo: `$POLARIS_MESA_WORK`

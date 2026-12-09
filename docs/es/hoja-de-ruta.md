@@ -52,7 +52,7 @@ el proceso.
   (tanda completa en `20261207-051234`), y X (fallos de VM y recuperación) en `20261207-160502`;
   el `IOUserClient` (backend software) pasó 18/18 en macOS.
 - **Fase 6: en curso** ([detalle](fase-6.md)). RADV corre sobre el backend software. En la RX 580 desde macOS: `PolarisProOwn` reclamó la tarjeta, SDMA1 pasó 65/65 rellenos verificados de 4 KiB y un `vkCmdFillBuffer` de 4 bytes recorrió Vulkan → `polaris-drm` → SDMA1 → VRAM y la aplicación lo leyó.
-- **Fases 7-10:** no empezadas (ver [plan técnico](plan.md)).
+- **Fases 7–8:** traducción y cómputo de referencia con metal2vulkan y lavapipe, incluido modo MSL 4.0. No valida RADV, la GPU ni Metal 4. **Fases 9–10:** sin validación nueva (ver [plan técnico](plan.md)).
 - **Ecosistema previsto:** aplicación SwiftUI para instalación, diagnóstico y
   recuperación; más adelante, herramientas locales de vídeo asistidas por GPU:
   supresión de ruido básica, reducción adaptativa para estudio y corrección de
@@ -126,7 +126,6 @@ con resultados en Ventoy.
    desde una USB OpenCore aparte, con el EFI interno y SSH como recuperación
    ([fase 6](fase-6.md)); falta reiniciar el motor antes de reutilizarlo. Una
    segunda Polaris reduciría el riesgo, pero no bloquea las pruebas actuales en Linux.
-2. **Traductor de shaders:** propio en Rust o metal2vulkan (LGPL). La fase 3 no depende
-   de esta decisión.
+2. **Traductor de shaders:** elegido metal2vulkan; primero se valida offline, sin alterar la ruta de DMA de fase 6.
 3. **Orden de Metal:** completar Metal 3 antes de extender la API Metal 4, o añadir API
    temprana con funciones emuladas.

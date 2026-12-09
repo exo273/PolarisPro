@@ -16,7 +16,7 @@ El dispositivo de prueba se identifica como CPU y solo aparece con `POLARIS_VK_F
 
 ## GPU real desde macOS
 
-La RX 580 es la única GPU del equipo, sin IOMMU (`AppleVTD = 0`). Un error de MMIO o DMA puede colgar la máquina. Cada escritura se probó arrancando desde una USB OpenCore de pruebas, con el EFI interno como recuperación y SSH desde otro equipo.
+La RX 580 es la única GPU del equipo. AppleVTD no está activo en el arranque normal; en el arranque USB se verificó un remapeador por dispositivo para `1002:67df`, no el aislamiento DMA. Un error de MMIO o DMA puede colgar la máquina. Cada escritura se probó arrancando desde una USB OpenCore de pruebas, con el EFI interno como recuperación y SSH desde otro equipo.
 
 | Paso | Kext | Resultado |
 |---|---|---|
@@ -33,25 +33,19 @@ La RX 580 es la única GPU del equipo, sin IOMMU (`AppleVTD = 0`). Un error de M
 - El motor admite un solo uso por arranque y no se rearma después de `stop`, un timeout o un dato incorrecto.
 - Sin `IOFramebuffer` no hay imagen en pantalla. El arranque de pruebas sirve para trabajar por SSH, no como escritorio.
 
-## Ejecución
+## Diagnóstico pasivo
 
-Arranca desde la USB de pruebas con `-amd_no_dgpu_accel polarispro_hw=1 polarispro_own=1 polarispro_sdma1_write=1`. Si macOS deja de responder, apaga y vuelve a arrancar desde el EFI interno. El preflight es de solo lectura.
+La compilación publicada rechaza preflight y escrituras antes de mapear los BAR: una lectura PCIe bloqueada bajo arbitraje puede impedir la gestión de energía y la terminación. Usa `bash kext/hw-own/collect.sh`; no habilites las sondas antiguas con argumentos de arranque.
 
-Usa **una** de estas dos pruebas de escritura por arranque, porque ambas consumen el único permiso de escritura del motor.
+El preflight del binario histórico 0.5.0 pasó en la RX 580 (`stage=0x5`, `error=0x0`), sin DMA ni reset. La copia VRAM → VRAM de 4 KiB y el descarte de trabajo siguen siendo pruebas offline.
 
-```sh
-cd ~/Proyectos/PolarisPro
-sudo bash kext/hw-own/install.sh install   # desde el EFI interno
-sudo bash kext/hw-own/install.sh batch     # lote del motor
+La RX 580 no anuncia FLR. El reset de bus probado con VFIO volvió a dejarla sin POST y exigió reinicializarla; la prueba Linux de reset por motor fue sobre un atasco de SDMA0, no de SDMA1 en macOS ([fase 5](fase-5.md)). Antes de probar escrituras, falta verificar el alcance del reset sobre el puente y sus otros dispositivos, y confirmar el cese de DMA antes de liberar la ventana. Este lote no ejecuta resets. En el árbol `IOPower` del arranque de laboratorio, la RX 580 y `HDAU@0,1` (audio HDMI/DP) aparecen bajo `IOPP` en `NPE3@2`; por lo tanto, no se debe tratar un reset del bus de ese puente como exclusivo de la función gráfica. Una fence y el drenaje verifican el envío, no autorizan el traspaso: la FFI marca el DMA sin confirmar desde que se arranca el motor, incluso si se pidió detenerlo sin timeout.
 
-# o bien: preflight + Vulkan
-b="$HOME/Proyectos/mesa-src/build-radv"
-sudo bash kext/hw-own/install.sh preflight &&
-sudo env POLARIS_VK_FILL_TEST=1 POLARIS_VK_SDMA1_TEST=1 \
-  "$b/fill-app" "$b/src/amd/vulkan/libvulkan_radeon.dylib" sdma1
-```
+## AppleVTD y la ruta del controlador
 
-`batch` guarda la captura y cada etapa en `target/hw-own/diagnosticos/lote.*` (directorio privado de root). Desde el EFI interno, `kext/hw-own/collect.sh` recupera los logs de arranques anteriores.
+Con `DisableIoMapper=false`, macOS inició AppleVTD pero no asignó un mapper propio a la función gráfica. Al añadir solo `pci-dev-mapper=1002:67df`, `display@0` publicó `AppleVTDDeviceMapper` con `iommu-selection=0x03`. No se probó una transferencia a RAM ni aislamiento.
+
+En los binarios cargados de macOS 25G342, `AMDRadeonX4000` crea un `IODMACommand` con el mapper de su proveedor. `AMD9500Controller` conserva el comando del búfer de interrupciones dentro de su gestor hasta su destrucción. Es la referencia para integrar el búfer de *writeback* al propietario del motor, no para inferir que una fence o una llamada de limpieza demuestra cese de DMA. La [sonda de mapeo aislada](../../kext/dma-map-probe/README.md) queda deshabilitada: aún falta coordinar la retirada o reubicación del dominio de VT-d. La [prueba de descarte](prueba-descarte-sdma1.md) sigue siendo offline.
 
 ## Criterio de cierre
 
